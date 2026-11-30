@@ -1,6 +1,7 @@
 // ============ WorldBox Replica — Rendering pipeline ============
 import type { Army, Building, Effect, Unit } from './types';
 import { T, R, RACES } from './types';
+import { drawArtUnit, drawArtShadow, isArtUnit } from './art/draw';
 import { drawBuilding, drawDragon, drawFire, drawPerson, drawSheep, drawTornado, drawWolf, drawBear, drawDeer, drawPenguin, drawCamel, drawScorpion, drawSnake, drawSnowWolf, drawBoat, drawSkeleton, drawDemon, drawAngel, drawPhoenix, drawEnt, drawLich, drawHydra, drawMage, drawItem, drawTroll, drawOgre, drawWhiteWalker, drawVampire, drawKraken, drawSandworm, drawBasilisk, drawCaravan, drawEmergentCreature, drawEmergentMonster, drawPersonFine, drawQuadFine, drawChicken, drawPig, drawRabbit, drawFox, drawFish, drawCrab, drawTurtle, drawShark, drawHorse, drawEagle, drawPlane, drawTree } from './sprites';
 import { visCacheFor } from './emergence';
 import { BUILDING_DEFS, BUILD_KINDS } from './types';
@@ -2315,6 +2316,13 @@ function drawArmyBanner(engine: GameEngine, a: Army, wc: CanvasRenderingContext2
  *  昼夜开启时升级为方向阴影：随太阳方位偏移拉伸（晨昏长影/正午短影/夜晚月影淡） */
 function drawUnitGroundShadow(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2D, def: (typeof RACES)[number]) {
   if (def.aquatic || def.flying || u.trait === 'giant' || u.boat || (u.caravan ?? 0) > 0) return;
+  // 新管线：art 空间阴影（art 单位 sprite 大一号，阴影同步放大）
+  if (isArtUnit(def, u)) {
+    if (_lodTier === LOD_TIER.DOT) return;
+    const sun = engine.fxPrefs.dayNight ? sunCached(engine) : null;
+    drawArtShadow(engine, u, def, wc, sun ? { sx: sun.sx, sy: sun.sy, len: sun.len } : null);
+    return;
+  }
   const px = u.dpx ?? (u.rx ?? u.x) * 2;
   const py = u.dpy ?? (u.ry ?? u.y) * 2;
   if (engine.fxPrefs.dayNight) {
@@ -2333,15 +2341,25 @@ function drawUnitGroundShadow(engine: GameEngine, u: Unit, wc: CanvasRenderingCo
 }
 
 function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2D) {
-  // 殖民船优先：航海中的单位画船而非本体
+  // —— v0.95 美术新管线：THB 密度（8px/格）统一绘制 ——
+  //   人形/动物/怪物/载具全部走 art 空间（含幼年/巨躯/侏儒/受击形变，内嵌处理）
+  const def = raceDefOf(u.race);
+  if (drawErrQuarantine.has(u.id)) { drawEmergencyBlock(engine, u, wc, def); return; }
+  if (_lodTier !== LOD_TIER.DOT && isArtUnit(def, u)) {
+    try {
+      drawArtUnit(engine, u, def, wc, _lodTier, armLvOf(engine, u.civ));
+    } catch (err) {
+      noteDrawError(engine, u, err);
+      try { drawEmergencyBlock(engine, u, wc, def); } catch { /* 应急块仅 fillRect，不可再抛 */ }
+    }
+    return;
+  }
+  // 殖民船优先：航海中的单位画船而非本体（旧管线；art 管线的船在 drawArtUnit 内处理）
   if (u.boat) {
     const civ = u.civ >= 0 ? engine.civs[u.civ] : null;
     drawBoat(wc, u, civ && civ.alive ? civ.color : null, engine.frameCount, civ && civ.alive ? engine.navalTierOf(civ) : 0);
     return;
   }
-  // —— 渲染稳定性底座：def 安全化（动态种窗口期不再抛异常）+ 熔断表直接降级色块 ——
-  const def = raceDefOf(u.race);
-  if (drawErrQuarantine.has(u.id)) { drawEmergencyBlock(engine, u, wc, def); return; }
   // 深度打磨：贸易商队 — 满载行商画驮马货车（王国尖旗 + 货物堆）
   if ((u.caravan ?? 0) > 0) {
     const civ = u.civ >= 0 ? engine.civs[u.civ] : null;
@@ -2469,6 +2487,8 @@ function armLvOf(engine: GameEngine, civId: number): number {
 }
 
 function tryDrawFine(engine: GameEngine, u: Unit, def: (typeof RACES)[number], wc: CanvasRenderingContext2D, px: number, py: number, king: boolean): boolean {
+  // v0.95：art 单位全档同源（新管线在 drawUnitSprite 已分流），精绘档只服务旧管线精灵
+  if (isArtUnit(def, u)) return true;
   const fx = Math.round(u.rx ?? u.x);
   const fy = Math.round(u.ry ?? u.y) + 1;
   const tx = Math.round(px * 2) - fx;

@@ -1,0 +1,37 @@
+# 开源素材致谢（ASSETS CREDITS）
+
+## v0.95 单位美术管线
+
+### The Human Box（主要来源）
+
+本版本的全部人形美术（种族/年龄/服装/发型生成器、身体规范、着色与描边方法）以及美术方向文档
+（「Drawn, not generated」原则、INK 暖色描边、左上光源、三平色规范、剪影优先）
+提取自 **thehumanbox**（MIT License）。
+
+- 项目：<https://github.com/1homsi/thehumanbox>
+- 许可：MIT（<https://github.com/1homsi/thehumanbox/blob/main/LICENSE>）
+- 提取内容：
+  - `people.png` 的人形体系（32×32 单元格、脚底 25 行、成人 16px 高、
+    4 帧行走 + 身体下沉、双朝向独立着色、5 时代服装库、6 外观变体、
+    6 块肤 ramp / 6 块发 ramp / 婴儿襁褓 / 长者灰发与拐杖）——
+    本仓库将生成器移植为运行时参数化画家（`src/lib/game/art/people.ts`），
+    并扩展了 12 个种族变体与王国衣色 ramp。
+  - `fauna-layout.ts` 的 8 种动物像素网格（兔/鹿/野猪/鸟/金鸟/狼/犬/鱼）——
+    原样移植（含手工描边，`src/lib/game/art/fauna.ts`）。
+  - `pixel-art/palette.ts` 的 46 色 Apollo 主色板（AdamCYounis 作）及
+    ROOF/WALL 材质梯（`src/lib/game/art/palette.ts`）。
+
+The Human Box 的上游与致谢链在此完整保留：
+
+### Apollo Palette
+
+- 46 色主色板出自 AdamCYounis 的 Apollo 色板（经 The Human Box 引入本项目）。
+- 参考：<https://github.com/AdamCYounis>
+
+### 其他
+
+- 本版本新增绘制的动物/怪物/载具网格（羊/熊/企鹅/骆驼/蝎/蛇/马/鸡/猪/狐/蟹/龟/鲨/鹰/
+  龙/恶魔/天使/凤凰/树人/巫妖/巨魔/食人魔/克拉肯/沙虫/蛇怪/九头蛇/独木舟/帆船/轮船/商队/巡逻机）
+  按上述同一套规范（Apollo 色板、INK 描边、三平色、左上光源）手绘，
+  为本仓库原创内容，与游戏源码同许可。
+- 本仓库游戏源码许可不变（仅供学习交流）。
