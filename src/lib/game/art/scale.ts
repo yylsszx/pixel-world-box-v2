@@ -1,11 +1,13 @@
 // ============ 精灵缩放烘焙（大小重平衡专用） ============
 // 目标：动物整体调小一档，同时保住 THB 像素纯度（整像素、描边闭合）。
-// 直接对成品做最邻近缩放会「每隔 4 行丢 1 行」—— 描边列被切断出 1px 窗洞。
-// 方案（两条通道）：
-//  · auto 精灵（引擎自动描边）：先只画材质（不描边）→ 最邻近缩放 → 在缩放后
-//    的位图上重新跑描边 pass —— 描边永远闭合，且粗细恒为 1px。
-//  · 手工描边精灵（THB 原版网格，'k' 在网格里）：整体缩放后跑「补缝 pass」：
-//    只填补左右/上下均为实心的单像素窗洞（被丢行切开的描边），不外加轮廓。
+// v0.98 管线重写（根除「描边太重」）：旧「材质→缩放→重描边」在缩小后的位图上
+// 重建**全宽 1px 外扩环** —— 材质被抽线变碎而描边恒 1px 不随缩 → 精灵越小
+// 黑边占比越高（0.78 倍的熊黑边 ~35%），观感「描边重、发糊」；且树网格自带
+// 'k' 手工描边再叠一圈引擎环 = 2px 双描边（双色）。
+// 新管线（单一通道，auto/手工一律）：
+//   **完整烘焙（材质+描边一次到位）→ 特征感知抽线整体缩放 → 补缝 pass**
+//   —— 描边与材质同层同缩：粗细随精灵等比变细，不再相对加粗；描边闭合由
+//   补缝 pass 把守（被抽行切开的单像素窗洞回填 INK，不外加轮廓）。
 // 来源精神：thehumanbox (MIT) art.ts outline() —— 空心四邻补 INK。
 
 import { paintGrid, type Grid, type GridPalette } from './grid'
@@ -92,27 +94,8 @@ function nnScale(src: HTMLCanvasElement, fx: number, fy: number): HTMLCanvasElem
   return cv
 }
 
-/** 描边 pass：透明像素四邻有实心 → INK（与 grid.ts 自动描边同规，作用于位图） */
-function outlinePass(cv: HTMLCanvasElement): void {
-  const c = cv.getContext('2d')!
-  const { width: w, height: h } = cv
-  const img = c.getImageData(0, 0, w, h)
-  const d = img.data
-  const solid = (x: number, y: number) => x >= 0 && y >= 0 && x < w && y < h && d[(y * w + x) * 4 + 3] > 8
-  const add: number[] = []
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (solid(x, y)) continue
-      if (solid(x - 1, y) || solid(x + 1, y) || solid(x, y - 1) || solid(x, y + 1)) add.push((y * w + x) * 4)
-    }
-  }
-  const [r, g, b] = [0x24, 0x15, 0x27] // INK
-  for (const o of add) { d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = 255 }
-  c.putImageData(img, 0, 0)
-}
-
 /** 补缝 pass：透明像素若左右皆实心或上下皆实心 → INK（修复被丢行切断的描边，
- *  不外加轮廓 —— 手工描边精灵保持原轮廓厚度） */
+ *  不外加轮廓 —— 描边粗细保持网格原生厚度，只保证闭合）。 */
 function gapFillPass(cv: HTMLCanvasElement): void {
   const c = cv.getContext('2d')!
   const { width: w, height: h } = cv
@@ -131,11 +114,12 @@ function gapFillPass(cv: HTMLCanvasElement): void {
   c.putImageData(img, 0, 0)
 }
 
-/** 缩放烘焙：auto 精灵走「材质→缩放→重描边」；手工描边精灵走「整体→缩放→补缝」。 */
+/** 缩放烘焙（v0.98 单通道）：完整烘焙（材质+描边同层）→ 整体特征感知抽线缩放
+ *  → 补缝 pass。描边粗细随精灵等比缩放 —— 根除「缩小后重描全宽边」的黑边加粗
+ *  与「网格 k + 引擎环」的树双描边。auto=true 走 paintGrid 自动 1px INK；
+ *  auto=false 保留网格手工描边原样。 */
 export function bakeGridScaled(g: Grid, pal: GridPalette, auto: boolean, flip: boolean, f: number): HTMLCanvasElement {
-  const w = Math.max(1, Math.round(gridWidthOf(g) * f))
-  const h = Math.max(1, Math.round(gridHeightOf(g) * f))
-  // 1) 原尺寸材质层
+  // 1) 原尺寸完整位图（材质 + 描边一次到位）
   const base = document.createElement('canvas')
   base.width = Math.max(1, gridWidthOf(g))
   base.height = Math.max(1, gridHeightOf(g))
@@ -144,25 +128,17 @@ export function bakeGridScaled(g: Grid, pal: GridPalette, auto: boolean, flip: b
     bc.save()
     bc.translate(base.width, 0)
     bc.scale(-1, 1)
-    paintGrid(bc, g, pal, 0, 0, auto ? false : true) // auto 精灵此处只画材质
+    paintGrid(bc, g, pal, 0, 0, auto)
     bc.restore()
   } else {
-    paintGrid(bc, g, pal, 0, 0, auto ? false : true)
+    paintGrid(bc, g, pal, 0, 0, auto)
   }
-  // 2) 最邻近缩放（f===1 时直接复制，避免无谓 pass）
-  let cv = base
-  if (f !== 1) cv = nnScale(base, f, f)
-  if (cv.width !== w || cv.height !== h) {
-    const fix = document.createElement('canvas')
-    fix.width = w; fix.height = h
-    const fc = fix.getContext('2d')!
-    fc.imageSmoothingEnabled = false
-    fc.drawImage(cv, 0, 0, w, h)
-    cv = fix
-  }
-  // 3) 描边恢复
-  if (auto) outlinePass(cv)
-  else gapFillPass(cv)
+  // 2) f === 1：位图即成品（描边已在网格/自动描边层闭合，零后处理）
+  if (f === 1) return base
+  // 3) 特征感知抽线整体缩放（描边与材质同缩 → 粗细等比、相对占比不变）
+  const cv = nnScale(base, f, f)
+  // 4) 补缝：被抽行/列切断的描边单像素窗洞回填 INK（闭合保证，不外加轮廓）
+  gapFillPass(cv)
   return cv
 }
 

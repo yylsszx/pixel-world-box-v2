@@ -44,7 +44,9 @@ export const TERRAIN_RGB: [number, number, number][] = [
   [35, 80, 93], // WATER（THB OCEAN.open）
   [199, 164, 104], // SAND（THB SAND.desert —— 荒漠陶土金）
   [125, 139, 74], // GRASS（THB GRASS.base —— 橄榄绿）
-  [79, 104, 56], // FOREST（THB FOREST.mid —— 林下地被）
+  [106, 131, 68], // FOREST（v0.98：THB FOREST.light —— 林床比树冠亮一档。旧值 mid #4f6838
+                  //  与橡树冠色完全同色：树团与林窗无对比，森林＝「树下糊在一起的同色层」；
+                  //  亮林床让树团成暗岛、林窗透气，MINI 简绘冠块也立即可辨）
   [130, 137, 96], // HILL
   [133, 123, 105], // MOUNTAIN（THB ROCK.mid —— 暖石色）
   [236, 238, 228], // SNOW（THB SNOW.lit —— 暖白）

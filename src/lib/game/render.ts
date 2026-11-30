@@ -3,7 +3,7 @@ import type { Army, Building, Effect, Unit } from './types';
 import { T, R, RACES } from './types';
 import { drawArtUnit, drawArtShadow, isArtUnit } from './art/draw';
 import { drawArtBuilding } from './art/structures';
-import { drawArtTree, drawFarTreesArt, type ForestCtx } from './art/vegetation';
+import { drawArtTree, drawFarTreesArt, treeAt, type ForestCtx } from './art/vegetation';
 import { drawDragon, drawFire, drawPerson, drawSheep, drawTornado, drawWolf, drawBear, drawDeer, drawPenguin, drawCamel, drawScorpion, drawSnake, drawSnowWolf, drawBoat, drawSkeleton, drawDemon, drawAngel, drawPhoenix, drawEnt, drawLich, drawHydra, drawMage, drawItem, drawTroll, drawOgre, drawWhiteWalker, drawVampire, drawKraken, drawSandworm, drawBasilisk, drawCaravan, drawEmergentCreature, drawEmergentMonster, drawPersonFine, drawQuadFine, drawChicken, drawPig, drawRabbit, drawFox, drawFish, drawCrab, drawTurtle, drawShark, drawHorse, drawEagle, drawPlane } from './sprites';
 import { visCacheFor } from './emergence';
 import { BUILDING_DEFS, BUILD_KINDS } from './types';
@@ -975,6 +975,8 @@ const visBldScratch: Building[] = [];
 const visUnitScratch: Unit[] = [];
 const farTreeScratch: number[] = [];
 const nearTreeScratch: number[] = [];
+/** 远树物种分桶（drawFarTrees MINI/DOT 档；帧级复用免 GC） */
+const farBucketScratch = new Map<string, number[]>();
 /** 近树 tile 标记：由可见单位/建筑反向盖章（O(主体×16)）—— 正向扫树×扫单位是 O(树×单位)，
  *  密林+大种群时 60 万次距离判定/帧。Uint8Array + 世代号免每帧清零免 Set 哈希。 */
 const nearTreeFlag = new Uint8Array(256 * 160);
@@ -1007,8 +1009,19 @@ function depthItem(y: number, u?: Unit, b?: Building, ti?: number): DepthItem {
 }
 
 /** 远树绘制：FULL/FINE 档用真精灵（与近树同物种同季节 —— 跨 zoom 无风格跳变）；
- *  MINI 档冠+干简绘；DOT 档只画冠块 —— 调色与 THB 植被同源（季节四色）
- *  性能：色块档 fillStyle 按色分组批量；精灵档为烘焙位图 1 blit/树（缓存命中） */
+ *  MINI/DOT 档 v0.98 重写：接入 treeAt 林相门（与 FULL 档同源）。
+ *  旧病：MINI/DOT 分支对每个森林 tile 无脑填 4×4 纯色冠块（+干），不过林相
+ *  密度门 —— 林窗/空地也被填成实心色毯，冠色又与树精灵冠层同色（M/D）
+ *  → 森林 = 「树下糊在一起、和树同色的一层」，叠在绿地底色上；且 v0.97
+ *  林相系统在 zoom < 5.35 档整体失效（缩小即回均匀糊块）。
+ *  新法：treeAt 同门过滤（null = 林窗透地）、物种分色（THB 植被色板）、
+ *  亚格抖动（±1 用户px）、尺寸梯度三档冠块 —— 跨 zoom 林相连续。
+ *  性能：分桶批量 fillStyle（每物种一次）；treeAt ~40 flops/格 ≤4000 格。 */
+const FAR_TREE_COL: Record<string, string> = {
+  oak: '#4f6838', oak2: '#3d5230', pine: '#324c38', pine2: '#324c38',
+  birch: '#8c984e', autRed: '#a84a2c', autGold: '#b88a36',
+  bare: '#6e4d30', pineSnow: '#466446', shrub: '#4f6838',
+};
 function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: GameEngine, tier: number) {
   const season = engine.nature.season;
   if (tier >= LOD_TIER.FULL) {
@@ -1019,20 +1032,53 @@ function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: Gam
     return;
   }
   const dotTier = tier === LOD_TIER.DOT;
-  // 季节冠色（THB 植被色调：春/夏森绿 → 秋红金 → 冬枯褐）
-  const canopy = season === 2 ? ['#c4683e', '#d6ae4e'] : season === 3 ? ['#6e4d30', '#4e3622'] : ['#4f6838', '#3d5230'];
+  const fctx: ForestCtx = { seed: engine.seed, temp: engine.tempMap, moist: engine.moistMap };
+  // —— 物种分桶（i, jx, jy, size 四元组扁平存储；fillStyle 每桶一次） ——
+  const bySp = farBucketScratch;
+  bySp.clear();
+  for (let k = 0; k < tiles.length; k++) {
+    const i = tiles[k];
+    const tr = treeAt(i % 256, (i / 256) | 0, season, fctx);
+    if (!tr) continue; // 林窗/空地 → 透出林床地面（旧版此处也被填满 = 糊层本体）
+    let arr = bySp.get(tr.name);
+    if (!arr) bySp.set(tr.name, arr = []);
+    arr.push(i, tr.ox >> 1, tr.oy >> 1, tr.size); // ±3 art px → ±1 用户px（4px/格系）
+  }
+  if (bySp.size === 0) return;
+  // —— 主干批量（MINI 档；BARK_MID 统一色；灌木贴地无干） ——
   if (!dotTier) {
-    wc.fillStyle = '#6e4d30'; // BARK_MID
-    for (let k = 0; k < tiles.length; k++) {
-      const i = tiles[k];
-      wc.fillRect((i % 256) * 4 + 1, (((i / 256) | 0) * 4) + 1, 1, 3); // 主干（先行批量）
+    wc.fillStyle = '#6e4d30';
+    for (const [name, arr] of bySp) {
+      if (name === 'shrub') continue;
+      for (let k = 0; k < arr.length; k += 4) {
+        const i = arr[k];
+        wc.fillRect((i % 256) * 4 + 1 + arr[k + 1], (((i / 256) | 0) * 4) + 1 + arr[k + 2], 1, 2);
+      }
     }
   }
-  for (let g = 0; g < 2; g++) { // 双色种群分组批量（fillStyle 每组只设一次）
-    wc.fillStyle = canopy[g];
-    for (let k = g; k < tiles.length; k += 2) {
-      const i = tiles[k];
-      wc.fillRect((i % 256) * 4, ((i / 256) | 0) * 4 - 2, 4, 4);
+  // —— 冠块按物种色批量（尺寸梯度 → 冠层参差；DOT 档只画成树 2×2 点） ——
+  for (const [name, arr] of bySp) {
+    if (dotTier && name === 'shrub') continue; // 色点档灌木不可见，省置桶
+    wc.fillStyle = FAR_TREE_COL[name] ?? '#4f6838';
+    for (let k = 0; k < arr.length; k += 4) {
+      const i = arr[k];
+      const bx = (i % 256) * 4 + arr[k + 1];
+      const by = (((i / 256) | 0) * 4) + arr[k + 2];
+      if (dotTier) {
+        // v0.98：尺寸梯度撒点（2×2/2×1/1×1）—— 旧统一 2×2 在 2px/格下相邻
+        // 冠点相连成实心色带，超远视角森林仍糊；小树退为 1×1 让林床透出
+        if (arr[k + 3] >= 1) wc.fillRect(bx + 1, by + 1, 2, 2);
+        else if (arr[k + 3] >= 0.9) wc.fillRect(bx + 1, by + 1, 2, 1);
+        else wc.fillRect(bx + 1, by + 1, 1, 1);
+      } else if (name === 'shrub') {
+        wc.fillRect(bx + 1, by + 1, 2, 2);
+      } else if (arr[k + 3] >= 1) {
+        wc.fillRect(bx, by - 2, 3, 3); // 满尺寸：3×3 冠，上溢半格
+      } else if (arr[k + 3] >= 0.9) {
+        wc.fillRect(bx, by - 1, 3, 2); // 中树：3×2 冠
+      } else {
+        wc.fillRect(bx + 1, by, 2, 2); // 幼树：2×2 冠
+      }
     }
   }
 }

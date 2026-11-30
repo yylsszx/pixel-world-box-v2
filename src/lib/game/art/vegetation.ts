@@ -253,16 +253,19 @@ const SPECIES: Record<string, Species> = {
   shrub: { g: SHRUB, key: 'shrub' },
 }
 
-// —— 烘焙缓存（每物种×每尺寸一张；缩放烘焙自带补缝 pass = 描边永远闭合） ——
+// —— 烘焙缓存（每物种×每尺寸一张） ——
+// v0.98：auto=false —— THB 植被网格自带 'k' 手工描边（INK #2b2117），走
+// 「完整烘焙→缩放→补缝」通道；旧 auto=true 会在 k 外再扩一圈引擎 INK 环
+// （且双色：#241527 叠 #2b2117）= 2px 双描边 —— 树冠密叠时黑边吃掉冠层
+// 色阶，正是「森林树下一层糊在一起的东西」的成分之一。
 const baked = new Map<string, HTMLCanvasElement>()
-
 function speciesCanvas(name: string, size = 1): HTMLCanvasElement | null {
   const key = size === 1 ? name : `${name}|${size}`
   const hit = baked.get(key)
   if (hit) return hit
   const sp = SPECIES[name]
   if (!sp) return null
-  const cv = bakeGridScaled(sp.g, PAL, true, false, size)
+  const cv = bakeGridScaled(sp.g, PAL, false, false, size)
   baked.set(key, cv)
   return cv
 }
@@ -374,8 +377,12 @@ export function treeAt(tx: number, ty: number, season: number, fctx: ForestCtx):
     return null
   }
 
-  // 树团内：成树概率随相位爬升（0.40 → 0.92）
-  const p = Math.min(0.92, 0.40 + (grove - thr) * 1.35)
+  // 树团内：成树概率随相位爬升（0.36 → 0.58）
+  // v0.98 密度收敛：旧上限 0.92 = 几乎每格一树，深度排序下前景树冠（2 格宽）
+  // 系统性盖切背景树的左上高光区 → 密林核只剩暗部+描边（实测高亮 0%、
+  // 暗系 90% 冠，观感「发黑发糊」）。0.58 上限 ≈ 平均 1.7 格/树：冠仍相连
+  // 成林、树根可分、高光存活 —— 与林缘散生树（高亮 46%）观感一致。
+  const p = Math.min(0.58, 0.36 + (grove - thr) * 0.9)
   if (h1 >= p) {
     // 未成树 → 下木层灌木（只出现在深相位）或空地（林床/落叶可见）
     if (h1 < Math.min(0.97, p + 0.22) && grove > thr + 0.18) return mk('shrub', 1)

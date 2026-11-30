@@ -55,32 +55,32 @@ const D = (frames: Grid[], pal: GridPalette, opts?: Partial<SpriteDef>): SpriteD
   frames, pal, auto: true, facesRight: true, hop: 3, size: 1, ...opts,
 })
 
-// —— 大小重平衡（v0.96）：人与动物相近、人略大 ——
-// 人形基准 16px → 18px（×1.125）；大动物缩到 10-13px、小动物微收，
-// 巨怪保持体量。全部走「材质缩放 + 重描边」的像素安全通道（scale.ts）。
-
+// —— 大小重平衡（v0.98 收敛）：人形基准 18px；小动物（网格 ≤9 行）原尺寸直烘
+// （0.9 倍抽线丢 1-2 行 = 丢 15-30% 材质信息，得不偿失）；中大型轻缩 0.85-0.9
+// 只抽 1 行。描边走「完整烘焙→整体缩放→补缝」（scale.ts v0.98）—— 粗细随
+// 精灵等比，不再全宽重描 → 根除「描边太重、看着糊」。 ——
 export const SPRITES: Record<string, SpriteDef> = {
-  sheep: D(SHEEP, SHEEP_PAL, { size: 0.85 }),
-  wolf: D(WOLF, WOLF_PAL, { auto: false, size: 0.8 }),
-  snowwolf: D(WOLF, SNOWWOLF_PAL, { auto: false, size: 0.8 }),
-  bear: D(BEAR, BEAR_PAL, { size: 0.78 }),
-  deer: D(DEER, DEER_PAL, { auto: false, facesRight: false, size: 0.82 }),
+  sheep: D(SHEEP, SHEEP_PAL, { size: 0.9 }),
+  wolf: D(WOLF, WOLF_PAL, { auto: false }),
+  snowwolf: D(WOLF, SNOWWOLF_PAL, { auto: false }),
+  bear: D(BEAR, BEAR_PAL, { size: 0.9 }),
+  deer: D(DEER, DEER_PAL, { auto: false, facesRight: false, size: 0.9 }),
   penguin: D(PENGUIN, PENGUIN_PAL, { size: 0.9 }),
   camel: D(CAMEL, CAMEL_PAL, { size: 0.85 }),
-  scorpion: D(SCORPION, SCORPION_PAL, { hop: 2, size: 0.9 }),
-  snake: D(SNAKE, SNAKE_PAL, { hop: 4, size: 0.9 }),
-  chicken: D(CHICKEN, CHICKEN_PAL, { hop: 2, size: 0.9 }),
-  pig: D(PIG, PIG_PAL, { size: 0.85 }),
-  rabbit: D(RABBIT, RABBIT_PAL, { hop: 2, size: 0.9 }),
-  fox: D(FOX, FOX_PAL, { size: 0.85 }),
-  crab: D(CRAB, CRAB_PAL, { hop: 2, size: 0.9 }),
-  turtle: D(TURTLE, TURTLE_PAL, { hop: 4, size: 0.9 }),
+  scorpion: D(SCORPION, SCORPION_PAL, { hop: 2 }),
+  snake: D(SNAKE, SNAKE_PAL, { hop: 4 }),
+  chicken: D(CHICKEN, CHICKEN_PAL, { hop: 2 }),
+  pig: D(PIG, PIG_PAL, { size: 0.9 }),
+  rabbit: D(RABBIT, RABBIT_PAL, { hop: 2 }),
+  fox: D(FOX, FOX_PAL, { size: 0.9 }),
+  crab: D(CRAB, CRAB_PAL, { hop: 2 }),
+  turtle: D(TURTLE, TURTLE_PAL, { hop: 4 }),
   fish: D(FISH, FISH_PAL, { hop: 2 }),
-  shark: D(SHARK, SHARK_PAL, { hop: 4, size: 0.85 }),
+  shark: D(SHARK, SHARK_PAL, { hop: 4 }),
   horse: D([HORSE_STAND, HORSE_WALK_A, HORSE_STAND, HORSE_WALK_B], HORSE_PAL, { hop: 2, size: 0.85 }),
-  eagle: D([EAGLE_A, EAGLE_B], EAGLE_PAL, { hop: 2, size: 0.85 }),
-  bird: D(BIRD, BIRD_PAL, { size: 0.9 }),
-  goldbird: D(GOLDBIRD, GOLDBIRD_PAL, { size: 0.9 }),
+  eagle: D([EAGLE_A, EAGLE_B], EAGLE_PAL, { hop: 2, size: 0.9 }),
+  bird: D(BIRD, BIRD_PAL),
+  goldbird: D(GOLDBIRD, GOLDBIRD_PAL),
   dragon: D([DRAGON_A, DRAGON_B], DRAGON_PAL, { hop: 4 }),
   demon: D([DEMON_A, DEMON_B], DEMON_PAL, { hop: 3 }),
   angel: D([ANGEL_A, ANGEL_B], ANGEL_PAL, { hop: 3 }),
