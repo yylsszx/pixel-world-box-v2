@@ -4,7 +4,9 @@
 // 与 16px 人形同舞台。季节物种调度：春（返青+桦）/夏（盛绿密冠）/秋（红金双种群）/
 // 冬（秃枝+常绿松）。来源：thehumanbox (MIT) vegetation-sprites.ts。
 
-import { bakeGrid, type Grid, type GridPalette } from './grid'
+import { type Grid, type GridPalette } from './grid'
+import { bakeGridScaled } from './scale'
+import { fbm, hash2 } from '../noise'
 
 // —— THB 植被色板（art-palette.ts 取色，字面量移植） ——
 const PAL: GridPalette = {
@@ -251,62 +253,160 @@ const SPECIES: Record<string, Species> = {
   shrub: { g: SHRUB, key: 'shrub' },
 }
 
-// —— 烘焙缓存（每物种一张，THB 原版手工描边 = 不走自动描边） ——
+// —— 烘焙缓存（每物种×每尺寸一张；缩放烘焙自带补缝 pass = 描边永远闭合） ——
 const baked = new Map<string, HTMLCanvasElement>()
 
-function speciesCanvas(name: string): HTMLCanvasElement | null {
-  let cv = baked.get(name)
-  if (cv) return cv
+function speciesCanvas(name: string, size = 1): HTMLCanvasElement | null {
+  const key = size === 1 ? name : `${name}|${size}`
+  const hit = baked.get(key)
+  if (hit) return hit
   const sp = SPECIES[name]
   if (!sp) return null
-  cv = bakeGrid(sp.g, PAL)
-  baked.set(name, cv)
+  const cv = bakeGridScaled(sp.g, PAL, true, false, size)
+  baked.set(key, cv)
   return cv
 }
 
-/** 森林格 → 物种（季节 × 确定性哈希混合；含疏伐：THB 尺度的树冠 ~2 格宽，
- *  逐格满铺会糊成一片 —— ~25% 成树 + ~25% 下木层灌木 + 一半留空透出林床。
- *  variant 是平滑空间噪声（成片同值 → 树墙/空地聚集），必须与格位哈希白噪化 ——
- *  疏伐与物种选型都逐格独立、局部均匀，且同格重绘结果恒定。
- *  返回 null = 本格不立树（远处低档仍以色块满铺，森林轮廓不受影响）） */
-export function treeSpeciesOf(variant: number, season: number, tx = 0, ty = 0): string | null {
-  const h = (variant ^ Math.imul(tx, 37) ^ Math.imul(ty, 61)) & 7
-  if (h === 2 || h === 3) return 'shrub' // 下木层
-  if (h >= 4) return null // 疏伐留空（林床/落叶可见）
-  const v = ((variant >>> 3) ^ Math.imul(tx + 1, 53) ^ Math.imul(ty + 1, 29)) % 6
+// ===========================================================================
+// —— v0.97 自然林相系统（根除「树木排列过于整齐」） ——
+//  旧病三源：①每树锚在 tile 正中心 → 完美格点阵；②逐格独立白噪声选种 →
+//  物种花斑均匀、不成林相；③密度均匀（1/4 树 + 1/4 灌木 + 一半空地）→
+//  没有树团与林窗。根治四件套：
+//  · 林相相位 fbm（~9.5 tile 特征尺度）→ 树团/林窗/狐树草原的密度骨架；
+//  · 气候通道（temp/moist 场）→ 寒地针叶 / 温带混交 / 干旱狐树 / 湿润密林；
+//  · 整数亚格抖动（±3px 横 / ±2px 纵；1 art px = 1 设备 px → 零 AA）；
+//  · 尺寸梯度（0.8/0.9/1.0，密林核大树占比高）→ 冠层高度参差。
+//  全部输入确定性（seed + 格位哈希 + 只读气候场）→ 同格重绘恒定、读档一致。
+// ===========================================================================
+
+/** 森林上下文（render 层每帧构建一次；气候场读档时确定性重算，不入存档） */
+export interface ForestCtx {
+  seed: number
+  temp: Uint8Array
+  moist: Uint8Array
+}
+
+/** 一棵树的完整落位：物种 + 亚格抖动（整数 art px）+ 尺寸档 */
+export interface TreeInstance {
+  name: string
+  ox: number
+  oy: number
+  size: number
+}
+
+/** 林相相位（0..1）：树团密度骨架 —— fbm 连续域自然成形，特征尺度 ~9.5 tile */
+function groveAt(tx: number, ty: number, seed: number): number {
+  return fbm(tx / 9.5, ty / 9.5, seed + 4242, 3)
+}
+
+/** 森林格 → 树实例（null = 本格不立树，透出林床/落叶）。
+ *  物种表 = 季节 × 气候带（boreal / warm / temperate）三维查表；
+ *  密度 = 林相相位驱动（密林成团、林窗留空、开地散生狐树）。 */
+export function treeAt(tx: number, ty: number, season: number, fctx: ForestCtx): TreeInstance | null {
+  const seed = fctx.seed
+  const i = ty * 256 + tx
+  const t01 = fctx.temp[i] / 255
+  const m01 = fctx.moist[i] / 255
+  const boreal = t01 < 0.30
+  const warm = t01 > 0.60
+  const dry = m01 < 0.38
+  const wet = m01 > 0.62
+
+  const grove = groveAt(tx, ty, seed)
+  const h1 = hash2(tx, ty, seed + 7777) // 密度掷骰
+  const h2 = hash2(tx, ty, seed + 8888) // 物种掷骰
+  const h3 = hash2(tx, ty, seed + 1313) // 横向抖动
+  const h4 = hash2(tx, ty, seed + 1414) // 纵向抖动 / 尺寸掷骰
+
+  const mk = (name: string, size: number): TreeInstance => ({
+    name,
+    size,
+    ox: Math.floor((h3 - 0.5) * 7), // -3..+3 整数 art px（亚格抖动，零 AA）
+    oy: Math.floor((h4 - 0.5) * 5), // -2..+2
+  })
+
+  // —— 物种表（季节 × 气候） ——
+  let table: string[]
   if (season === 3) {
-    // 冬：秃枝落叶林 + 常绿松 + 积雪松
-    return ['bare', 'pine', 'bare', 'pineSnow', 'bare', 'pine'][v]
+    // 冬：泰加雷松镶雪 / 温带秃枝+常绿 / 暖冬常绿微雪
+    table = boreal
+      ? ['pine', 'pineSnow', 'pine', 'pineSnow']
+      : warm
+        ? ['oak', 'pine', 'oak2', 'pine']
+        : ['bare', 'bare', 'pine', 'pineSnow']
+  } else if (season === 2) {
+    // 秋：针叶金黄 / 温带红金双种群 / 暖地金红缓染
+    table = boreal
+      ? ['pine', 'autGold', 'pine2', 'autGold']
+      : warm
+        ? ['autGold', 'oak', 'autRed', 'oak']
+        : ['autRed', 'autGold', 'autRed', 'oak2']
+  } else if (season === 0) {
+    // 春：寒地桦松清冷 / 暖地早绿 / 温带返青三混
+    table = boreal
+      ? ['birch', 'pine', 'birch', 'pine2']
+      : warm
+        ? ['oak', 'oak', 'birch', 'oak2']
+        : ['oak', 'birch', 'oak2', 'pine']
+  } else {
+    // 夏（默认）：泰加暗针叶 / 干旱狐树纯橡 / 湿润密暗橡 / 温带三混
+    table = boreal
+      ? ['pine', 'pine2', 'pine', 'birch']
+      : warm && dry
+        ? ['oak', 'oak', 'oak', 'oak2']
+        : wet
+          ? ['oak2', 'oak2', 'oak', 'birch']
+          : ['oak', 'oak2', 'birch', 'oak']
   }
-  if (season === 2) {
-    // 秋：红/金双种群 + 松
-    return ['autRed', 'autGold', 'pine', 'autRed', 'autGold', 'autRed'][v]
+  const species = table[(h2 * table.length) | 0]
+
+  // —— 密度门：林相相位 vs 气候阈值 ——
+  let thr = 0.34
+  if (warm && dry) thr = 0.60 // 干旱：狐树草原，树团稀缺
+  else if (wet && !boreal) thr = 0.22 // 湿润：密林满铺
+
+  if (grove < thr) {
+    // 开地/林窗：低概率狐树（草原孤树是视觉锚点）+ 稀疏下木
+    if (h1 < (warm && dry ? 0.10 : 0.05)) {
+      return mk(species, 1) // 狐树满尺寸（株距大 → 不重叠、更有孤树感）
+    }
+    if (h1 > 0.72 && h1 < (wet ? 0.86 : 0.80)) return mk('shrub', 1)
+    return null
   }
-  if (season === 0) {
-    // 春：返青橡 + 桦 + 松
-    return ['oak', 'birch', 'oak2', 'pine', 'birch', 'oak'][v]
+
+  // 树团内：成树概率随相位爬升（0.40 → 0.92）
+  const p = Math.min(0.92, 0.40 + (grove - thr) * 1.35)
+  if (h1 >= p) {
+    // 未成树 → 下木层灌木（只出现在深相位）或空地（林床/落叶可见）
+    if (h1 < Math.min(0.97, p + 0.22) && grove > thr + 0.18) return mk('shrub', 1)
+    return null
   }
-  // 夏（默认）：阔叶/针叶/白桦交替 —— 色相对比拉开（中距降采样下的可读性来源）
-  return ['oak', 'pine', 'birch', 'oak2', 'pine2', 'birch'][v]
+
+  // 尺寸梯度：深相位（密林核）大树占比高，边缘中小树混杂 → 冠层高度参差
+  const dens = grove - thr
+  const size = h4 < 0.30 + dens * 0.5 ? 1 : h4 < 0.78 ? 0.9 : 0.8
+  return mk(species, size)
 }
 
 /** 近树绘制（art 空间：8px/格；调用方已在 layer B，本函数内部包 0.25 缩放）。
- *  锚定：树干基座位 tile 底行；冠层自然越界到邻格上方（y 排序已处理遮挡）。 */
+ *  锚定：树干基座位 = tile 底行 + 整数抖动；冠层自然越界到邻格上方（y 排序已处理遮挡）。 */
 export function drawArtTree(
   wc: CanvasRenderingContext2D,
   tx: number, ty: number,
-  variant: number, season: number,
+  fctx: ForestCtx, season: number,
 ): void {
-  const name = treeSpeciesOf(variant, season, tx, ty)
-  if (!name) return
-  const cv = speciesCanvas(name)
+  const tr = treeAt(tx, ty, season, fctx)
+  if (!tr) return
+  const cv = speciesCanvas(tr.name, tr.size)
   if (!cv) return
   wc.save()
   wc.scale(0.25, 0.25)
-  // 落影（THB SHADOW：向右下的扁圆，alpha .32 —— 树「站」在地上）
+  const cx = tx * 8 + 4 + tr.ox
+  const feet = ty * 8 + 8 + tr.oy
+  // 落影（THB SHADOW：向右下的扁圆，alpha .30 —— 树「站」在地上；随抖动走）
   wc.fillStyle = 'rgba(28,20,12,0.30)'
-  wc.fillRect(tx * 8 + 1, ty * 8 + 6, 7, 2)
-  wc.drawImage(cv, tx * 8 + 4 - (cv.width >> 1), ty * 8 + 8 - cv.height)
+  wc.fillRect(cx - 3, feet - 2, 7, 2)
+  wc.drawImage(cv, cx - (cv.width >> 1), feet - cv.height)
   wc.restore()
 }
 
@@ -315,7 +415,7 @@ export function drawArtTree(
 export function drawFarTreesArt(
   wc: CanvasRenderingContext2D,
   tiles: readonly number[],
-  variants: ArrayLike<number>,
+  fctx: ForestCtx,
   season: number,
 ): void {
   wc.save()
@@ -324,11 +424,11 @@ export function drawFarTreesArt(
     const i = tiles[k]
     const tx = i % 256
     const ty = (i / 256) | 0
-    const name = treeSpeciesOf(variants[i], season, tx, ty)
-    if (!name) continue
-    const cv = speciesCanvas(name)
+    const tr = treeAt(tx, ty, season, fctx)
+    if (!tr) continue
+    const cv = speciesCanvas(tr.name, tr.size)
     if (!cv) continue
-    wc.drawImage(cv, tx * 8 + 4 - (cv.width >> 1), ty * 8 + 8 - cv.height)
+    wc.drawImage(cv, tx * 8 + 4 + tr.ox - (cv.width >> 1), ty * 8 + 8 + tr.oy - cv.height)
   }
   wc.restore()
 }
@@ -347,7 +447,7 @@ export function drawGroundFlora(wc: CanvasRenderingContext2D, tx: number, ty: nu
 /** QA：全部物种名（预览表用） */
 export const TREE_SPECIES = Object.keys(SPECIES)
 export function treeCanvasOf(name: string): HTMLCanvasElement | null {
-  return speciesCanvas(name)
+  return speciesCanvas(name, 1)
 }
 
 /** QA：节点侧预览钩子（bun scripts/world-sheet.ts 用；不触 DOM） */

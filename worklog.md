@@ -6106,3 +6106,33 @@ Stage Summary:
 - 冲车/投石机在战场环境中的辨识度复检；海带田/渔场水面环境实机复检
 - drawItem（地面物品）未迁移；MINI 档装备覆盖层不画；骑兵步频与马 gallop 联动
 - 建筑 MINI/DOT 档简化形（当前全档同图）
+
+## 2026-11-30 #91（美术工程三期·两缺陷根除 + Pages 部署线·用户直令轮）：动物管线门卫放行 + 自然林相系统，升位 v0.97-preview
+
+**用户指令**：①树木排列过于整齐/分布不合实际，根除 ②「所有动物并没有真实替换」③务必 push GitHub 并部署 **Cloudflare Pages**（workers.dev 大陆不可达）
+
+**缺陷一：动物从未走新管线（isArtUnit 门卫漏放行）**
+- 病根实证：draw.ts `isArtUnit()` v0.95 落地起只认 person/plane/mage/skeleton/whitewalker/vampire 六类——fauna.ts 44 种网格精灵 + SPRITES 注册表全部画好了，却被门卫挡在旧 sprites.ts 平涂路径外（git log -L 确认从未放行过）。用户所见「动物没有真实替换」即此
+- 修复：`return SPRITES[def.sprite] !== undefined`——动物/怪物全量进 art 管线（drawGridUnit：烘焙位图 1 blit/单位，描边+多色阶+四足步态+受击红闪原生继承）
+- 补齐随迁能力（对齐旧管线口径，放行后零功能回退）：水生门控（鱼/龟/鲨/海怪离水不画，蟹放宽沙滩）；幼年渐长（age < maxAge×0.14 → ×0.78→1.0）与巨躯/侏儒特质折进烘焙尺寸（scale.ts 像素安全通道，0.05 量化控缓存键）
+- 附带根除：engine.ts 三处 `RACES[u.race].hostile/predator/undead` 无守卫读（wallBlocks/wallBreach/死亡采集）——动态种窗口期 RACES[race] 可为 undefined，实测刷 [WB-RENDER] 帧错（dev overlay "1 Issue"）。防御性取值，未知种族保守视为敌性
+
+**缺陷二：树木整齐方阵（三源病根 → 四件套根治）**
+- 病根：①每树锚 tile 正中心 = 完美格点阵 ②treeSpeciesOf 逐格独立白噪声选种 = 物种花斑均匀不成林相 ③密度均匀（1/4 树+1/4 灌木+一半空）= 无树团无林窗
+- **自然林相系统（vegetation.ts 重写 treeAt）**：
+  - 林相相位 fbm(tx/9.5, ty/9.5, 3 octave)——树团/林窗/孤树草原的密度骨架；阈值随气候漂移（干旱 0.60 = 稀树草原、湿润 0.22 = 密林满铺、温带 0.34）
+  - 气候通道（engine.tempMap/moistMap，读档确定性重算）：寒地针叶纯林 / 温带三混 / 干旱纯橡孤树 / 湿润密暗橡——季节×气候带三维物种查表（冬季暖地保常绿、秋季红金分区）
+  - 整数亚格抖动 ox∈[-3,+3] oy∈[-2,+2]（1 art px = 1 设备 px → 零 AA 零亚像素糊化，像素纯度无损）
+  - 尺寸梯度 0.8/0.9/1.0（密林核大树占比高）+ 孤树恒满尺寸 → 冠层高度参差
+- 全输入确定性（seed+格位哈希+只读气候场）：同格重绘恒定、读档一致、不入存档
+- render.ts 接线：forestCtx 每帧一次构建（seed+temp+moist），近树/远树共用；旧 treeSpeciesOf/variant 依赖删除
+
+**QA 实录（agent-browser + VLM 视觉验收）**
+- tsc 零错误 / eslint 零告警 / 静态导出全绿（out/ 4.4M，49 文件）
+- 绵羊特写（zoom 16 暂停定格）VLM 确认：白色绒毛身体 + 深色描边 + 红棕头部 + 深色腿 + 脚下落影——「手绘像素精灵，不是纯色方块」
+- 森林中距（zoom 7）VLM 确认：树团聚集 + 疏密变化 + 位置错落不成行 + 秋季红金混少量常绿 + 树冠 2-3 色阶带描边——「符合程序化自然散布特征」
+- 排障花絮：agent-browser mouse wheel 缩放不生效 → 经 window.__wbEngine 直改 cam（zoomAnim/followId 需同时清）；动物会走 → speed=0 定格再拍；教程弹窗挡视野 → 「跳过教程」后再拍
+
+**部署线（本轮新立）**
+- Cloudflare **Pages**（用户明确：workers.dev 大陆不可达）：静态导出（export-static.sh 根路径形态）→ wrangler pages deploy 直接上传
+- 神谕 Worker（v3.0 全功能形态）保留在 cloudflare/ 目录不删——有 Pages 主体后 Worker 转为可选后端

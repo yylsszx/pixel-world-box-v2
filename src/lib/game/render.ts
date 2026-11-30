@@ -3,7 +3,7 @@ import type { Army, Building, Effect, Unit } from './types';
 import { T, R, RACES } from './types';
 import { drawArtUnit, drawArtShadow, isArtUnit } from './art/draw';
 import { drawArtBuilding } from './art/structures';
-import { drawArtTree, drawFarTreesArt } from './art/vegetation';
+import { drawArtTree, drawFarTreesArt, type ForestCtx } from './art/vegetation';
 import { drawDragon, drawFire, drawPerson, drawSheep, drawTornado, drawWolf, drawBear, drawDeer, drawPenguin, drawCamel, drawScorpion, drawSnake, drawSnowWolf, drawBoat, drawSkeleton, drawDemon, drawAngel, drawPhoenix, drawEnt, drawLich, drawHydra, drawMage, drawItem, drawTroll, drawOgre, drawWhiteWalker, drawVampire, drawKraken, drawSandworm, drawBasilisk, drawCaravan, drawEmergentCreature, drawEmergentMonster, drawPersonFine, drawQuadFine, drawChicken, drawPig, drawRabbit, drawFox, drawFish, drawCrab, drawTurtle, drawShark, drawHorse, drawEagle, drawPlane } from './sprites';
 import { visCacheFor } from './emergence';
 import { BUILDING_DEFS, BUILD_KINDS } from './types';
@@ -1013,7 +1013,9 @@ function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: Gam
   const season = engine.nature.season;
   if (tier >= LOD_TIER.FULL) {
     // 全档真精灵：远树也走 THB 物种（不参与深度排序 —— 距主体 ≥1.6 tile，冠溢出不会错误遮挡）
-    drawFarTreesArt(wc, tiles, engine.variant, season);
+    // v0.97：林相噪声 + 气候通道 + 亚格抖动（与近树同源 —— 跨 zoom 无风格跳变）
+    const fctx: ForestCtx = { seed: engine.seed, temp: engine.tempMap, moist: engine.moistMap };
+    drawFarTreesArt(wc, tiles, fctx, season);
     return;
   }
   const dotTier = tier === LOD_TIER.DOT;
@@ -1693,6 +1695,8 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   }
 
   // —— 3) 深度合绘：建筑本体（含受损冒烟）/ 近树全精灵 / 单位 —— 按 y 稳定排序 ——
+  // v0.97：森林上下文一次构建（seed + 气候场 → 林相噪声/物种/抖动全部确定性）
+  const forestCtx: ForestCtx = { seed: engine.seed, temp: engine.tempMap, moist: engine.moistMap };
   depthList.length = 0;
   for (let k = 0; k < visB.length; k++) depthItem(visB[k].y + 0.9, undefined, visB[k], undefined);
   for (let k = 0; k < visU.length; k++) depthItem(visU[k].ry ?? visU[k].y, visU[k], undefined, undefined);
@@ -1723,7 +1727,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
         wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 树在内部包 0.25 → 8px/格）
         const ti = it.ti;
         const tx = ti % 256, ty = (ti / 256) | 0;
-        drawArtTree(wc, tx, ty, engine.variant[ti], engine.nature.season); // THB 全精灵树（全档同源）
+        drawArtTree(wc, tx, ty, forestCtx, engine.nature.season); // THB 全精灵树（林相 + 抖动）
       }
     } catch (err) {
       // 深度 pass 隔离：单个建筑/树绘制异常只损失该项，不击穿整帧（与单位隔离同口径）

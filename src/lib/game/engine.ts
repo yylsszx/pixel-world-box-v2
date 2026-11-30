@@ -4421,7 +4421,8 @@ export class GameEngine {
         this.addEvent('hydra', '最后一颗头颅垂下了——这条熬过两次斩首的老蛇终于真正死去', { x: u.x, y: u.y });
       }
       // Task 38 在线采集：野生动物遭遇会话死亡结算（饿死 = 捕食者断粮；Map 空查 no-op）
-      collectUnitDead(u.id, (u.food ?? 70) <= 0 && RACES[u.race].predator && !RACES[u.race].undead);
+      const rd0 = RACES[u.race]; // v0.97 防御：动态种窗口期 RACES[race] 可为 undefined
+      collectUnitDead(u.id, (u.food ?? 70) <= 0 && !!rd0 && rd0.predator && !rd0.undead);
       if (u.civ >= 0 && this.civs[u.civ]) this.civs[u.civ].pop--;
       // 家族送葬：族人倒下（僵尸转化不触发此处 —— 血脉延续到亡者军团，家族成员数不减）
       if (u.fam != null) {
@@ -7660,7 +7661,8 @@ export class GameEngine {
     const b = this.buildings[this.bIdx.get(i) ?? -1];
     if (!b || b.civ === u.civ) return false; // 己方城墙自家随便走
     if (u.civ >= 0) return this.atWar(b.civ, u.civ); // 中立/盟友通行，交战国被拦
-    return RACES[u.race].hostile; // 无国籍野怪：天生敌意者被拦（狼/僵尸等），走兽野兽通行
+    const rd = RACES[u.race]; // v0.97 防御：动态种窗口期/脏档下 RACES[race] 可能 undefined（实测 WB-RENDER 帧错来源）
+    return rd ? rd.hostile : true; // 未知种族保守视为敌性（被墙拦，不崩帧）
   }
 
   /** 破墙纪律：被敌墙拦停的围攻者就地攻墙（不再随机弹开游荡——围城部队对墙保持持续压力）。
@@ -7679,7 +7681,8 @@ export class GameEngine {
     if (wall < 0) return false; // 非墙拦截（地形）→ 走原绕行逻辑
     const b = this.buildings[this.bIdx.get(wall) ?? -1];
     if (!b) return false;
-    const foe = u.civ >= 0 ? this.atWar(b.civ, u.civ) : (RACES[u.race].hostile && !RACES[u.race].predator);
+    const rd = RACES[u.race]; // v0.97 防御：同 wallBlocks —— 未知种族不砸墙不崩帧
+    const foe = u.civ >= 0 ? this.atWar(b.civ, u.civ) : (!!rd && rd.hostile && !rd.predator);
     if (!foe) return false;
     if (u.cd <= 0) {
       u.cd = 14;

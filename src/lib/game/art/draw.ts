@@ -6,7 +6,7 @@
 
 import type { GameEngine } from '../engine'
 import type { Unit } from '../types'
-import { R, RACES } from '../types'
+import { R, RACES, T } from '../types'
 import { paintPerson, resolveAgeStage, pseudoSex, pseudoAppearance, type PersonSpec, type PersonRaceKey, PERSON_CELL, FEET_ROW, personHeightOf } from './people'
 import { blitPerson } from './peoplecache'
 import { bakeGrid, gridWidth, gridHeight, paintGrid, type Grid, type GridPalette } from './grid'
@@ -102,13 +102,16 @@ export const PERSON_RACE: Record<number, PersonRaceKey> = {
   [R.MAGE]: 'mage', [R.SKELETON]: 'skeleton', [R.WHITEWALKER]: 'whitewalker', [R.VAMPIRE]: 'vampire',
 }
 
-/** 该单位是否走 art 新管线 */
+/** 该单位是否走 art 新管线。
+ *  v0.97 修复：SPRITES 注册表（44 种动物/怪物）正式放行 —— v0.95 起
+ *  门卫只认人形系，动物精灵全画好了却被挡在旧平涂路径外（「动物没有真实替换」病根）。 */
 export function isArtUnit(def: { sprite: string } | undefined, u?: Unit): boolean {
   if (!def) return false
   if (u && (u.boat || (u.caravan ?? 0) > 0)) return true
   if (def.sprite === 'person') return true
   if (def.sprite === 'plane') return true
-  return PERSON_RACE_LOOKUP.has(def.sprite)
+  if (PERSON_RACE_LOOKUP.has(def.sprite)) return true
+  return SPRITES[def.sprite] !== undefined
 }
 const PERSON_RACE_LOOKUP = new Set(['mage', 'skeleton', 'whitewalker', 'vampire'])
 
@@ -428,13 +431,31 @@ function drawMountedArt(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
 function drawGridUnit(engine: GameEngine, u: Unit, def: (typeof RACES)[number], wc: CanvasRenderingContext2D, fc: number): void {
   const sd = SPRITES[def.sprite]
   if (!sd) return
+  // —— 水生门控（与旧管线同口径：鱼/龟/鲨/海怪离水不画，蟹放宽到沙滩） ——
+  const sp = def.sprite
+  if (sp === 'fish' || sp === 'turtle' || sp === 'shark' || sp === 'kraken') {
+    const t = engine.terrain[(u.y | 0) * 256 + (u.x | 0)]
+    if (t !== T.WATER && t !== T.DEEP) return
+  } else if (sp === 'crab') {
+    const t = engine.terrain[(u.y | 0) * 256 + (u.x | 0)]
+    if (t !== T.WATER && t !== T.DEEP && t !== T.SAND) return
+  }
   const rx = u.rx ?? u.x
   const ry = u.ry ?? u.y
   const artX = rx * 8
   const artFeet = ry * 8 + 7
   const vis = def.vis
   const g = sd.frames[frameOf(u, sd, fc)] ?? sd.frames[0]
-  const size = sd.size ?? 1
+
+  // —— 体量系数：幼年渐长 + 巨躯/侏儒特质，折进烘焙尺寸（像素安全通道） ——
+  //  量化到 0.05 步长控制烘焙缓存键数；幼兽小头身（小鹿/狼崽肉眼可辨）。
+  let k = 1
+  if (u.trait === 'giant') k = 1.45
+  else if (u.trait === 'tiny') k = 0.72
+  if (!def.flying && !def.aquatic && def.maxAge > 0 && u.age < def.maxAge * 0.14) {
+    k *= 0.78 + (u.age / (def.maxAge * 0.14)) * 0.22
+  }
+  const size = Math.max(0.45, Math.round((sd.size ?? 1) * k * 20) / 20)
 
   // 涌现物种：直绘 + vis 漂移色 + 特征覆盖（稀有，免烘焙；缩放走变换）
   if (vis) {
