@@ -30,6 +30,7 @@ import {
   restore as onlineRestore, setEvalSeed, qaInjectEpisodes, type Intensity, type OnlineSnapshot,
 } from './online/online-store';
 import * as sprites from './sprites';
+import { drawGroundFlora } from './art/vegetation';
 
 const pairKey = (a: number, b: number) => (a < b ? `${a}-${b}` : `${b}-${a}`);
 const idx = (x: number, y: number) => y * W + x;
@@ -17751,6 +17752,13 @@ export class GameEngine {
       } else if (tt === T.GRASS) {
         // —— 草地生境：野花/草簇/石子（variant 哈希确定性，一劳永逸 bake） ——
         const h = (this.variant[i] * 2654435761 + i * 40503) >>> 0;
+        if (h % 59 === 0) {
+          // —— 草原灌木（THB 植被）：稀有立姿下木层（8px/格 art 空间） ——
+          propsCtx.save();
+          propsCtx.scale(0.5, 0.5);
+          drawGroundFlora(propsCtx, x, y, 'shrub');
+          propsCtx.restore();
+        } else {
         const m = h % 31;
         if (m < 3) {
           const FLOWER = ['#e5696d', '#ffd93d', '#f2ead8', '#c793e8'];
@@ -17765,10 +17773,17 @@ export class GameEngine {
           propsCtx.fillStyle = 'rgba(148,144,136,0.8)';
           propsCtx.fillRect(x * 4 + (h & 1), y * 4 + ((h >> 4) & 1), 1, 1);
         }
+        }
       } else if (tt === T.SAND) {
-        // —— 沙地：风蚀沙纹与零星沙砾 ——
+        // —— 沙地：风蚀沙纹与零星沙砾；稀有仙人掌立姿 ——
         const h = (this.variant[i] * 2654435761 + i * 9127) >>> 0;
-        if (h % 13 === 0) {
+        if (h % 53 === 0) {
+          // —— 荒漠仙人掌（THB 植被）：极稀有立姿道具（8px/格 art 空间） ——
+          propsCtx.save();
+          propsCtx.scale(0.5, 0.5);
+          drawGroundFlora(propsCtx, x, y, 'cactus');
+          propsCtx.restore();
+        } else if (h % 13 === 0) {
           propsCtx.fillStyle = 'rgba(238,222,168,0.55)';
           propsCtx.fillRect(x * 4, y * 4 + (h & 1), 2, 1);
           propsCtx.fillStyle = 'rgba(214,192,140,0.5)';

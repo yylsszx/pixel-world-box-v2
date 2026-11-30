@@ -54,15 +54,17 @@ export function paintGrid(ctx: CanvasRenderingContext2D, g: Grid, pal: GridPalet
   }
 }
 
-/** 网格 → 紧凑 offscreen 画布（含自动描边；烘焙一次，blit 多次）。 */
-export function bakeGrid(g: Grid, pal: GridPalette): HTMLCanvasElement {
+/** 网格 → 紧凑 offscreen 画布（含自动描边；烘焙一次，blit 多次）。
+ *  auto = false：平贴地块（农田/海带田等）—— 属于大地而非立于其上的物，
+ *  不加 INK 外轮廓（THB finishGround 同规：以自身深色收边）。 */
+export function bakeGrid(g: Grid, pal: GridPalette, auto = true): HTMLCanvasElement {
   const w = gridWidth(g)
   const h = gridHeight(g)
   const cv = document.createElement('canvas')
   cv.width = Math.max(1, w)
   cv.height = Math.max(1, h)
   const ctx = cv.getContext('2d')!
-  paintGrid(ctx, g, pal, 0, 0, true)
+  paintGrid(ctx, g, pal, 0, 0, auto)
   return cv
 }
 

@@ -2,7 +2,9 @@
 import type { Army, Building, Effect, Unit } from './types';
 import { T, R, RACES } from './types';
 import { drawArtUnit, drawArtShadow, isArtUnit } from './art/draw';
-import { drawBuilding, drawDragon, drawFire, drawPerson, drawSheep, drawTornado, drawWolf, drawBear, drawDeer, drawPenguin, drawCamel, drawScorpion, drawSnake, drawSnowWolf, drawBoat, drawSkeleton, drawDemon, drawAngel, drawPhoenix, drawEnt, drawLich, drawHydra, drawMage, drawItem, drawTroll, drawOgre, drawWhiteWalker, drawVampire, drawKraken, drawSandworm, drawBasilisk, drawCaravan, drawEmergentCreature, drawEmergentMonster, drawPersonFine, drawQuadFine, drawChicken, drawPig, drawRabbit, drawFox, drawFish, drawCrab, drawTurtle, drawShark, drawHorse, drawEagle, drawPlane, drawTree } from './sprites';
+import { drawArtBuilding } from './art/structures';
+import { drawArtTree, drawFarTreesArt } from './art/vegetation';
+import { drawDragon, drawFire, drawPerson, drawSheep, drawTornado, drawWolf, drawBear, drawDeer, drawPenguin, drawCamel, drawScorpion, drawSnake, drawSnowWolf, drawBoat, drawSkeleton, drawDemon, drawAngel, drawPhoenix, drawEnt, drawLich, drawHydra, drawMage, drawItem, drawTroll, drawOgre, drawWhiteWalker, drawVampire, drawKraken, drawSandworm, drawBasilisk, drawCaravan, drawEmergentCreature, drawEmergentMonster, drawPersonFine, drawQuadFine, drawChicken, drawPig, drawRabbit, drawFox, drawFish, drawCrab, drawTurtle, drawShark, drawHorse, drawEagle, drawPlane } from './sprites';
 import { visCacheFor } from './emergence';
 import { BUILDING_DEFS, BUILD_KINDS } from './types';
 import { GameEngine } from './engine';
@@ -1004,14 +1006,21 @@ function depthItem(y: number, u?: Unit, b?: Building, ti?: number): DepthItem {
   return it;
 }
 
-/** 远树简绘（批量同色：冠块 + 主干；DOT 档只画冠块）—— 调色与 drawTree 同源（季节四色）
- *  性能：fillStyle 按色分组批量（双色种群 → 两轮），免逐树设色 */
-function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: GameEngine, dotTier: boolean) {
+/** 远树绘制：FULL/FINE 档用真精灵（与近树同物种同季节 —— 跨 zoom 无风格跳变）；
+ *  MINI 档冠+干简绘；DOT 档只画冠块 —— 调色与 THB 植被同源（季节四色）
+ *  性能：色块档 fillStyle 按色分组批量；精灵档为烘焙位图 1 blit/树（缓存命中） */
+function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: GameEngine, tier: number) {
   const season = engine.nature.season;
-  // 季节冠色（与 drawTree 主色同族：春嫩绿 / 夏深绿 / 秋金红 / 冬秃枝）
-  const canopy = season === 2 ? ['#c9a13b', '#c96a2d'] : season === 3 ? ['#4a3826', '#5a4630'] : ['#3f7a2e', '#356b26'];
+  if (tier >= LOD_TIER.FULL) {
+    // 全档真精灵：远树也走 THB 物种（不参与深度排序 —— 距主体 ≥1.6 tile，冠溢出不会错误遮挡）
+    drawFarTreesArt(wc, tiles, engine.variant, season);
+    return;
+  }
+  const dotTier = tier === LOD_TIER.DOT;
+  // 季节冠色（THB 植被色调：春/夏森绿 → 秋红金 → 冬枯褐）
+  const canopy = season === 2 ? ['#c4683e', '#d6ae4e'] : season === 3 ? ['#6e4d30', '#4e3622'] : ['#4f6838', '#3d5230'];
   if (!dotTier) {
-    wc.fillStyle = '#5a4028';
+    wc.fillStyle = '#6e4d30'; // BARK_MID
     for (let k = 0; k < tiles.length; k++) {
       const i = tiles[k];
       wc.fillRect((i % 256) * 4 + 1, (((i / 256) | 0) * 4) + 1, 1, 3); // 主干（先行批量）
@@ -1024,32 +1033,6 @@ function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: Gam
       wc.fillRect((i % 256) * 4, ((i / 256) | 0) * 4 - 2, 4, 4);
     }
   }
-}
-
-/** 近树迷你档（MINI 档专用：5 rect 小树，仍入 y 排序 —— 与迷你单位同密度；
- *  FULL/FINE 档才用完整 drawTree —— 密林大种群下免 700 棵 × 18 rect 的重绘） */
-function drawTreeMini(wc: CanvasRenderingContext2D, x: number, y: number, variant: number, season: number) {
-  const px = x * 4;
-  const py = y * 4;
-  wc.fillStyle = 'rgba(0,0,0,0.2)';
-  wc.fillRect(px, py + 3, 4, 1); // 根影
-  const dark = variant % 3 === 0;
-  if (season === 3) {
-    wc.fillStyle = '#4a3826';
-    wc.fillRect(px + 1, py - 1, 2, 4);
-    if (dark) { wc.fillStyle = 'rgba(238,244,248,0.95)'; wc.fillRect(px + 1, py - 2, 2, 1); }
-    return;
-  }
-  const gold = season === 2 && (variant & 1) === 0;
-  const red = season === 2 && !gold;
-  const c1 = red ? (dark ? '#a04426' : '#c96a2d') : gold ? (dark ? '#b8862f' : '#c9a13b') : (dark ? '#356b26' : '#3f7a2e');
-  const c2 = red ? '#8c3818' : gold ? '#a5761f' : '#2c5a20';
-  wc.fillStyle = c1;
-  wc.fillRect(px - 1, py, 6, 3); // 冠底层
-  wc.fillStyle = c2;
-  wc.fillRect(px, py - 2, 4, 2); // 冠顶
-  wc.fillStyle = '#5a4028';
-  wc.fillRect(px + 1, py + 2, 1, 2); // 主干
 }
 
 //（近树判定已改为 stampNearTrees 反向盖章 —— 见上；本函数已删）
@@ -1697,10 +1680,15 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
       }
     }
   }
-  // 远树（DOT 档色块 / 其余冠+干简绘）：主体之下、地面 decals 之上（距离主体 ≥1.6 tile，不可能错误遮挡）
+  // 远树（FULL+ 真精灵 / MINI 冠+干简绘 / DOT 色块）：主体之下、地面 decals 之上
+  //（距离主体 ≥1.6 tile，不可能错误遮挡）
   if (farTreeScratch.length > 0) {
-    wc.setTransform(2, 0, 0, 2, 0, 0); // 基变换坐标（4px/格）
-    drawFarTrees(wc, farTreeScratch, engine, tier === LOD_TIER.DOT);
+    if (tier >= LOD_TIER.FULL) {
+      wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 树内部包 0.25）
+    } else {
+      wc.setTransform(2, 0, 0, 2, 0, 0); // 基变换坐标（4px/格）
+    }
+    drawFarTrees(wc, farTreeScratch, engine, tier);
     wc.setTransform(4, 0, 0, 4, 0, 0); // 回层 B
   }
 
@@ -1717,39 +1705,25 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
         wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（×2 精灵坐标系）
         drawUnitSprite(engine, it.u, wc);
       } else if (it.b !== undefined) {
-        wc.setTransform(2, 0, 0, 2, 0, 0); // 基变换（4px/格 ×4 坐标）
+        wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 建筑在内部包 0.25 → 8px/格）
         const b = it.b;
         const civ = engine.civs[b.civ];
         if (!civ || !civ.alive) continue;
         const bhp = engine.bHp.get(b.i);
         const bMax = BUILDING_DEFS[b.kind]?.hp ?? 70;
         const bRatio = bhp != null ? bhp / bMax : 1;
-        drawBuilding(wc, b, civ.color, engine.buildTierOf(b.kind, civ), bRatio, frameCount, nightNow, b.kind === BUILD_KINDS.HOUSE ? engine.bedCountAt(b.i) : 0);
-        // —— 原子级：受损建筑冒烟（耐久 <60% 轻烟，<30% 浓烟 + 火点）——
-        if (bhp != null && bRatio < 0.6) {
-          const heavy = bRatio < 0.3;
-          const flick = ((frameCount >> 2) + b.i) & 3;
-          const sx = b.x * 4 + 2 + ((b.i % 3) - 1) * 2;
-          const sy = b.y * 4 - 8;
-          for (let q = 0; q < (heavy ? 3 : 2); q++) {
-            const ph = (flick + q) & 3;
-            wc.fillStyle = heavy ? 'rgba(70,64,58,0.75)' : 'rgba(110,104,96,0.6)';
-            wc.fillRect(sx + (ph === 1 ? 2 : ph === 3 ? -2 : 0), sy - q * 4 - (ph >> 1) * 2, 4 - (q > 1 ? 2 : 0), 2);
-          }
-          if (heavy && frameCount % 8 < 4) {
-            wc.fillStyle = '#ff9b2d';
-            wc.fillRect(sx, sy - 14, 2, 2);
-          }
-          wc.fillStyle = 'rgba(20,16,12,0.55)';
-          wc.fillRect(b.x * 4 + 2, b.y * 4 - 4, 2, 4);
-          if (heavy) wc.fillRect(b.x * 4 + 6, b.y * 4 - 2, 2, 2);
-        }
+        drawArtBuilding(wc, b, civ.color, {
+          tier: engine.buildTierOf(b.kind, civ),
+          hpRatio: bRatio,
+          fc: frameCount,
+          night: nightNow,
+          bedN: b.kind === BUILD_KINDS.HOUSE ? engine.bedCountAt(b.i) : 0,
+        });
       } else if (it.ti !== undefined) {
-        wc.setTransform(2, 0, 0, 2, 0, 0); // 基变换（drawTree 4px/格）
+        wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 树在内部包 0.25 → 8px/格）
         const ti = it.ti;
         const tx = ti % 256, ty = (ti / 256) | 0;
-        if (tier === LOD_TIER.MINI) drawTreeMini(wc, tx, ty, engine.variant[ti], engine.nature.season); // 迷你档小树（同密度）
-        else drawTree(wc, tx, ty, engine.variant[ti], engine.nature.season); // 全/精绘档完整树
+        drawArtTree(wc, tx, ty, engine.variant[ti], engine.nature.season); // THB 全精灵树（全档同源）
       }
     } catch (err) {
       // 深度 pass 隔离：单个建筑/树绘制异常只损失该项，不击穿整帧（与单位隔离同口径）

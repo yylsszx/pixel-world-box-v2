@@ -1,6 +1,6 @@
 # 开源素材致谢（ASSETS CREDITS）
 
-## v0.95 单位美术管线
+## v0.96 建筑/植被/地形美术管线
 
 ### The Human Box（主要来源）
 
@@ -20,6 +20,15 @@
     原样移植（含手工描边，`src/lib/game/art/fauna.ts`）。
   - `pixel-art/palette.ts` 的 46 色 Apollo 主色板（AdamCYounis 作）及
     ROOF/WALL 材质梯（`src/lib/game/art/palette.ts`）。
+  - `vegetation-sprites.ts` 的 9 种植被网格（阔绿橡/密暗橡/锥形松/暗针叶松/
+    白桦/秋红橡/秋金橡/冬季秃枝/仙人掌/灌木）—— 原样移植含专属植被色板
+    （`src/lib/game/art/vegetation.ts`）。
+  - `pixel-art/buildings/kit.ts` 的建筑作画体系（legend 字母调色、slabRoof
+    瓦垄正坡顶、gable 山墙、wall 受光墙、雉堞、窗/门/烟囱印模）—— 移植为
+    CharArt 字符画布套件（`src/lib/game/art/structures.ts`），20 种建筑画家
+    为本仓库按同一规范新绘。
+  - `art-palette.ts` 的地形色（OCEAN 六梯 / GRASS / SAND / ROCK / SNOW /
+    BIOME_TONES）—— 用于地形基色调色（`src/lib/game/constants.ts`）。
 
 The Human Box 的上游与致谢链在此完整保留：
 
@@ -32,6 +41,8 @@ The Human Box 的上游与致谢链在此完整保留：
 
 - 本版本新增绘制的动物/怪物/载具网格（羊/熊/企鹅/骆驼/蝎/蛇/马/鸡/猪/狐/蟹/龟/鲨/鹰/
   龙/恶魔/天使/凤凰/树人/巫妖/巨魔/食人魔/克拉肯/沙虫/蛇怪/九头蛇/独木舟/帆船/轮船/商队/巡逻机）
+  与全部建筑网格（住宅/王都/箭塔/农田/兵营/城堡/港口/图书馆/集市/神殿/城墙/渔场/
+  冲车/投石机/矿井/海带田/石油平台/大金字塔/大灯塔/大教堂及其时代/施工阶段变体）
   按上述同一套规范（Apollo 色板、INK 描边、三平色、左上光源）手绘，
   为本仓库原创内容，与游戏源码同许可。
 - 本仓库游戏源码许可不变（仅供学习交流）。

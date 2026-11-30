@@ -40,28 +40,28 @@ export const HOUSE_CAP = 4; // population per house
 
 // ---------- terrain base colors ----------
 export const TERRAIN_RGB: [number, number, number][] = [
-  [31, 62, 107], // DEEP
-  [56, 113, 163], // WATER
-  [222, 203, 141], // SAND
-  [104, 152, 60], // GRASS
-  [72, 116, 50], // FOREST (ground under trees)
+  [28, 61, 76], // DEEP（THB OCEAN.deep）
+  [35, 80, 93], // WATER（THB OCEAN.open）
+  [199, 164, 104], // SAND（THB SAND.desert —— 荒漠陶土金）
+  [125, 139, 74], // GRASS（THB GRASS.base —— 橄榄绿）
+  [79, 104, 56], // FOREST（THB FOREST.mid —— 林下地被）
   [130, 137, 96], // HILL
-  [122, 122, 126], // MOUNTAIN
-  [228, 235, 240], // SNOW
+  [133, 123, 105], // MOUNTAIN（THB ROCK.mid —— 暖石色）
+  [236, 238, 228], // SNOW（THB SNOW.lit —— 暖白）
   [235, 90, 30], // LAVA
-  [66, 58, 51], // BURNT
+  [74, 63, 58], // BURNT（THB BIOME_TONES.volcanic）
   [172, 210, 228], // ICE（冰面：冻结的水）
-  [88, 96, 50], // SWAMP（沼泽：浑浊的绿褐湿地）
+  [95, 110, 72], // SWAMP（THB BIOME_TONES.wetland）
 ];
 
-// ---------- 水深分层调色（深度打磨：近岸浅礁 → 陆架 → 深渊的色彩纵深） ----------
+// ---------- 水深分层调色（THB OCEAN 六梯：深渊→陆架→浅濑的色彩纵深） ----------
 /** 普通水面按距岸距离分级：0 浅礁（绿松石）/ 1 近岸 / 2 开阔海域 */
 export const WATER_TIER_RGB: [number, number, number][] = [
-  [106, 194, 182], [79, 149, 171], [56, 113, 163],
+  [74, 128, 121], [46, 101, 105], [35, 80, 93],
 ];
 /** 深海按邻接关系分级：3 陆架（邻普通水）/ 4 深渊 */
 export const DEEP_TIER_RGB: [number, number, number][] = [
-  [43, 87, 133], [30, 58, 102],
+  [28, 61, 76], [22, 48, 61],
 ];
 /** 可融合的软土地形（群系边缘抖动过渡用：山/岩浆/冰除外；末位 = 沼泽） */
 export const SOFT_TERRAIN = [false, false, true, true, true, true, false, true, false, true, false, true];

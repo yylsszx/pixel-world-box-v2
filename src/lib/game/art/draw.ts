@@ -10,6 +10,7 @@ import { R, RACES } from '../types'
 import { paintPerson, resolveAgeStage, pseudoSex, pseudoAppearance, type PersonSpec, type PersonRaceKey, PERSON_CELL, FEET_ROW, personHeightOf } from './people'
 import { blitPerson } from './peoplecache'
 import { bakeGrid, gridWidth, gridHeight, paintGrid, type Grid, type GridPalette } from './grid'
+import { bakeGridScaled } from './scale'
 import {
   SHARED_PAL, RABBIT, RABBIT_PAL, DEER, DEER_PAL, BOAR, BOAR_PAL, BIRD, BIRD_PAL, GOLDBIRD, GOLDBIRD_PAL,
   WOLF, WOLF_PAL, SNOWWOLF_PAL, DOG, DOG_PAL, FISH, FISH_PAL,
@@ -46,34 +47,40 @@ interface SpriteDef {
   facesRight: boolean
   /** 步态频率（帧计数右移位数；0 = 静态） */
   hop: number
+  /** 大小重平衡：烘焙缩放系数（动物整体调小一档；1 = 原尺寸） */
+  size?: number
 }
 
 const D = (frames: Grid[], pal: GridPalette, opts?: Partial<SpriteDef>): SpriteDef => ({
-  frames, pal, auto: true, facesRight: true, hop: 3, ...opts,
+  frames, pal, auto: true, facesRight: true, hop: 3, size: 1, ...opts,
 })
 
+// —— 大小重平衡（v0.96）：人与动物相近、人略大 ——
+// 人形基准 16px → 18px（×1.125）；大动物缩到 10-13px、小动物微收，
+// 巨怪保持体量。全部走「材质缩放 + 重描边」的像素安全通道（scale.ts）。
+
 export const SPRITES: Record<string, SpriteDef> = {
-  sheep: D(SHEEP, SHEEP_PAL),
-  wolf: D(WOLF, WOLF_PAL, { auto: false }),
-  snowwolf: D(WOLF, SNOWWOLF_PAL, { auto: false }),
-  bear: D(BEAR, BEAR_PAL),
-  deer: D(DEER, DEER_PAL, { auto: false, facesRight: false }),
-  penguin: D(PENGUIN, PENGUIN_PAL),
-  camel: D(CAMEL, CAMEL_PAL),
-  scorpion: D(SCORPION, SCORPION_PAL, { hop: 2 }),
-  snake: D(SNAKE, SNAKE_PAL, { hop: 4 }),
-  chicken: D(CHICKEN, CHICKEN_PAL, { hop: 2 }),
-  pig: D(PIG, PIG_PAL),
-  rabbit: D(RABBIT, RABBIT_PAL, { hop: 2 }),
-  fox: D(FOX, FOX_PAL),
-  crab: D(CRAB, CRAB_PAL, { hop: 2 }),
-  turtle: D(TURTLE, TURTLE_PAL, { hop: 4 }),
+  sheep: D(SHEEP, SHEEP_PAL, { size: 0.85 }),
+  wolf: D(WOLF, WOLF_PAL, { auto: false, size: 0.8 }),
+  snowwolf: D(WOLF, SNOWWOLF_PAL, { auto: false, size: 0.8 }),
+  bear: D(BEAR, BEAR_PAL, { size: 0.78 }),
+  deer: D(DEER, DEER_PAL, { auto: false, facesRight: false, size: 0.82 }),
+  penguin: D(PENGUIN, PENGUIN_PAL, { size: 0.9 }),
+  camel: D(CAMEL, CAMEL_PAL, { size: 0.85 }),
+  scorpion: D(SCORPION, SCORPION_PAL, { hop: 2, size: 0.9 }),
+  snake: D(SNAKE, SNAKE_PAL, { hop: 4, size: 0.9 }),
+  chicken: D(CHICKEN, CHICKEN_PAL, { hop: 2, size: 0.9 }),
+  pig: D(PIG, PIG_PAL, { size: 0.85 }),
+  rabbit: D(RABBIT, RABBIT_PAL, { hop: 2, size: 0.9 }),
+  fox: D(FOX, FOX_PAL, { size: 0.85 }),
+  crab: D(CRAB, CRAB_PAL, { hop: 2, size: 0.9 }),
+  turtle: D(TURTLE, TURTLE_PAL, { hop: 4, size: 0.9 }),
   fish: D(FISH, FISH_PAL, { hop: 2 }),
-  shark: D(SHARK, SHARK_PAL, { hop: 4 }),
-  horse: D([HORSE_STAND, HORSE_WALK_A, HORSE_STAND, HORSE_WALK_B], HORSE_PAL, { hop: 2 }),
-  eagle: D([EAGLE_A, EAGLE_B], EAGLE_PAL, { hop: 2 }),
-  bird: D(BIRD, BIRD_PAL),
-  goldbird: D(GOLDBIRD, GOLDBIRD_PAL),
+  shark: D(SHARK, SHARK_PAL, { hop: 4, size: 0.85 }),
+  horse: D([HORSE_STAND, HORSE_WALK_A, HORSE_STAND, HORSE_WALK_B], HORSE_PAL, { hop: 2, size: 0.85 }),
+  eagle: D([EAGLE_A, EAGLE_B], EAGLE_PAL, { hop: 2, size: 0.85 }),
+  bird: D(BIRD, BIRD_PAL, { size: 0.9 }),
+  goldbird: D(GOLDBIRD, GOLDBIRD_PAL, { size: 0.9 }),
   dragon: D([DRAGON_A, DRAGON_B], DRAGON_PAL, { hop: 4 }),
   demon: D([DEMON_A, DEMON_B], DEMON_PAL, { hop: 3 }),
   angel: D([ANGEL_A, ANGEL_B], ANGEL_PAL, { hop: 3 }),
@@ -122,23 +129,28 @@ function hurtPal(pal: GridPalette): GridPalette {
   return out
 }
 
-function bakedSprite(key: string, g: Grid, pal: GridPalette, auto: boolean, flip: boolean, hurt: boolean): HTMLCanvasElement | null {
+function bakedSprite(key: string, g: Grid, pal: GridPalette, auto: boolean, flip: boolean, hurt: boolean, size = 1): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null
-  const ck = `${key}|${flip ? 1 : 0}|${hurt ? 1 : 0}`
+  const ck = `${key}|${flip ? 1 : 0}|${hurt ? 1 : 0}|${Math.round(size * 100)}`
   let cv = bakeCache.get(ck)
   if (!cv) {
-    const w = gridWidth(g), h = gridHeight(g)
-    cv = document.createElement('canvas')
-    cv.width = w; cv.height = h
-    const c = cv.getContext('2d')!
-    if (flip) {
-      c.save()
-      c.translate(w, 0)
-      c.scale(-1, 1)
-      paintGrid(c, g, hurt ? hurtPal(pal) : pal, 0, 0, auto)
-      c.restore()
+    if (size !== 1) {
+      // 缩放烘焙：材质缩放 + 重描边/补缝（scale.ts —— 描边永远闭合）
+      cv = bakeGridScaled(g, hurt ? hurtPal(pal) : pal, auto, flip, size)
     } else {
-      paintGrid(c, g, hurt ? hurtPal(pal) : pal, 0, 0, auto)
+      const w = gridWidth(g), h = gridHeight(g)
+      cv = document.createElement('canvas')
+      cv.width = w; cv.height = h
+      const c = cv.getContext('2d')!
+      if (flip) {
+        c.save()
+        c.translate(w, 0)
+        c.scale(-1, 1)
+        paintGrid(c, g, hurt ? hurtPal(pal) : pal, 0, 0, auto)
+        c.restore()
+      } else {
+        paintGrid(c, g, hurt ? hurtPal(pal) : pal, 0, 0, auto)
+      }
     }
     bakeCache.set(ck, cv)
   }
@@ -213,9 +225,20 @@ export function drawArtPerson(engine: GameEngine, u: Unit, def: (typeof RACES)[n
   const raceKey = PERSON_RACE[u.race] ?? 'human'
   const moving = movingOf(u)
 
-  // 睡姿横置
+  // —— 大小重平衡：人形基准 ×1.125（16→18px，锚定脚底）+ 巨躯/侏儒叠加 ——
+  const traitK = u.trait === 'giant' ? 1.45 : u.trait === 'tiny' ? 0.72 : 1
+  const k = PERSON_BASE_SCALE * traitK
+
+  // 睡姿横置（同基准缩放）
   if (u.sleep) {
+    wc.save()
+    if (k !== 1) {
+      wc.translate(artX, artFeet)
+      wc.scale(k, k)
+      wc.translate(-artX, -artFeet)
+    }
     drawSleepArt(wc, u, raceKey, cloth, artX, artFeet, fc)
+    wc.restore()
     return
   }
 
@@ -239,26 +262,25 @@ export function drawArtPerson(engine: GameEngine, u: Unit, def: (typeof RACES)[n
     tatter: u.id % 3,
   }
 
-  // —— 形变包装：巨躯 ×1.45 / 侏儒 ×0.72 / 受击挤压（全部锚定脚底） ——
-  const scale = u.trait === 'giant' ? 1.45 : u.trait === 'tiny' ? 0.72 : 1
+  // —— 形变包装：基准放大 + 巨躯/侏儒 + 受击挤压（全部锚定脚底） ——
   const hu = u.hurt
   let squash = 0
-  if (hu > 14 && scale === 1) squash = Math.min(1, (hu - 14) / 10)
+  if (hu > 14 && traitK === 1) squash = Math.min(1, (hu - 14) / 10)
 
   wc.save()
-  if (scale !== 1) {
+  if (k !== 1) {
     wc.translate(artX, artFeet)
-    wc.scale(scale, scale)
+    wc.scale(k, k)
     wc.translate(-artX, -artFeet)
-  } else if (squash > 0) {
+  }
+  if (squash > 0) {
     wc.translate(artX, artFeet)
     wc.scale(1 + 0.22 * squash, 1 - 0.26 * squash)
     wc.translate(-artX, -artFeet)
   }
 
-  const height = personHeightOf(raceKey, spec.stage) * scale
   const dx = artX - 16
-  const dy = artFeet - FEET_ROW - (scale !== 1 ? 0 : 0)
+  const dy = artFeet - FEET_ROW
 
   // 披风（身后先画）
   const a: Anchor = { fy: artFeet, height: personHeightOf(raceKey, spec.stage), dir: u.flip ? -1 : 1, cx: artX }
@@ -282,8 +304,13 @@ export function drawArtPerson(engine: GameEngine, u: Unit, def: (typeof RACES)[n
   if (u.king) paintKingCrownArt(wc, a)
 
   wc.restore()
-  void height
 }
+
+// —— 大小重平衡常数（v0.96）——
+/** 人形基准缩放：16px → 18px（人比动物略大一号，仍保 THB 舞台比例） */
+export const PERSON_BASE_SCALE = 1.125
+/** 马体缩放（骑兵学：马背约在原第 8 行 → 缩后第 7 行） */
+const HORSE_SIZE = 0.85
 
 // ---------------------------------------------------------------------------
 // —— 睡姿 ——
@@ -335,13 +362,13 @@ function drawMountedArt(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
   const civ = u.civ >= 0 ? engine.civs[u.civ] : null
   const kingdom = civ && civ.alive ? civ.color : null
 
-  // 马体（毛色按 id 哈希四变体）
+  // 马体（毛色按 id 哈希四变体；尺寸重平衡后 ~13px 长）
   const variant = u.id % 4
   const pal = variant === 1 ? HORSE_GREY : variant === 2 ? HORSE_BLACK : variant === 3 ? HORSE_WHITE : HORSE_PAL
   const frames = [HORSE_STAND, HORSE_WALK_A, HORSE_STAND, HORSE_WALK_B]
   const g = moving ? frames[(fc >> 2) % 4] : HORSE_STAND
   const mirror = !!u.flip
-  const cv = bakedSprite(`horse${variant}`, g, pal, true, mirror, u.hurt > 0)
+  const cv = bakedSprite(`horse${variant}`, g, pal, true, mirror, u.hurt > 0, HORSE_SIZE)
   if (!cv) return
   const w = cv.width, h = cv.height
   const bob = moving && ((fc >> 2) & 1) === 1 ? 1 : 0
@@ -349,10 +376,11 @@ function drawMountedArt(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
   const dy = artFeet - h + 1 - bob
   wc.drawImage(cv, dx, dy)
 
-  // 鞍毯（王国色）
+  // 鞍毯（王国色）—— 跟随马背行（缩放后 ≈ 第 7 行）
+  const backY = dy + Math.round(8 * HORSE_SIZE)
   if (kingdom) {
     wc.fillStyle = `rgb(${kingdom[0]},${kingdom[1]},${kingdom[2]})`
-    wc.fillRect(artX - 2, dy + 8, 4, 2)
+    wc.fillRect(artX - 2, backY, 4, 2)
   }
 
   // 骑手（无腿骑姿，坐于马背）
@@ -368,7 +396,12 @@ function drawMountedArt(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
     hurt: u.hurt > 0,
     riding: true,
   }
-  const riderFeet = dy + 8 // 骑手脚线 = 马背
+  const riderFeet = backY // 骑手脚线 = 马背（缩放后）
+  // 骑手（无腿骑姿，坐于马背；基准放大锚定马背）
+  wc.save()
+  wc.translate(artX, riderFeet)
+  wc.scale(PERSON_BASE_SCALE, PERSON_BASE_SCALE)
+  wc.translate(-artX, -riderFeet)
   blitPerson(wc, spec, artX - 16, riderFeet - FEET_ROW)
   // 靴腿（骑姿侧伸）
   wc.fillStyle = '#4d2b32'
@@ -386,6 +419,7 @@ function drawMountedArt(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
     if (u.job) paintJobBadgeArt(wc, u.job, a, hatLift + 2)
   }
   if (u.king) paintKingCrownArt(wc, a)
+  wc.restore()
 }
 
 // ---------------------------------------------------------------------------
@@ -400,17 +434,25 @@ function drawGridUnit(engine: GameEngine, u: Unit, def: (typeof RACES)[number], 
   const artFeet = ry * 8 + 7
   const vis = def.vis
   const g = sd.frames[frameOf(u, sd, fc)] ?? sd.frames[0]
+  const size = sd.size ?? 1
 
-  // 涌现物种：直绘 + vis 漂移色 + 特征覆盖（稀有，免烘焙）
+  // 涌现物种：直绘 + vis 漂移色 + 特征覆盖（稀有，免烘焙；缩放走变换）
   if (vis) {
     const pal = visPal(sd.pal, vis.hue, vis.lum)
     const mirror = (!!u.flip) === sd.facesRight
+    if (size !== 1) {
+      wc.save()
+      wc.translate(artX, artFeet)
+      wc.scale(size, size)
+      wc.translate(-artX, -artFeet)
+    }
     drawGridMirrored(wc, g, pal, sd.auto, mirror, artX, artFeet)
-    drawVisFeatures(wc, u, vis, artX, artFeet, fc, def.sprite)
+    if (size !== 1) wc.restore()
+    drawVisFeatures(wc, u, vis, artX, artFeet, fc, def.sprite, size)
     return
   }
   const mirror = (!!u.flip) === sd.facesRight
-  const cv = bakedSprite(def.sprite + '#' + sd.frames.indexOf(g), g, sd.pal, sd.auto, mirror, u.hurt > 0)
+  const cv = bakedSprite(def.sprite + '#' + sd.frames.indexOf(g), g, sd.pal, sd.auto, mirror, u.hurt > 0, size)
   if (!cv) return
   const w = cv.width, h = cv.height
   // 飞行/水生：悬停 bob；陆生：步态 bob
@@ -479,12 +521,12 @@ function hsl2rgb(h: number, s: number, l: number): [number, number, number] {
   return [f(h + 1 / 3) * 255, f(h) * 255, f(h - 1 / 3) * 255]
 }
 
-/** 涌现特征覆盖：角/棘/鬃/尾/冠/荧光瞳（跟在网格 blit 之后） */
-function drawVisFeatures(wc: CanvasRenderingContext2D, u: Unit, vis: NonNullable<(typeof RACES)[number]['vis']>, artX: number, artFeet: number, fc: number, sprite: string): void {
+/** 涌现特征覆盖：角/棘/鬃/尾/冠/荧光瞳（跟在网格 blit 之后；size 跟随体型） */
+function drawVisFeatures(wc: CanvasRenderingContext2D, u: Unit, vis: NonNullable<(typeof RACES)[number]['vis']>, artX: number, artFeet: number, fc: number, sprite: string, size = 1): void {
   const ink = '#241527'
   const dir = u.flip ? -1 : 1
   const r = (x: number, y: number, w: number, h: number, c: string) => { wc.fillStyle = c; wc.fillRect(x, y, w, h) }
-  const topY = artFeet - 12
+  const topY = artFeet - Math.round(12 * size)
   // 头角
   if (vis.horns >= 1) {
     r(artX - 2, topY - 1, 1, 2, '#e8dcc8'); r(artX - 2, topY - 1, 1, 1, ink)
@@ -587,7 +629,7 @@ export function drawArtShadow(engine: GameEngine, u: Unit, def: (typeof RACES)[n
   const artFeet = ry * 8 + 8
   wc.save()
   wc.scale(0.25, 0.25)
-  const w = def.sprite === 'dragon' ? 18 : SPRITES[def.sprite] ? 10 : u.trait === 'giant' ? 9 : 7
+  const w = def.sprite === 'dragon' ? 18 : SPRITES[def.sprite] ? 9 : u.trait === 'giant' ? 10 : 8
   if (sun && sun.len > 0) {
     // 方向阴影：随太阳方位偏移（晨昏拉长）—— 与建筑阴影同一根光轴
     const sox = Math.round(sun.sx * sun.len * 3)

@@ -4012,28 +4012,30 @@ export function drawTree(ctx: CanvasRenderingContext2D, x: number, y: number, va
  *  无参调用（engine 旧调用侧）保持 variant>150 哈希原逻辑，调用侧稍后由主线程接线 */
 export function drawMountainProp(ctx: CanvasRenderingContext2D, x: number, y: number, variant: number, elev?: number, cold?: number) {
   // —— 超细粒度山峰（4px/格基准）：梯形峰体 + 东南受光 + 西北背光 + 雪线 ——
+  // v0.96 调色 THB 化：ROCK 四梯（lit 176,164,139 / mid 133,123,105 / shade 90,81,71 / deep 60,53,46）
+  // + SNOW 暖白 —— 与地形 MOUNTAIN 基色（ROCK.mid）同根，山体融入大地色。
   const px = x * 4;
   const py = y * 4;
-  // 底部岩壁
-  ctx.fillStyle = '#575757';
+  // 底部岩壁（deep）
+  ctx.fillStyle = '#3c352e';
   ctx.fillRect(px - 1, py + 1, 6, 3);
-  // 峰体主体
-  ctx.fillStyle = '#7d7d82';
+  // 峰体主体（mid）
+  ctx.fillStyle = '#857b69';
   ctx.fillRect(px, py - 1, 4, 4);
-  // 峰顶（窄台）
-  ctx.fillStyle = '#8d8d8d';
+  // 峰顶（窄台，lit）
+  ctx.fillStyle = '#a0a48b';
   ctx.fillRect(px + 1, py - 2, 2, 2);
-  // 东南受光面
-  ctx.fillStyle = '#a5a5a9';
+  // 东南受光面（lit）
+  ctx.fillStyle = '#b0a48b';
   ctx.fillRect(px + 2, py, 2, 4);
   ctx.fillRect(px + 3, py - 1, 1, 1);
-  // 西北背光裂隙
-  ctx.fillStyle = '#44444a';
+  // 西北背光裂隙（shade/deep）
+  ctx.fillStyle = '#5a5147';
   ctx.fillRect(px, py + 1, 1, 3);
   ctx.fillRect(px + 1, py + 2, 1, 2);
   // 岩纹（variant 确定性）
   if (variant % 5 === 0) {
-    ctx.fillStyle = 'rgba(30,30,34,0.6)';
+    ctx.fillStyle = 'rgba(30,30,34,0.55)';
     ctx.fillRect(px + 2, py + 3, 1, 1);
     ctx.fillRect(px - 1, py + 2, 1, 1);
   }
@@ -4042,10 +4044,10 @@ export function drawMountainProp(ctx: CanvasRenderingContext2D, x: number, y: nu
     ? elev > 170 || (cold !== undefined && cold > 0.6 && elev > 150)
     : variant > 150;
   if (snowy) {
-    ctx.fillStyle = '#f7f9fb';
+    ctx.fillStyle = '#eceee4';
     ctx.fillRect(px + 1, py - 2, 2, 1);
     ctx.fillRect(px, py - 1, 1, 1);
-    ctx.fillStyle = '#dce8f0';
+    ctx.fillStyle = '#b7c0c0';
     ctx.fillRect(px + 1, py - 1, 2, 1);
   }
 }
