@@ -1,7 +1,7 @@
-# pwb-oracle-server — 神谕中继后端（Sealos 容器版 · v1.2）
+# pwb-oracle-server — 神谕中继后端（Sealos 容器版 · v1.3）
 
 PWB（pixel-world-box）神谕的**云端厂商统一 SSE 网关 + dsh 运行时容器**。前端为 GitHub Pages 静态产物（无服务端），
-本服务承担五件事：
+本服务承担六件事：
 
 1. **中继转发**：openai / anthropic / builtin（可选）厂商请求经本服务转发——静态托管下接入
    无 CORS 头厂商端点的唯一通路（前端「厂商接入 → 中继后端」填本服务地址）。
@@ -15,12 +15,17 @@ PWB（pixel-world-box）神谕的**云端厂商统一 SSE 网关 + dsh 运行时
 5. **持久会话面（M-O4 相三）**：`body.dsh.sessionId` 即启用服务端权威持久会话——
    事件溯源 JSONL 落盘（dsh `ctx.sessionPersistence` 缝官方实现）+ `foldSurface` 投影回放 +
    compaction 双策略（tool-result-pruner / compaction-basic）→ 100 轮不失忆 + 重启续跑。
+6. **passthrough 透传面（v1.3 · 神谕 V2 / AI SDK 内核）**：`body.passthrough = {url, headers, body}`
+   即启用字节级透传——上游请求体与鉴权头原样转发、SSE 响应字节级回流，协议无关
+   （openai / anthropic 通吃）。前端神谕 V2 内核（AI SDK 7 原生工具调用）在无法浏览器直连
+   （无 CORS 端点）时经此面接入；healthz 报 `passthrough:true` 即支持。旧版（≤1.2）前端
+   自动回退 v9 兼容内核，零感知升级。
 
 ## 端点
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/healthz` | `{ok, service, version, uptime_s, builtin, dsh:{enabled,ready,packages,boot_ms,error,store_root,persistence:{backend,sessions,open_writers}}, node}` |
+| GET | `/healthz` | `{ok, service, version, passthrough, uptime_s, builtin, dsh:{enabled,ready,packages,boot_ms,error,store_root,persistence:{backend,sessions,open_writers}}, node}` |
 | POST | `/api/oracle/agent` | 请求体 `AgentRequestBody`（与前端 types.ts 同构）→ SSE 流；带 `dsh:true\|{...}` 走 dsh 会话面 |
 | GET | `/api/oracle/agent` | `405 {"error":"POST only"}`（前端探测识别「后端在」） |
 | GET | `/` | 服务信息 |
@@ -51,6 +56,10 @@ CORS 全放行（`*`）；请求体上限 1MB；上游超时 120s；apiKey 只�
   全量事件永远在日志可溯源。验收链（100 轮不失忆 + 重启续跑）见冒烟 ③④⑤。
 - dsh 面 v1 仅收 openai 兼容厂商（anthropic/builtin 走直通面）；工具轮上限 6 轮；
   预检失败在 SSE 之前以 JSON 应答（400/503）。
+- **passthrough 面（v1.3）**：`{passthrough:{url, headers, body}}`——`url` 为 http(s) 完整端点
+  （SDK provider 已拼好）、`body` 为 SDK 序列化后的请求体字符串（上限 2MB）、`headers` 最多
+  24 项（hop-by-hop 头剔除）；上游超时 120s；客户端断开即中止上游；响应状态码与
+  Content-Type 透传、SSE 字节级回流。与既有面零交叠：无 `passthrough` 字段→旧路径逐字节不变。
 - **前置门分道（相三挂账①中继实测修正）**：dsh 面（带 `dsh` 字段）契约 = `messages` 仅末条 user
   （服务端权威历史）——不走直通面 `messages[0]` assistant 载体门；直通面（无 `dsh` 字段）
   契约逐字节不变。dsh 面校验放宽为「至少一条非空 user」。
@@ -93,8 +102,8 @@ bash scripts/oracle-dsh/relay-e2e-live.sh                      # 前端中继实
 
 ## Sealos 部署三步
 
-1. **建应用**：Sealos 控制台 → 应用管理 → 新建 → 镜像 `pwb-oracle-server:1.2.0`
-   （本目录 `docker build -t pwb-oracle-server:1.2.0 .` 构建后推到 Sealos 可达的 registry；
+1. **建应用**：Sealos 控制台 → 应用管理 → 新建 → 镜像 `pwb-oracle-server:1.3.0`
+   （本目录 `docker build -t pwb-oracle-server:1.3.0 .` 构建后推到 Sealos 可达的 registry；
    构建期需联网装 pnpm 依赖——装配树 88 包 9.7MB + 41 外部依赖，锁文件钉版）。
 2. **端口与健康检查**：容器端口 `8787`（TCP，公网开放）；就绪/存活探针均指向
    `GET /healthz`（镜像默认 `DSH_RUNTIME=1`；dsh.ready=false 时中继面仍可用，仅 dsh 会话面 503）。

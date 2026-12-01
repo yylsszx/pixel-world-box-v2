@@ -1,7 +1,7 @@
 // ============ 版本与更新日志（设置中心「关于」节 + 标题屏版本徽章共用） ============
 
 /** 当前游戏版本（预览版阶段：主版本.轮次-preview） */
-export const GAME_VERSION = 'v0.99-preview';
+export const GAME_VERSION = 'v0.100-preview';
 
 /** 更新日志条目：版本号 + 日期 + 玩家视角要点（新条目在最前） */
 export interface ChangelogEntry {
@@ -11,6 +11,15 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    ver: 'v0.100-preview',
+    date: '2026-12-01',
+    items: [
+      '【神谕 AI 深度重造】接入 Vercel AI SDK 7 原生工具调用内核：神谕从此用协议级 function calling 调度 66 个世界工具——不再靠模型手写 JSON 代码块（旧版解析失败/参数错型/夸了一顿没干活等幻觉链全部根除），多步循环由 SDK 驱动（至多 40 步），无依赖查询自动并行、失败自动回传模型自纠、DeepSeek 类思考流原生解析',
+      '【神谕 AI】中继后端 v1.3 新增字节级透传面：无 CORS 的云端厂商（DeepSeek/Kimi/智谱等）经中继直连 AI SDK 内核；旧版中继自动回退兼容内核（零感知升级，建议重建镜像 pwb-oracle-server:1.3.0）；OpenAI/OpenRouter/Ollama 本地等 CORS 友好端点浏览器直连无需中继',
+      '【神谕 AI】引擎自动分派与回退：优先 AI SDK 内核，不可用或直连网络级失败时自动回退兼容内核（其路由给出可行动文案）；回答气泡新增「AI SDK」内核徽章；builtin/本地模型路径零回归',
+    ],
+  },
   {
     ver: 'v0.99-preview',
     date: '2026-12-01',

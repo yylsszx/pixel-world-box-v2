@@ -1733,6 +1733,8 @@ export interface OracleMsg {
   tools?: { name: string; args: unknown; ok: boolean; summary: string }[];
   /** v40：思考流存档（折叠展示；仅深思模式有值） */
   reasoning?: string;
+  /** v100：产生本条回复的引擎（v2 = AI SDK 原生工具调用内核；缺省 = v9 兼容内核） */
+  engine?: 'v2';
 }
 
 /** 神谕 API 请求体（前端 → /api/oracle） */

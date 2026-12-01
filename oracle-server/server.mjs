@@ -24,7 +24,7 @@ const TIMEOUT_MS = 120_000;
 const MAX_BODY_BYTES = 1_000_000; // 1MB 请求体上限
 const MAX_MESSAGES = 64;
 const MAX_CONTENT_CHARS = 24_000;
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const DSH_MAX_TOOL_ROUNDS = 6;
 
 // ============ SSE 输出 ============
@@ -701,6 +701,105 @@ async function runDshTurn({ v, dshOpt, send, signal }) {
   }
 }
 
+// ============ v1.3 passthrough 透传面（神谕 V2 / AI SDK 内核专用） ============
+// 契约：POST /api/oracle/agent  body = { passthrough: { url, headers, body } }
+//   url     必填 http(s)——客户端（SDK provider）已拼好的完整端点
+//   headers 可选对象（Authorization / x-api-key / anthropic-version / Content-Type…）
+//   body    必填字符串——SDK 序列化后的请求体，字节级原样转发
+// 行为：上游响应（含 SSE 流）字节级回流，Content-Type 透传；客户端 SDK 自行解析。
+// 安全：与既有中继面同基准（无鉴权个人中继、apiKey 只经内存转发不落日志）；
+//   请求体上限 2MB、上游超时 120s、客户端断开即中止上游。
+
+const PT_MAX_BODY_BYTES = 2_000_000;
+const PT_TIMEOUT_MS = 120_000;
+const PT_HOP_HEADERS = new Set([
+  'host', 'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'content-length',
+]);
+
+/** passthrough 面主处理：校验 → 转发 → 字节级回流（SSE 流式） */
+async function handlePassthrough(res, pt, req) {
+  if (!pt || typeof pt !== 'object') {
+    json(res, 400, { error: 'passthrough 字段须为对象 {url, headers, body}' });
+    return;
+  }
+  const { url, headers, body: ptBody } = pt;
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
+    json(res, 400, { error: 'passthrough.url 必须是 http(s):// 完整端点' });
+    return;
+  }
+  if (typeof ptBody !== 'string' || !ptBody) {
+    json(res, 400, { error: 'passthrough.body 必须是非空字符串（SDK 序列化后的请求体）' });
+    return;
+  }
+  if (ptBody.length > PT_MAX_BODY_BYTES) {
+    json(res, 413, { error: `passthrough.body 超限（>${PT_MAX_BODY_BYTES} 字符）` });
+    return;
+  }
+  const fwdHeaders = { 'Content-Type': 'application/json' };
+  if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+    let count = 0;
+    for (const [k, v] of Object.entries(headers)) {
+      if (typeof k !== 'string' || typeof v !== 'string') continue;
+      if (PT_HOP_HEADERS.has(k.toLowerCase())) continue;
+      if (count >= 24) break;
+      fwdHeaders[k] = v;
+      count++;
+    }
+  }
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), PT_TIMEOUT_MS);
+  const onClientClose = () => ac.abort();
+  req.on('close', onClientClose);
+  let upstream;
+  try {
+    upstream = await fetch(url, {
+      method: 'POST',
+      headers: fwdHeaders,
+      body: ptBody,
+      signal: ac.signal,
+    });
+  } catch (e) {
+    clearTimeout(timer);
+    req.off('close', onClientClose);
+    const msg = e && e.name === 'AbortError' ? '上游超时或连接中止' : (e && e.message ? e.message : '上游不可达');
+    if (!res.headersSent) json(res, 502, { error: `[passthrough] ${msg}` });
+    else try { res.end(); } catch { /* 已断开 */ }
+    return;
+  }
+
+  // 字节级回流：状态码与 Content-Type 透传（SSE / JSON 错误体通吃）
+  const ctype = upstream.headers.get('content-type') || 'text/event-stream; charset=utf-8';
+  res.writeHead(upstream.status, {
+    'Content-Type': ctype,
+    'Cache-Control': 'no-cache, no-transform',
+    'X-Accel-Buffering': 'no',
+    'Access-Control-Allow-Origin': '*',
+  });
+  try {
+    if (upstream.body) {
+      const { Readable } = await import('node:stream');
+      await new Promise((resolve) => {
+        const nodeStream = Readable.fromWeb(upstream.body);
+        nodeStream.on('error', resolve);
+        res.on('close', resolve);
+        nodeStream.pipe(res);
+        res.on('finish', resolve);
+        res.on('close', resolve);
+      });
+    } else {
+      res.end();
+    }
+  } catch {
+    try { res.end(); } catch { /* 已断开 */ }
+  } finally {
+    clearTimeout(timer);
+    req.off('close', onClientClose);
+    try { ac.abort(); } catch { /* 上游已结束则无害 */ }
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = (req.url || '/').split('?')[0];
 
@@ -722,6 +821,7 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       service: 'pwb-oracle-server',
       version: VERSION,
+      passthrough: true,
       uptime_s: Math.round(process.uptime()),
       builtin: BUILTIN_READY,
       dsh: {
@@ -773,6 +873,13 @@ const server = http.createServer(async (req, res) => {
       body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch {
       json(res, 400, { error: '请求体不是合法 JSON' });
+      return;
+    }
+    // —— v1.3 passthrough 透传面（神谕 V2 / AI SDK 内核专用）：
+    //   {passthrough:{url, headers, body}} → 上游字节级转发（协议无关——openai/anthropic 通吃，
+    //   SSE 响应原样回流，SDK 在浏览器侧自行解析）。与既有面零交叠（无 passthrough 字段→旧路径逐字节不变）。
+    if (body && typeof body === 'object' && body.passthrough !== undefined) {
+      await handlePassthrough(res, body.passthrough, req);
       return;
     }
     const v = parseAndValidate(body);
@@ -832,7 +939,7 @@ const server = http.createServer(async (req, res) => {
       service: 'pwb-oracle-server',
       version: VERSION,
       endpoints: ['GET /healthz', 'POST /api/oracle/agent'],
-      note: 'PWB 神谕中继后端（Sealos 容器版）——前端「厂商接入 → 中继后端」填本服务地址即可；body.dsh=true 走 dsh 会话面（运行时工具循环）；body.dsh.sessionId 走服务端权威持久会话（事件溯源 + compaction）。',
+      note: 'PWB 神谕中继后端（Sealos 容器版）——前端「厂商接入 → 中继后端」填本服务地址即可；body.dsh=true 走 dsh 会话面（运行时工具循环）；body.dsh.sessionId 走服务端权威持久会话（事件溯源 + compaction）；body.passthrough={url,headers,body} 走 v1.3 透传面（神谕 V2 / AI SDK 内核，上游字节级转发）。',
     });
     return;
   }

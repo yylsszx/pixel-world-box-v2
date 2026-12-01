@@ -6217,3 +6217,38 @@ Stage Summary:
 - pack2 p2hot 0.34 / writeback 0.67（镜像税：热列打包与脏行回写——列级脏位或更深 Rust 化可再省 ~0.5ms）
 - v0.98 时代预存的 WASM↔JS 跨路径单位差异（本轮新代码零引入，已用「同路径对基线」口径绕开；根治需逐 bail 类排查）
 - 中间密度档降采样摩尔纹（v0.97 遗留未动）
+
+## 2026-12-01 #94（神谕 AI 深度重造·AI SDK 7 内核）：Vercel AI SDK 原生工具调用引擎 + 中继透传面 v1.3，升位 v0.100-preview
+
+**用户指令**：选一个最适合本游戏的最强最快的 agent SDK，深度改造神谕 AI（现状已拉完，烂的要死，没救了）
+
+**选型定论：Vercel AI SDK v7（ai@7.0.186）**
+- 候选对比：Vercel AI SDK（ai + @ai-sdk/openai-compatible + @ai-sdk/anthropic）/ LangChain.js / dsh（既有 oracle-server 运行时）。定论依据：
+  ① 原生 function calling + 内建多步循环（streamText stopWhen/stepCountIs + toolCallConcurrency 并行 + maxRetries 退避重试 + abortSignal 全链路）——正是「协议零损耗 agent 内核」本体；
+  ② provider 层字节级贴近 OpenAI/Anthropic 线协议（reasoning_content/thinking 双向映射实测 C5；tool_calls 增量拼接实测 C2）；
+  ③ 纯前端可用（浏览器 fetch + 自定义 fetch 钩子）——静态托管零服务端约束下唯一可行面；dsh 仅 openai 兼容且 6 轮上限、LangChain 抽象层厚且浏览器面重。
+- v9 烂根（本轮根除对象）：JSON-in-markdown 文本协议——模型手写 ```json tool_calls 块 → 前端 400 行解析器 v3/参数修复层/格式纠错回传/幻觉检测保险丝全是为协议不可靠打补丁；「夸了一顿没干活」= 协议层幻觉链，非模型能力问题。
+
+**改造落地（agent-v2.ts 新内核）**
+- 66 工具零手写 schema：tools.ts 目录（ToolArgDef）→ toolDefToJsonSchema → jsonSchema() 进 SDK ToolSet；enum 进 schema 枚举、required 自动对齐（实测 A 全量通过）
+- execute 包装：onCall 受理上报（UI 挂起芯片先于结果，并发下零错序）→ executeOracleTool 活引擎零延迟 → 失败 throw（SDK 转工具错误回传模型自纠——v9 的「失败附参数回传」协议级原生）→ 异常安全（引擎构造/桥层任何异常折干净 Error）
+- 步骤分割：fullStream 逐部件消费（text-delta/reasoning-delta 实时进 UI，start-step 分段），中间步文本进过程流、末步文本 = 最终回答（v9 同语义）；40 步安全上限 + 截断标注
+- prompt.ts native 变体：§六工具协议/§七示例切换为原生 function calling 版（不再教模型写 JSON 块——否则与原生调用相冲）
+- 双通道：direct（CORS 友好端点浏览器直连）/ relay 透传（自定义 fetch 打包 passthrough 信封）；resolveV2Route 能力判定（厂商面 × 通道面），中继 healthz 60s TTL 探测 passthrough 支持
+- OraclePanel 分派：dsh 面（不变）→ V2（AI SDK 内核，动态 import 惰性加载）→ v9 兼容内核（回退条件：厂商不支持/中继旧版/首请求网络级失败零副作用）；「AI SDK」内核徽章（OracleMsg.engine）
+- 零回归面：builtin（z-ai 服务端专属）/ local（transformers.js）/ dsh 持久会话/旧版中继直通面——全部走原路径
+
+**oracle-server v1.3.0 passthrough 透传面**
+- 契约：{passthrough:{url, headers, body}} → 上游字节级转发（协议无关，openai/anthropic 通吃）；SSE 响应字节级回流（Content-Type 透传）；与既有面零交叠（无 passthrough 字段 → 旧路径逐字节不变，实测 D7）
+- 防线：body ≤2MB、headers ≤24 项 hop-by-hop 剔除、上游 120s 超时、客户端断开即中止上游；healthz 报 passthrough:true（前端探测依据，实测 D1/D2/E1）
+
+**QA 实录**
+- tsc 零错误 / eslint src 零告警（18 条预存告警全在 cloudflare/worker.js 与 scripts/*.mjs，非本轮代码）
+- **Mock E2E 24/24 全过（scripts/oracle-v2-e2e.ts，零真实 API key）**：A 工具目录 schema 化 66/66；B 异常安全；C 核心链路——mock OpenAI SSE 上游 × streamText 两轮循环（并行双工具流式参数拼接、tool role 结果回传上游 id 匹配、assistant tool_calls 历史自维持、reasoning_content 解析、finishReason/usage）；D 真中继透传面（字节级转发/鉴权头/SSE 回流/CORS/校验拒绝/旧面回归）；E 旧版中继探测回退
+- 静态导出构建通过（out/ 5.9MB 58 文件）；SDK 惰性分块实证：主 chunk（1.16M 引擎块）零 SDK 符号，ai 核心独立 532K 懒加载块（仅在召唤神谕时加载）
+- 工具链实录：npm 全量安装撞 sharp postinstall 拉 GitHub 二进制超时（--ignore-scripts 绕过——sharp/prisma 均静态导出不需）；bun add 在本沙箱爬行（registry 高并发被限流），改 npm 装 + bun install 增量重灌双轨；bun.lock 已再生成（ai@7.0.186 + @ai-sdk/* 全入锁）
+
+**遗留池（下期）**
+- 真浏览器 × 真云端厂商的 VLM 实机验收（本轮以 mock E2E 全链代证；需真 key 实测 DeepSeek/GLM 原生 function calling 兼容面）
+- Sealos oracle-server 镜像重建（用户手动：docker build -t pwb-oracle-server:1.3.0 . 推 registry 重建应用——旧镜像自动回退 v9 兼容内核不阻塞）
+- route.ts（同源后端面）仍为 v9 路径——next dev 场景可后续 SDK 化

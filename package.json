@@ -14,6 +14,9 @@
     "db:reset": "prisma migrate reset"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.112",
+    "@ai-sdk/openai-compatible": "^3.0.97",
+    "ai": "^7.0.186",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",

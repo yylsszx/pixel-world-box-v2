@@ -11,7 +11,7 @@ import remarkGfm from 'remark-gfm';
 import type { Components } from 'react-markdown';
 import { useGameStore, getEngine } from '@/store/gameStore';
 import type { OracleMode, OracleMsg, CondExpr } from '@/lib/game/types';
-import type { AgentChatMessage, AgentToolResult, OracleProviderConfig, ProviderKind } from '@/lib/oracle/types';
+import type { AgentChatMessage, AgentToolCall, AgentToolResult, OracleProviderConfig, ProviderKind } from '@/lib/oracle/types';
 import { runOracleAgentTurn, type AgentTurnResult } from '@/lib/oracle/agent';
 import { runConnectivityTest, validateProviderConfig, runDshSessionTurn, type DshSnapshot } from '@/lib/oracle/direct-client';
 import { executeOracleTool } from '@/lib/oracle/bridge';
@@ -311,6 +311,11 @@ function OracleBubble({ msg }: { msg: OracleMsg }) {
             <Icon className="h-2.5 w-2.5" aria-hidden />
             {MODE_LABEL[msg.mode]}
           </span>
+          {msg.engine === 'v2' && (
+            <span className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-sky-400/40 bg-sky-400/10 px-1 py-px text-sky-300" title="AI SDK 原生工具调用内核">
+              AI SDK
+            </span>
+          )}
         </p>
         <div className="mt-0.5">
           <OracleMarkdown text={msg.text} />
@@ -1008,17 +1013,19 @@ function OracleBody() {
       // 历史快照须在 addOracleMsg 之前取（否则本轮 user 消息会重复入列）
       // v3：历史压缩带工具回执摘要——模型跨轮记得自己干过什么，复合任务可续接
       // dsh 持久会话面：历史由服务端事件日志权威投影，前端不组历史（仅发本回合 user）
+      // v100：V2 面系统提示由引擎自组（native 变体），此处历史不含 messages[0]
+      const priorTurns: AgentChatMessage[] = st.oracleMsgs.slice(-8).map((m): AgentChatMessage => ({
+        role: m.role === 'user' ? 'user' : 'assistant',
+        content:
+          m.role === 'oracle' && m.tools?.length
+            ? `${m.text}\n（系统记忆标注，供你回顾上一轮操作，勿在回答中复述：${m.tools.map((t) => `${t.name}${t.ok ? '✓' : '✗'}`).join(' ')}）`
+            : m.text,
+      }));
       const history: AgentChatMessage[] = dshOn
         ? []
         : [
             { role: 'assistant', content: buildSystemPrompt(renderToolCatalog()) },
-            ...st.oracleMsgs.slice(-8).map((m): AgentChatMessage => ({
-              role: m.role === 'user' ? 'user' : 'assistant',
-              content:
-                m.role === 'oracle' && m.tools?.length
-                  ? `${m.text}\n（系统记忆标注，供你回顾上一轮操作，勿在回答中复述：${m.tools.map((t) => `${t.name}${t.ok ? '✓' : '✗'}`).join(' ')}）`
-                  : m.text,
-            })),
+            ...priorTurns,
             { role: 'user', content: userText },
           ];
       addOracleMsg({ role: 'user', text: userText, mode });
@@ -1078,80 +1085,105 @@ function OracleBody() {
               : prev,
           );
         };
-        const res: AgentTurnResult = dshOn
-          ? await runDshSessionTurn(provider, sid, userText, {
-              signal: ac.signal,
-              onDelta: (d) => {
-                if (d.reason?.startsWith(DSH_ACTION_MARK)) runDshAction(d.reason);
-                setLive((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        phase: d.text ? 'whisper' : prev.phase,
-                        text: prev.text + (d.text ?? ''),
-                        reason: prev.reason + (d.reason ?? ''),
-                      }
-                    : prev,
-                );
-              },
-            }, snapshot).then((r) => ({
-              // dsh 面结果归一为回合形状：工具轮在服务端执行，前端零工具事件（桥过程已随 {r} 入思考流）
-              content: r.content,
-              toolEvents: [],
-              turns: 1,
-              error: r.err || undefined,
-              reasoning: r.reasoning || undefined,
-            }))
-          : await runOracleAgentTurn(
-              provider,
-              history,
-              {
-                signal: ac.signal,
-                onDelta: (d) =>
-                  setLive((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          phase: d.text ? 'whisper' : prev.phase,
-                          text: prev.text + (d.text ?? ''),
-                          reason: prev.reason + (d.reason ?? ''),
-                        }
-                      : prev,
-                  ),
-              onToolCalls: (calls) =>
-                setLive((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        phase: 'invoke',
-                        invoking: calls.map((c) => c.name).join('、'),
-                        tools: [...prev.tools, ...calls.map((c) => ({ name: c.name, args: c.args, ok: null, summary: '' }))],
-                      }
-                    : prev,
-                ),
-              onToolResult: (call, r) =>
-                setLive((prev) => {
-                  if (!prev) return prev;
-                  let done = false;
-                  const tools = prev.tools.map((t) => {
-                    if (!done && t.ok === null && t.name === call.name) {
-                      done = true;
-                      return { ...t, ok: r.ok, summary: briefResult(r) };
+        // —— 引擎回调（V2 与 v9 共用同一 UI 契约：流式增量 / 工具受理 / 工具回执）——
+        const engineCb = {
+          signal: ac.signal,
+          onDelta: (d: { text?: string; reason?: string }) =>
+            setLive((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    phase: d.text ? 'whisper' : prev.phase,
+                    text: prev.text + (d.text ?? ''),
+                    reason: prev.reason + (d.reason ?? ''),
+                  }
+                : prev,
+            ),
+          onToolCalls: (calls: AgentToolCall[]) =>
+            setLive((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    phase: 'invoke',
+                    invoking: calls.map((c) => c.name).join('、'),
+                    tools: [...prev.tools, ...calls.map((c) => ({ name: c.name, args: c.args, ok: null, summary: '' }))],
+                  }
+                : prev,
+            ),
+          onToolResult: (call: AgentToolCall, r: AgentToolResult) =>
+            setLive((prev) => {
+              if (!prev) return prev;
+              let done = false;
+              const tools = prev.tools.map((t) => {
+                if (!done && t.ok === null && t.name === call.name) {
+                  done = true;
+                  return { ...t, ok: r.ok, summary: briefResult(r) };
+                }
+                return t;
+              });
+              return { ...prev, tools };
+            }),
+        };
+        // —— 引擎分派：dsh 面（中继专属）→ V2（AI SDK 原生工具调用内核）→ v9 兼容内核 ——
+        // V2 适用面：openai/anthropic ×（浏览器直连 | 中继透传 oracle-server≥1.3）；
+        // 不可用或首请求网络级失败（零工具零文本，无副作用）→ v9 路由（本站后端→直连→精确文案）。
+        let engineTag: 'v2' | undefined;
+        let res: AgentTurnResult;
+        if (dshOn) {
+          res = await runDshSessionTurn(provider, sid, userText, {
+            signal: ac.signal,
+            onDelta: (d) => {
+              if (d.reason?.startsWith(DSH_ACTION_MARK)) runDshAction(d.reason);
+              setLive((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      phase: d.text ? 'whisper' : prev.phase,
+                      text: prev.text + (d.text ?? ''),
+                      reason: prev.reason + (d.reason ?? ''),
                     }
-                    return t;
-                  });
-                  return { ...prev, tools };
-                }),
+                  : prev,
+              );
             },
+          }, snapshot).then((r) => ({
+            // dsh 面结果归一为回合形状：工具轮在服务端执行，前端零工具事件（桥过程已随 {r} 入思考流）
+            content: r.content,
+            toolEvents: [],
+            turns: 1,
+            error: r.err || undefined,
+            reasoning: r.reasoning || undefined,
+          }));
+        } else {
+          const v2 = await import('@/lib/oracle/agent-v2');
+          const v2Route = await v2.resolveV2Route(provider);
+          let v2res: Awaited<ReturnType<typeof v2.runOracleAgentTurnV2>> | null = null;
+          if (v2Route) {
+            const r2 = await v2.runOracleAgentTurnV2(provider, [...priorTurns, { role: 'user', content: userText }], engineCb);
+            // 首请求即网络级失败（零工具零文本 = 无副作用）→ v9 兜底（其路由决策给出可行动文案）
+            const networkish =
+              r2.error &&
+              r2.turns === 0 &&
+              r2.toolEvents.length === 0 &&
+              /fetch|network|网络|CORS|Failed to fetch|ENOTFOUND|ECONNREFUSED|timeout/i.test(r2.error);
+            v2res = networkish ? null : r2;
+          }
+          if (v2res) {
+            res = v2res;
+            engineTag = 'v2';
+          } else {
+            res = await runOracleAgentTurn(provider, history, engineCb,
               400, // 超级演化轮：取消轮数限制（400 = 事实上无限；agent 内置同签名失败/无进展双守卫防失控）
               deep,
             );
+          }
+        }
         addOracleMsg({
           role: 'oracle',
           text: res.content || `神谕沉默了${res.error ? `（${res.error}）` : ''}——世界仍在运转，请再问一次。`,
           mode,
           tools: res.toolEvents.length > 0 ? res.toolEvents : undefined,
           reasoning: res.reasoning || undefined,
+          engine: engineTag,
         });
         if (res.error) setError(res.error);
       } catch (e) {
