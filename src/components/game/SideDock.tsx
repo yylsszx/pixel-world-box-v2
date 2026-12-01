@@ -10,7 +10,7 @@ import { useGameStore } from '@/store/gameStore';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   Crown, Leaf, MountainSnow, UsersRound,
-  GitBranch, Network, BrainCircuit,
+  GitBranch, Network, BrainCircuit, Dna,
   Sparkles, BookOpen, Zap, Trophy, ScrollText, Gavel,
 } from 'lucide-react';
 
@@ -53,6 +53,7 @@ export function SideDock({ children }: { children: React.ReactNode }) {
         { key: 'evo', label: '涌现进化图谱', hint: '物种 / 武器 / 科技 / 特质 / 理念谱系', icon: GitBranch, accent: A_MIND, active: s.showEvo, toggle: s.toggleEvo },
         { key: 'societal', label: '社会涌现', hint: '恐慌传染 · 血仇网络 · 家族谱系', icon: Network, accent: A_MIND, active: s.showSocietal, toggle: s.toggleSocietal },
         { key: 'neuro', label: '神经决策核心', hint: '465 参数微型网络实时仪表', icon: BrainCircuit, accent: A_MIND, active: s.showNeuro, toggle: s.toggleNeuro },
+        { key: 'cortex', label: '文明皮层', hint: '每文明微型神经网络 · 自演化世代仪表', icon: Dna, accent: A_MIND, active: s.showCortex, toggle: s.toggleCortex },
       ],
     },
     {
@@ -71,7 +72,7 @@ export function SideDock({ children }: { children: React.ReactNode }) {
   // 面板舱可见性 = 坞内面板（纪事/触发器/图鉴是独立浮层，不算坞舱）
   const dockOpen =
     s.showKingdoms || s.showEco || s.showNature || s.showRace ||
-    s.showEvo || s.showSocietal || s.showNeuro || s.showOracle ||
+    s.showEvo || s.showSocietal || s.showNeuro || s.showCortex || s.showOracle ||
     s.showAch || s.showDev || s.showCouncil;
 
   return (

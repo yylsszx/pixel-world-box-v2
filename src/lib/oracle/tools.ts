@@ -115,6 +115,11 @@ export const AGENT_TOOLS: ToolDef[] = [
     args: {},
   },
   {
+    name: 'get_cortex',
+    desc: '文明皮层：每文明微型神经网络的演化状态（世代/适应度/变异步长/当前人格六维/国策谕令/自评），可看穿文明的「内心」与演化轨迹',
+    args: { id: { type: 'number', desc: '指定文明 id（缺省 = 全场演化总览，最多 20 条）' } },
+  },
+  {
     name: 'get_ecology',
     desc: '生态平衡态与各物种种群数量',
     args: {},
@@ -677,7 +682,7 @@ export const TOOL_LAYERS: { layer: string; tools: string[] }[] = [
   {
     layer: 'L2 文明王国',
     tools: [
-      'get_kingdoms', 'get_kingdom', 'get_societal', 'get_families', 'get_history',
+      'get_kingdoms', 'get_kingdom', 'get_cortex', 'get_societal', 'get_families', 'get_history',
       'get_achievements', 'get_weapon', 'forge_divine_weapon', 'merge_kingdoms', 'civ_control', 'issue_directive',
     ],
   },

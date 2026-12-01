@@ -738,8 +738,8 @@ export interface CivBrain {
   note?: string;
   /** 决策纪要年份（编年史对时用） */
   noteYear?: number;
-  /** 决策来源（'ai' = 外脑；缺省 = 种族底色） */
-  src?: 'ai';
+  /** 决策来源（'ai' = 外脑 LLM；'cortex' = 文明皮层微型网络；缺省 = 种族底色） */
+  src?: 'ai' | 'cortex';
 }
 
 export type BuildKind = number; // 0 none, 1 house, 2 capital, 3 tower, 4 farm, 5 barracks, 6 castle, 7 port, 8 library, 9 market, 10 temple, 11 wall

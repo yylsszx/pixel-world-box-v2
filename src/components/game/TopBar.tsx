@@ -13,7 +13,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
 import { Slider } from '@/components/ui/slider';
-import { Pause, Play, FastForward, ChevronsRight, Check, Undo2, Redo, Biohazard, Gauge, RefreshCw, CircleHelp, Map as MapIcon, Clock, Users, Swords, Flame, Save, FolderOpen, Volume2, VolumeX, Crown, ScrollText, Sailboat, SlidersHorizontal, Hash, Zap, Waves, Sparkles, Layers, Snowflake, Thermometer, Droplets, Flag, TreePine, Scale, Baby, Rabbit, TrendingUp, Ghost, Swords as SwordsIcon, Skull as SkullIcon, Rocket, Terminal, Bone, Heart, Leaf, Camera, Trophy, MountainSnow, CloudRain, Sun, CloudSnow, Flower2, Tornado, GitBranch, Mountain, Handshake, UsersRound, BrainCircuit, Network, Activity, ImageDown, Music, Gamepad2, History, ChevronDown, House, BookOpen, Orbit, Search, LayoutGrid, Gavel } from 'lucide-react';
+import { Pause, Play, FastForward, ChevronsRight, Check, Undo2, Redo, Biohazard, Gauge, RefreshCw, CircleHelp, Map as MapIcon, Clock, Users, Swords, Flame, Save, FolderOpen, Volume2, VolumeX, Crown, ScrollText, Sailboat, SlidersHorizontal, Hash, Zap, Waves, Sparkles, Layers, Snowflake, Thermometer, Droplets, Flag, TreePine, Scale, Baby, Rabbit, TrendingUp, Ghost, Swords as SwordsIcon, Skull as SkullIcon, Rocket, Terminal, Bone, Heart, Leaf, Camera, Trophy, MountainSnow, CloudRain, Sun, CloudSnow, Flower2, Tornado, GitBranch, Mountain, Handshake, UsersRound, BrainCircuit, Network, Activity, ImageDown, Music, Gamepad2, History, ChevronDown, House, BookOpen, Orbit, Search, LayoutGrid, Gavel, Dna } from 'lucide-react';
 import type { OverlayMode, WorldLaws } from '@/lib/game/types';
 import { RACES } from '@/lib/game/types';
 import { ICONS, RACE_DOT } from '@/lib/game/constants';
@@ -483,6 +483,7 @@ export function TopBar() {
     { label: '进化图谱', icon: GitBranch, run: () => openMobilePanel('evo') },
     { label: '社会涌现', icon: Network, run: () => openMobilePanel('societal') },
     { label: '神经核心', icon: BrainCircuit, run: () => openMobilePanel('neuro') },
+    { label: '文明皮层', icon: Dna, run: () => openMobilePanel('cortex') },
     { label: '神谕 AI', icon: Sparkles, run: () => openMobilePanel('oracle') },
     { label: '统治者议会', icon: Gavel, run: () => openMobilePanel('council') },
     { label: '造物图鉴', icon: BookOpen, run: () => toggleCodex() },

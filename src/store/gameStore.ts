@@ -337,6 +337,9 @@ interface GameStore {
   /** 神经决策核心面板（NeuroCore 微型网络：三头统计/A-B 开关；桌面侧边栏 + 移动抽屉） */
   showNeuro: boolean;
   toggleNeuro: () => void;
+  /** 文明皮层面板（每文明微型神经网络：世代/适应度/人格演化；桌面侧边栏 + 移动抽屉） */
+  showCortex: boolean;
+  toggleCortex: () => void;
   /** 社会涌现面板（恐慌传染场/血仇网络/家族谱系；桌面侧边栏 + 移动抽屉） */
   showSocietal: boolean;
   toggleSocietal: () => void;
@@ -378,6 +381,18 @@ interface GameStore {
   /** 召开周期（游戏年；缺省 5） */
   civBrainEvery: number;
   setCivBrainEvery: (v: number) => void;
+  // ---------------- 文明皮层（cortex：每文明本地微型神经网络自演化） ----------------
+  /** 皮层总开关（关闭后皮层不再写入人格/谕令，已学权重保留） */
+  cortexOn: boolean;
+  setCortexOn: (v: boolean) => void;
+  /** 变异强度倍率（0.5-2；演化探索步长的用户旋钮） */
+  cortexSigma: number;
+  setCortexSigma: (v: number) => void;
+  /** 文明交流（集体学习：底部文明小概率借鉴顶部文明权重） */
+  cortexDiffusion: boolean;
+  setCortexDiffusion: (v: boolean) => void;
+  /** 重置本世界全部皮层演化（权重回种族本能，世代清零） */
+  cortexReset: () => void;
   /** 外脑决策落地（驱动器回传：六维 patch + 纪要） */
   applyCivBrain: (civId: number, patch: Record<string, number>, note?: string) => void;
   /** 召开进行中（LLM 决断 + 仲裁执行） */
@@ -405,8 +420,8 @@ interface GameStore {
   civPanelCiv: number | null;
   openCivPanel: (id: number | null) => void;
   /** 移动端底部抽屉：当前打开的面板（none=关闭） */
-  mobilePanel: 'none' | 'chronicle' | 'kingdoms' | 'triggers' | 'dev' | 'civ' | 'eco' | 'ach' | 'oracle' | 'nature' | 'evo' | 'race' | 'neuro' | 'societal' | 'council';
-  openMobilePanel: (p: 'none' | 'chronicle' | 'kingdoms' | 'triggers' | 'dev' | 'civ' | 'eco' | 'ach' | 'oracle' | 'nature' | 'evo' | 'race' | 'neuro' | 'societal' | 'council') => void;
+  mobilePanel: 'none' | 'chronicle' | 'kingdoms' | 'triggers' | 'dev' | 'civ' | 'eco' | 'ach' | 'oracle' | 'nature' | 'evo' | 'race' | 'neuro' | 'cortex' | 'societal' | 'council';
+  openMobilePanel: (p: 'none' | 'chronicle' | 'kingdoms' | 'triggers' | 'dev' | 'civ' | 'eco' | 'ach' | 'oracle' | 'nature' | 'evo' | 'race' | 'neuro' | 'cortex' | 'societal' | 'council') => void;
   /** 镜头跳转到世界坐标（排行榜/事件跳转共用） */
   jumpTo: (x: number, y: number) => void;
   setTool: (id: string) => void;
@@ -717,6 +732,37 @@ function persistCivBrain(patch: Partial<CivBrainPersist>): void {
   }
 }
 
+// ── 文明皮层设置持久化（wb_cortex_v1：cortex 每文明微型网络） ──
+interface CortexPersist {
+  on: boolean;
+  sigma: number;
+  diffusion: boolean;
+}
+const CORTEX_KEY = 'wb_cortex_v1';
+const initialCortex: CortexPersist = (() => {
+  const def: CortexPersist = { on: true, sigma: 1, diffusion: true };
+  if (typeof window === 'undefined') return def;
+  try {
+    const raw = JSON.parse(localStorage.getItem(CORTEX_KEY) ?? '{}') as Partial<CortexPersist>;
+    return {
+      on: raw.on !== false,
+      sigma: typeof raw.sigma === 'number' && raw.sigma >= 0.5 && raw.sigma <= 2 ? raw.sigma : def.sigma,
+      diffusion: raw.diffusion !== false,
+    };
+  } catch {
+    return def;
+  }
+})();
+function persistCortex(patch: Partial<CortexPersist>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = JSON.parse(localStorage.getItem(CORTEX_KEY) ?? '{}') as Partial<CortexPersist>;
+    localStorage.setItem(CORTEX_KEY, JSON.stringify({ ...raw, ...patch }));
+  } catch {
+    /* 损坏则忽略 */
+  }
+}
+
 function persistCouncil(patch: Partial<CouncilPersist>): void {
   if (typeof window === 'undefined') return;
   try {
@@ -747,7 +793,7 @@ function initialCouncilAgentsMerged(): Record<RulerRole, CouncilAgentStatus> {
 // 坞内一次只展示一个面板：开启任一面板时收掉其余九个（关闭时也顺带清场，自愈历史脏状态）
 const SU_DOCK_KEYS = [
   'showKingdoms', 'showEco', 'showNature', 'showRace', 'showEvo',
-  'showSocietal', 'showNeuro', 'showOracle', 'showAch', 'showDev', 'showCouncil',
+  'showSocietal', 'showNeuro', 'showCortex', 'showOracle', 'showAch', 'showDev', 'showCouncil',
 ] as const;
 type SuDockKey = (typeof SU_DOCK_KEYS)[number];
 function dockExclusive(opening: SuDockKey, s: GameStore): Partial<GameStore> {
@@ -783,6 +829,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   showEvo: false,
   showRace: false,
   showNeuro: false,
+  showCortex: false,
   showSocietal: false,
   achMeta: readAch(),
   showOracle: false,
@@ -800,6 +847,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
   // ---------------- 文明中枢外脑初始值（civ-brain 二笔） ----------------
   civBrainOn: initialCivBrain.on,
   civBrainEvery: initialCivBrain.every,
+  // ---------------- 文明皮层初始值（cortex：本地微型网络演化） ----------------
+  cortexOn: initialCortex.on,
+  cortexSigma: initialCortex.sigma,
+  cortexDiffusion: initialCortex.diffusion,
   councilBusy: false,
   councilAgents: initialCouncilAgentsMerged(),
   councilFeed: [],
@@ -974,6 +1025,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
     sfx.ui(get().showNeuro ? 'close' : 'open');
     set((s) => dockExclusive('showNeuro', s));
   },
+  // ---------------- 文明皮层（每文明微型神经网络面板） ----------------
+  toggleCortex: () => {
+    sfx.ui(get().showCortex ? 'close' : 'open');
+    set((s) => dockExclusive('showCortex', s));
+  },
   // ---------------- 社会涌现（恐慌/血仇/家族三系统仪表） ----------------
   toggleSocietal: () => {
     sfx.ui(get().showSocietal ? 'close' : 'open');
@@ -1036,6 +1092,23 @@ export const useGameStore = create<GameStore>((set, get) => ({
     const n = Math.max(2, Math.min(30, Math.round(v)));
     persistCivBrain({ every: n });
     set({ civBrainEvery: n });
+  },
+  // ---------------- 文明皮层（cortex：本地微型网络演化配置） ----------------
+  setCortexOn: (v) => {
+    persistCortex({ on: v });
+    set({ cortexOn: v });
+  },
+  setCortexSigma: (v) => {
+    const n = Math.max(0.5, Math.min(2, Math.round(v * 4) / 4));
+    persistCortex({ sigma: n });
+    set({ cortexSigma: n });
+  },
+  setCortexDiffusion: (v) => {
+    persistCortex({ diffusion: v });
+    set({ cortexDiffusion: v });
+  },
+  cortexReset: () => {
+    void import('@/lib/game/cortex/cortex-client').then((m) => m.cortexClient.reset());
   },
   applyCivBrain: (civId, patch, note) => {
     const eng = _engine;
@@ -1132,7 +1205,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       if (on) {
         return {
           cinema: true,
-          showChronicle: false, showKingdoms: false, showEco: false, showTriggers: false, showDev: false, showAch: false, showOracle: false, showNature: false, showNeuro: false, showEvo: false, showRace: false, showSocietal: false,
+          showChronicle: false, showKingdoms: false, showEco: false, showTriggers: false, showDev: false, showAch: false, showOracle: false, showNature: false, showNeuro: false, showCortex: false, showEvo: false, showRace: false, showSocietal: false,
           civPanelCiv: null, mobilePanel: 'none' as const, saveDialog: 'none' as const, showHelp: false,
           viewMode: true,
         };
@@ -1626,7 +1699,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     set({
       boot: 'title',
       showChronicle: false, showKingdoms: false, showEco: false, showTriggers: false, showDev: false,
-      showAch: false, showOracle: false, showNature: false, showNeuro: false, showEvo: false,
+      showAch: false, showOracle: false, showNature: false, showNeuro: false, showCortex: false, showEvo: false,
       showRace: false, showSocietal: false, civPanelCiv: null, mobilePanel: 'none', saveDialog: 'none',
       showHelp: false, viewMode: false,
       divineOpen: false, gaze: null, unitBubble: null, godView: false, pulse: null,

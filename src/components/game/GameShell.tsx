@@ -21,6 +21,7 @@ import { EcologyPanel } from './EcologyPanel';
 import { EvolutionPanel } from './EvolutionPanel';
 import { SocietalPanel } from './SocietalPanel';
 import { NeuroPanel } from './NeuroPanel';
+import { CortexPanel } from './CortexPanel';
 import { AchievementsPanel } from './AchievementsPanel';
 import { NaturePanel } from './NaturePanel';
 import { TriggersPanel } from './TriggersPanel';
@@ -29,6 +30,7 @@ import { WorldWarHud } from './WorldWarHud';
 import { OraclePanel } from './OraclePanel';
 import { CouncilPanel, CouncilDriver } from './CouncilPanel';
 import { CivBrainDriver } from './CivBrainDriver';
+import { CortexDriver } from './CortexDriver';
 import { CodexPanel } from './CodexPanel';
 import { SaveDialog } from './SaveDialog';
 import { TitleScreen } from './TitleScreen';
@@ -102,6 +104,7 @@ export function GameShell() {
               <EvolutionPanel />
               <SocietalPanel />
               <NeuroPanel />
+              <CortexPanel />
               <AchievementsPanel />
               <NaturePanel />
               <OraclePanel />
@@ -112,6 +115,8 @@ export function GameShell() {
             <CouncilDriver />
             {/* 文明中枢外脑驱动心跳：各文明周期性召开中枢决策（civ-brain 二笔） */}
             <CivBrainDriver />
+            {/* 文明皮层心跳：每文明微型神经网络的取态/推理/演化结算（cortex） */}
+            <CortexDriver />
             <Toolbar />
             <DivineDial />
             <HelpDialog />

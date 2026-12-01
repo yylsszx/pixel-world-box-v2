@@ -1,0 +1,580 @@
+// ============ 文明皮层 · 演化宿主（CortexHost） ============
+// 传输无关的「大脑银行」：持有全部文明的网络实例，承载完整演化账本——
+//   · (1+1)-ES 自适应进化：候选网络执政一整个「世代」（若干游戏年），
+//     期末适应度对比父代基线（EMA），优则收编（adopt）、劣则废弃（reject）
+//   · 1/5 成功法则：每 10 代校正一次变异步长 σ（目标成功率 20%）
+//   · 停滞逃逸与「文明革新」：长期无进展 → σ 脉冲放大；仍无进展 → 从本能重新开始
+//   · 文明交流（集体学习）：底部文明小概率借鉴顶部文明权重再变异（可开关）
+//   · value 头的演化压力：|自我评估 − 适应度EMA| 计入奖励——自我认知必须诚实
+//
+// 被 cortex.worker.ts（Worker 模式）与 cortex-client.ts（内联回退模式）共用，
+// 也在 scripts/cortex-test.ts（Node）中直跑——三端同一份账本，禁止分叉。
+import {
+  CX_ARCH_VERSION,
+  CX_IN,
+  CX_O_W3,
+  CX_OUT,
+  CX_PARAMS,
+  cxForward,
+  cxInit,
+  cxMutate,
+  cxValid,
+  makeScratch,
+  mulberry32,
+  type CxScratch,
+  type Rng,
+} from './nn';
+
+// ---------------- 演化超参（「终版数值，禁止随手调整」——同项目惯例） ----------------
+/** σ 初始值（权重尺度） */
+export const CX_SIGMA0 = 0.08;
+/** σ 钳制域（× 用户倍率前的绝对域） */
+export const CX_SIGMA_MIN = 0.008;
+export const CX_SIGMA_MAX = 0.25;
+/** 1/5 法则校正周期（代）与增益（1.22^±1 ≈ 目标成功率 20% 的经典增益） */
+export const CX_ADAPT_EVERY = 10;
+export const CX_ADAPT_GAIN = 1.22;
+/** 适应度基线（父代锚点）：收编时上跳 0.6、拒绝时缓慢下探 0.08（跟随环境退化，不追逐单个坏候选） */
+export const CX_FIT_JUMP = 0.6;
+export const CX_FIT_DRIFT = 0.08;
+/** 噪声裕量门：接受需超出基线 margin = 0.8×噪声带宽（带宽 = |fit−基线| 的 EMA）。
+ *  k=0.8 ≈ P(Z>0.8) ≈ 21% 基线接受率——与 1/5 法则同频：真有改进空间时接受率升破 20%
+ *  → σ 放大探索；接近最优时跌破 20% → σ 收缩；噪声永远打不穿裕量门（防漂移） */
+export const CX_MARGIN_K = 0.8;
+/** 停滞多少代触发 σ 脉冲 / 革新（革新 = 人格重置回本能，隐层认知保留） */
+export const CX_STAG_PULSE = 24;
+export const CX_STAG_REVOLT = 72;
+/** value 头诚实惩罚系数（奖励中扣除） */
+export const CX_VALUE_PENALTY = 0.08;
+/** 文明交流：触发概率 / 借鉴后 σ 放大 */
+export const CX_DIFFUSE_P = 0.08;
+export const CX_DIFFUSE_SIGMA_MUL = 1.5;
+/** 适应度历史保留长度（面板 sparkline） */
+export const CX_HIST_LEN = 40;
+
+// ---------------- 消息协议（client ↔ host；typed-array 载荷走 Transferable） ----------------
+export interface CxCivSeed {
+  id: number;
+  /** 实例随机种子（worldKey 与 civId 派生：同世界同文明可复现） */
+  seed: number;
+  /** 种族底色人格六维（本能初始化目标） */
+  instinct: number[];
+  /** 出生年份（存档账本用） */
+  born: number;
+  /** 种族 id（存档匹配校验：同文明位换种族则丢弃旧权重） */
+  race: number;
+}
+export type CxMsgIn =
+  | { t: 'init'; worldKey: string; civs: CxCivSeed[] }
+  | { t: 'ensure'; civs: CxCivSeed[] }
+  | { t: 'drop'; ids: number[] }
+  | { t: 'infer'; ids: Int32Array; x: Float32Array }
+  | { t: 'inferElite'; ids: Int32Array; x: Float32Array }
+  | { t: 'reward'; ids: Int32Array; r: Float32Array; v: Float32Array }
+  | { t: 'advance'; ids: Int32Array; year: number }
+  | { t: 'config'; learning?: boolean; sigmaScale?: number; diffusion?: boolean }
+  | { t: 'snapshot' }
+  | { t: 'save' }
+  | { t: 'reset' };
+export type CxMsgOut =
+  | { t: 'ready'; loaded: number; fresh: number; degraded: boolean }
+  | { t: 'decisions'; ids: Int32Array; y: Float32Array }
+  | {
+      t: 'advanced';
+      events: { id: number; adopted: boolean; fit: number; sigma: number; gen: number; note: 'adopt' | 'reject' | 'pulse' | 'revolt' | 'diffuse' }[];
+    }
+  | { t: 'snap'; snap: CxSnapshot }
+  | { t: 'saved'; ok: boolean; count: number; degraded: boolean };
+
+// ---------------- 面板/神谕快照 ----------------
+export interface CxCivSnap {
+  id: number;
+  gen: number;
+  sigma: number;
+  /** 适应度 EMA（父代基线；面板横条按全场上/下四分位着色） */
+  fit: number;
+  value: number;
+  adopted: number;
+  revolutions: number;
+  diffusions: number;
+  dormant: boolean;
+  learning: boolean;
+  persona: { war: number; build: number; farm: number; trade: number; sea: number; faith: number };
+  directive: number;
+  directiveP: number;
+  hist: number[];
+}
+export interface CxSnapshot {
+  worldKey: string;
+  learning: boolean;
+  sigmaScale: number;
+  diffusion: boolean;
+  degraded: boolean;
+  civs: CxCivSnap[];
+  /** 全场世代总和 / 推理累计耗时 µs 均摊 */
+  totalGens: number;
+  inferUs: number;
+}
+
+// ---------------- 持久化后端（IndexedDB；Node 测试注入内存实现） ----------------
+export interface CxRecord {
+  key: string;
+  id: number;
+  av: number;
+  race: number;
+  w: Float32Array;
+  sigma: number;
+  gen: number;
+  fit: number;
+  adopted: number;
+  revolutions: number;
+  diffusions: number;
+  born: number;
+  hist: number[];
+  savedAt: number;
+}
+export interface CxPersist {
+  /** 读出该 worldKey 的全部记录（可按前缀扫描后过滤） */
+  load(worldKey: string): Promise<CxRecord[]>;
+  saveAll(worldKey: string, recs: CxRecord[]): Promise<void>;
+  clear(worldKey: string): Promise<void>;
+}
+
+// ---------------- 实例账本 ----------------
+interface CxInst {
+  id: number;
+  parent: Float32Array;
+  candidate: Float32Array;
+  scratch: CxScratch;
+  sigma: number;
+  gen: number;
+  /** 父代基线适应度（锚点；比较基准） */
+  fitEMA: number;
+  /** 噪声带宽估计（|fit−基线| 的 EMA；接受裕量门用） */
+  spread: number;
+  /** 候选世代内累计奖励 / 累计观察窗数 */
+  candReward: number;
+  candWindows: number;
+  /** 上次决策输出的 value（诚实惩罚用） */
+  lastValue: number;
+  lastPersona: Float32Array; // 6 维（变更门槛用）
+  lastDirective: number;
+  /** 谕令 softmax 概率（置信门槛用） */
+  lastDirP: number;
+  adopted: number;
+  revolutions: number;
+  diffusions: number;
+  /** 自上次收编以来经过的代数（停滞计数） */
+  stagnation: number;
+  /** 近 CX_ADAPT_EVERY 代收编数（1/5 法则） */
+  succWindow: number;
+  genWindow: number;
+  dormant: boolean;
+  learning: boolean;
+  born: number;
+  hist: number[];
+  rng: Rng;
+  /** 种族底色本能（革新/重置的回退目标） */
+  instinct: number[];
+  /** 种族 id（存档匹配校验） */
+  race: number;
+  /** 本实例最近一次被推理的全局序号（休眠判定） */
+  lastSeenSeq: number;
+}
+
+const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+
+/**
+ * 演化宿主。一次实例承载全部文明（推理 µs 级：百文明单心跳 <1ms，
+ * 无需每文明一线程——Worker 数量本身是稀缺资源，单舱多网即隔离：
+ * 每实例独占权重数组与 RNG，互不共享任何可变状态）。
+ */
+export class CortexHost {
+  readonly insts = new Map<number, CxInst>();
+  worldKey = '';
+  learning = true;
+  sigmaScale = 1;
+  diffusion = true;
+  degraded = false;
+  /** 推理累计 ns / 次数（性能面板） */
+  private inferNs = 0;
+  private inferN = 0;
+  private rng: Rng = mulberry32(0xc0ffee);
+  private lastPersist: Promise<unknown> = Promise.resolve();
+  private scratch: CxScratch = makeScratch();
+  /** 全局推理序号（休眠判定基准） */
+  private seq = 0;
+
+  constructor(private persist: CxPersist | null) {}
+
+  /** init：装载数据库记录（同世界续演化）+ 新文明本能初始化 */
+  async init(worldKey: string, civs: CxCivSeed[]): Promise<CxMsgOut[]> {
+    this.worldKey = worldKey;
+    this.rng = mulberry32(hashStr(worldKey));
+    this.insts.clear();
+    let loaded = 0;
+    let fresh = 0;
+    if (this.persist) {
+      try {
+        const recs = await this.persist.load(worldKey);
+        const byId = new Map(recs.map((r) => [r.id, r]));
+        for (const c of civs) {
+          const r = byId.get(c.id);
+          if (r && r.av === CX_ARCH_VERSION && r.race === c.race && r.w.length === CX_PARAMS && cxValid(r.w)) {
+            this.insts.set(c.id, this.instFrom(r, c));
+            loaded++;
+          }
+        }
+      } catch {
+        this.degraded = true;
+      }
+    } else {
+      this.degraded = true;
+    }
+    for (const c of civs) {
+      if (!this.insts.has(c.id)) {
+        this.insts.set(c.id, this.freshInst(c));
+        fresh++;
+      }
+    }
+    return [{ t: 'ready', loaded, fresh, degraded: this.degraded }];
+  }
+
+  private freshInst(c: CxCivSeed): CxInst {
+    const rng = mulberry32((c.seed >>> 0) || 1);
+    const parent = cxInit(rng, c.instinct);
+    const instinct = Array.from(c.instinct, (v) => (Number.isFinite(v) ? Math.min(0.95, Math.max(0.05, v)) : 0.5));
+    return {
+      id: c.id,
+      parent,
+      candidate: parent.slice(),
+      scratch: makeScratch(),
+      sigma: CX_SIGMA0,
+      gen: 0,
+      fitEMA: 0,
+      spread: 0.05,
+      candReward: 0,
+      candWindows: 0,
+      lastValue: 0,
+      lastPersona: new Float32Array([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]),
+      lastDirective: 0,
+      lastDirP: 0,
+      adopted: 0,
+      revolutions: 0,
+      diffusions: 0,
+      stagnation: 0,
+      succWindow: 0,
+      genWindow: 0,
+      dormant: false,
+      learning: this.learning,
+      born: c.born,
+      hist: [],
+      rng,
+      instinct,
+      race: c.race,
+      lastSeenSeq: 0,
+    };
+  }
+
+  private instFrom(r: CxRecord, c: CxCivSeed): CxInst {
+    // 恢复的实例：候选=父代拷贝（下个世代从存档权重重新变异）
+    const inst = this.freshInst(c);
+    inst.parent = r.w.slice();
+    inst.candidate = r.w.slice();
+    inst.sigma = clamp(r.sigma, CX_SIGMA_MIN, CX_SIGMA_MAX);
+    inst.gen = r.gen;
+    inst.fitEMA = Number.isFinite(r.fit) ? r.fit : 0;
+    inst.adopted = r.adopted;
+    inst.revolutions = r.revolutions;
+    inst.diffusions = r.diffusions;
+    inst.born = r.born;
+    inst.hist = Array.isArray(r.hist) ? r.hist.slice(-CX_HIST_LEN) : [];
+    return inst;
+  }
+
+  /** 主消息入口（同步部分；init/save 返回 Promise 由调用方决定何时发起） */
+  handle(msg: CxMsgIn): CxMsgOut[] | Promise<CxMsgOut[]> {
+    switch (msg.t) {
+      case 'ensure': {
+        for (const c of msg.civs) if (!this.insts.has(c.id)) this.insts.set(c.id, this.freshInst(c));
+        return [];
+      }
+      case 'drop': {
+        for (const id of msg.ids) this.insts.delete(id);
+        return [];
+      }
+      case 'infer':
+        return [this.infer(msg.ids, msg.x, false)];
+      case 'inferElite':
+        return [this.infer(msg.ids, msg.x, true)];
+      case 'reward':
+        this.reward(msg.ids, msg.r, msg.v);
+        return [];
+      case 'advance':
+        return [this.advance(msg.ids)];
+      case 'config': {
+        if (typeof msg.learning === 'boolean') {
+          this.learning = msg.learning;
+          for (const i of this.insts.values()) i.learning = msg.learning;
+        }
+        if (typeof msg.sigmaScale === 'number') this.sigmaScale = clamp(msg.sigmaScale, 0.25, 3);
+        if (typeof msg.diffusion === 'boolean') this.diffusion = msg.diffusion;
+        return [];
+      }
+      case 'snapshot':
+        return [{ t: 'snap', snap: this.snapshot() }];
+      case 'save':
+        return this.save().then((m) => [m]);
+      case 'reset':
+        return this.reset().then((m) => [m]);
+      default:
+        return [];
+    }
+  }
+
+  /** 推理（候选执政/精英透视；elite=true 用父代权重——QA 与测试看精英策略用） */
+  private infer(ids: Int32Array, x: Float32Array, elite = false): CxMsgOut {
+    const n = ids.length;
+    const y = new Float32Array(n * CX_OUT);
+    this.seq++;
+    const seq = this.seq;
+    const t0 = nowNs();
+    for (let k = 0; k < n; k++) {
+      const inst = this.insts.get(ids[k]);
+      if (!inst) continue; // 未注册：留零（client ensure 后即有）
+      const out = cxForward(elite ? inst.parent : inst.candidate, x.subarray(k * CX_IN, k * CX_IN + CX_IN), inst.scratch);
+      y.set(out, k * CX_OUT);
+      if (elite) {
+        // 精英透视不改写执政账本（lastValue/lastPersona 保留候选的真实状态）
+        continue;
+      }
+      inst.lastValue = Math.tanh(out[12]);
+      for (let j = 0; j < 6; j++) inst.lastPersona[j] = out[j];
+      inst.lastDirective = argmax6(out);
+      inst.lastDirP = softmaxP6(out, inst.lastDirective);
+      inst.dormant = false;
+      inst.lastSeenSeq = seq;
+    }
+    // 两个心跳未被推理 → 休眠（client 活跃集调度所数；面板可见）
+    for (const inst of this.insts.values()) inst.dormant = seq - inst.lastSeenSeq > 2;
+    this.inferNs += nowNs() - t0;
+    this.inferN += n;
+    return { t: 'decisions', ids, y };
+  }
+
+  /** 奖励入账（r = 本窗适应度；v = 本窗开始时网络的自我评估） */
+  private reward(ids: Int32Array, r: Float32Array, v: Float32Array): void {
+    for (let k = 0; k < ids.length; k++) {
+      const inst = this.insts.get(ids[k]);
+      if (!inst) continue;
+      const honest = CX_VALUE_PENALTY * Math.abs(v[k] - clamp(inst.fitEMA, -1.5, 1.5));
+      inst.candReward += r[k] - honest;
+      inst.candWindows++;
+    }
+  }
+
+  // ---------------- 世代结算（(1+1)-ES + 1/5 法则 + 停滞逃逸 + 交流） ----------------
+  private advance(ids: Int32Array): CxMsgOut {
+    const events: Extract<CxMsgOut, { t: 'advanced' }>['events'] = [];
+    // 排行（文明交流的供体池）
+    const ranked = [...this.insts.values()].filter((i) => ids.includes(i.id)).sort((a, b) => b.fitEMA - a.fitEMA);
+    for (const inst of ranked) {
+      if (!inst.learning) continue;
+      const fit = inst.candWindows > 0 ? inst.candReward / inst.candWindows : 0;
+      inst.hist.push(Math.round(fit * 1000) / 1000);
+      if (inst.hist.length > CX_HIST_LEN) inst.hist.shift();
+      let note: 'adopt' | 'reject' | 'pulse' | 'revolt' | 'diffuse' = 'reject';
+      // 噪声裕量门：须超出父代锚点 0.15×噪声带宽才算真改进（防「打赢近期平均即收编」的漂移病态）
+      const margin = CX_MARGIN_K * inst.spread + 0.01;
+      const better = fit > inst.fitEMA + margin;
+      if (better && cxValid(inst.candidate)) {
+        inst.parent = inst.candidate;
+        inst.adopted++;
+        inst.stagnation = 0;
+        inst.succWindow++;
+        inst.fitEMA = fit * CX_FIT_JUMP + inst.fitEMA * (1 - CX_FIT_JUMP); // 锚点上跳：新父代成绩即新基准
+        note = 'adopt';
+      } else {
+        // 缓慢下探（环境退化跟随）：不追逐单个坏候选，只认系统性下滑
+        inst.fitEMA = inst.fitEMA * (1 - CX_FIT_DRIFT) + Math.min(fit, inst.fitEMA) * CX_FIT_DRIFT;
+        inst.stagnation++;
+      }
+      // 噪声带宽更新（在基线更新之后度量当代残差）
+      inst.spread = Math.max(0.02, inst.spread * 0.7 + Math.abs(fit - inst.fitEMA) * 0.3);
+      inst.gen++;
+      inst.genWindow++;
+      // 1/5 法则：整窗校正 σ
+      if (inst.genWindow >= CX_ADAPT_EVERY) {
+        const rate = inst.succWindow / inst.genWindow;
+        const mul = rate > 0.2 ? CX_ADAPT_GAIN : rate < 0.2 ? 1 / CX_ADAPT_GAIN : 1;
+        inst.sigma = clamp(inst.sigma * mul, CX_SIGMA_MIN, CX_SIGMA_MAX);
+        inst.succWindow = 0;
+        inst.genWindow = 0;
+      }
+      // 停滞逃逸 → σ 脉冲
+      if (inst.stagnation > 0 && inst.stagnation % CX_STAG_PULSE === 0) {
+        inst.sigma = clamp(inst.sigma * 2.2, CX_SIGMA_MIN, CX_SIGMA_MAX);
+        note = 'pulse';
+      }
+      // 文明革新：长期僵死 → 人格重置回种族本能，隐层认知保留（世代账本保留）
+      if (inst.stagnation >= CX_STAG_REVOLT) {
+        const seed = (Math.floor(this.rng() * 0xffffffff) ^ inst.id) >>> 0;
+        const born = this.freshInst({ id: inst.id, seed, instinct: inst.instinct, born: inst.born, race: inst.race });
+        // 认知保留：隐层（w1/b1/w2/b2）沿用旧权重，仅输出层（w3/b3）重置回本能
+        born.parent.set(inst.parent.subarray(0, CX_O_W3), 0);
+        born.candidate = born.parent.slice();
+        born.gen = inst.gen;
+        born.revolutions = inst.revolutions + 1;
+        born.sigma = clamp(inst.sigma, 0.06, 0.15);
+        born.hist = inst.hist;
+        this.insts.set(inst.id, born);
+        events.push({ id: inst.id, adopted: false, fit, sigma: born.sigma, gen: born.gen, note: 'revolt' });
+        continue;
+      }
+      // 文明交流（集体学习）：底部文明小概率借鉴顶部文明
+      if (this.diffusion && ranked.length >= 6 && inst.fitEMA < ranked[Math.floor(ranked.length * 0.6)].fitEMA && this.rng() < CX_DIFFUSE_P) {
+        const donor = ranked[Math.floor(this.rng() * Math.max(1, Math.floor(ranked.length * 0.3)))];
+        if (donor && donor.id !== inst.id) {
+          const s = clamp(inst.sigma * CX_DIFFUSE_SIGMA_MUL, CX_SIGMA_MIN, CX_SIGMA_MAX);
+          inst.parent = cxMutate(donor.parent, s, inst.rng);
+          inst.diffusions++;
+          inst.sigma = clamp(inst.sigma, CX_SIGMA_MIN, CX_SIGMA_MAX);
+          note = 'diffuse';
+        }
+      }
+      inst.candidate = cxMutate(inst.parent, clamp(inst.sigma * this.sigmaScale, 0.002, 0.6), inst.rng);
+      inst.candReward = 0;
+      inst.candWindows = 0;
+      events.push({ id: inst.id, adopted: note === 'adopt', fit, sigma: inst.sigma, gen: inst.gen, note });
+    }
+    return { t: 'advanced', events };
+  }
+
+  // ---------------- 快照 ----------------
+  snapshot(): CxSnapshot {
+    const civs: CxCivSnap[] = [];
+    let totalGens = 0;
+    for (const i of this.insts.values()) {
+      totalGens += i.gen;
+      // 解码当前人格（从 lastPersona logits）
+      const p = { war: 0, build: 0, farm: 0, trade: 0, sea: 0, faith: 0 };
+      const keys = ['war', 'build', 'farm', 'trade', 'sea', 'faith'] as const;
+      for (let j = 0; j < 6; j++) p[keys[j]] = Math.round((0.05 + 0.9 * sig(i.lastPersona[j])) * 100) / 100;
+      civs.push({
+        id: i.id,
+        gen: i.gen,
+        sigma: Math.round(i.sigma * 1000) / 1000,
+        fit: Math.round(i.fitEMA * 1000) / 1000,
+        value: Math.round(i.lastValue * 100) / 100,
+        adopted: i.adopted,
+        revolutions: i.revolutions,
+        diffusions: i.diffusions,
+        dormant: i.dormant,
+        learning: i.learning,
+        persona: p,
+        directive: i.lastDirective,
+        directiveP: i.lastDirP,
+        hist: i.hist.slice(-CX_HIST_LEN),
+      });
+    }
+    civs.sort((a, b) => b.fit - a.fit);
+    return {
+      worldKey: this.worldKey,
+      learning: this.learning,
+      sigmaScale: this.sigmaScale,
+      diffusion: this.diffusion,
+      degraded: this.degraded,
+      civs,
+      totalGens,
+      inferUs: this.inferN > 0 ? (this.inferNs / this.inferN) / 1000 : 0,
+    };
+  }
+
+  // ---------------- 持久化 ----------------
+  async save(): Promise<CxMsgOut> {
+    if (!this.persist) return { t: 'saved', ok: false, count: 0, degraded: true };
+    const recs: CxRecord[] = [];
+    for (const i of this.insts.values()) {
+      recs.push({
+        key: `${this.worldKey}#${i.id}`,
+        id: i.id,
+        av: CX_ARCH_VERSION,
+        race: i.race,
+        w: i.parent,
+        sigma: i.sigma,
+        gen: i.gen,
+        fit: i.fitEMA,
+        adopted: i.adopted,
+        revolutions: i.revolutions,
+        diffusions: i.diffusions,
+        born: i.born,
+        hist: i.hist,
+        savedAt: Date.now(),
+      });
+    }
+    try {
+      await (this.lastPersist = this.persist.saveAll(this.worldKey, recs));
+      return { t: 'saved', ok: true, count: recs.length, degraded: false };
+    } catch {
+      this.degraded = true;
+      return { t: 'saved', ok: false, count: 0, degraded: true };
+    }
+  }
+
+  private async reset(): Promise<CxMsgOut> {
+    const seeds: CxCivSeed[] = [];
+    for (const i of this.insts.values()) seeds.push({ id: i.id, seed: seedOf(this.worldKey, i.id), instinct: i.instinct, born: i.born, race: i.race });
+    if (this.persist) {
+      try {
+        await (this.lastPersist = this.persist.clear(this.worldKey));
+      } catch {
+        this.degraded = true;
+      }
+    }
+    this.insts.clear();
+    for (const s of seeds) this.insts.set(s.id, this.freshInst(s));
+    return { t: 'snap', snap: this.snapshot() };
+  }
+
+  /** 等待在途持久化落盘（beforeunload 用） */
+  flush(): Promise<unknown> {
+    return this.lastPersist;
+  }
+}
+
+// ---------------- 小工具 ----------------
+function sig(z: number): number {
+  return z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z));
+}
+function argmax6(out: ArrayLike<number>): number {
+  let best = 0;
+  for (let i = 1; i < 6; i++) if (out[6 + i] > out[6 + best]) best = i;
+  return best;
+}
+/** 谕令 softmax 概率（取第 k 项） */
+function softmaxP6(out: ArrayLike<number>, k: number): number {
+  let m = -Infinity;
+  for (let i = 0; i < 6; i++) if (out[6 + i] > m) m = out[6 + i];
+  let z = 0;
+  let e = 0;
+  for (let i = 0; i < 6; i++) {
+    const v = Math.exp(out[6 + i] - m);
+    z += v;
+    if (i === k) e = v;
+  }
+  return z > 0 ? e / z : 0;
+}
+function hashStr(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+export function seedOf(worldKey: string, civId: number): number {
+  return (hashStr(`${worldKey}#${civId}`) ^ 0x5bd1e995) >>> 0;
+}
+function nowNs(): number {
+  return typeof performance !== 'undefined' ? performance.now() * 1e6 : Date.now() * 1e6;
+}

@@ -6,6 +6,8 @@ import type { GameEngine } from '@/lib/game/engine';
 import type { AgentToolResult } from './types';
 import { runExt } from './bridge-ext';
 import { buildOracleContext } from '@/lib/game/oracle';
+import { cortexClient } from '@/lib/game/cortex/cortex-client';
+import { CX_DIRECTIVES, CX_DIRECTIVE_LABEL } from '@/lib/game/cortex/nn';
 import { listEngineParams, getEngineParam, setEngineParam } from '@/lib/game/engineParams';
 import { resolveRace } from '@/lib/game/agentLaws';
 import { RACES, CASUS_META } from '@/lib/game/types';
@@ -199,6 +201,44 @@ function run(eng: GameEngine, name: string, a: Record<string, unknown>): unknown
 
     case 'get_neuro':
       return eng.neuroInfo();
+
+    case 'get_cortex': {
+      const snap = cortexClient.getSnapshot();
+      if (!snap) return { hint: '皮层尚未启动（进入世界后自动点亮）' };
+      const dimLabel: Record<string, string> = { war: '好战', build: '筑城', farm: '重农', trade: '通商', sea: '向海', faith: '虔信' };
+      const mk = (c: (typeof snap.civs)[number]) => {
+        const civ = eng.civs[c.id];
+        const persona = Object.fromEntries(Object.entries(c.persona).map(([k, v]) => [dimLabel[k] ?? k, Math.round(v * 100) / 100]));
+        return {
+          文明: civ?.name ?? `#${c.id}`,
+          世代: c.gen,
+          适应度: c.fit,
+          变异步长: c.sigma,
+          收编代数: c.adopted,
+          人格六维: persona,
+          国策: c.directive > 0 ? `${CX_DIRECTIVE_LABEL[CX_DIRECTIVES[c.directive] ?? 'none']}(${Math.round(c.directiveP * 100)}%)` : '无为',
+          自评: c.value,
+          状态: c.dormant ? '休眠' : '活跃',
+          交流: c.diffusions,
+          革新: c.revolutions,
+        };
+      };
+      const id = num(a.id, -1);
+      if (id >= 0) {
+        const one = snap.civs.find((c) => c.id === id);
+        return one ? mk(one) : { error: `文明 ${id} 无皮层记录` };
+      }
+      return {
+        学习中: snap.learning,
+        大脑数: snap.civs.length,
+        世代总和: snap.totalGens,
+        变异倍率: snap.sigmaScale,
+        文明交流: snap.diffusion,
+        持久化: snap.degraded ? '内存（未持久化）' : 'IndexedDB',
+        推理耗时µs: snap.inferUs,
+        演化榜: snap.civs.slice(0, 20).map(mk),
+      };
+    }
 
     case 'get_societal':
       return eng.societalInfo();

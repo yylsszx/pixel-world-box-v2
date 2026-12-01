@@ -7996,8 +7996,9 @@ export class GameEngine {
   }
 
   /** 外脑决策落地（驱动器调用；白名单六维 + 引擎二道闸 clamp 0.05-0.95 + 编年史纪事）
-   *  patch 只含想调整的维度；note 以王国口吻播报进编年史（'brain' 事件） */
-  setCivBrain(civId: number, patch: Partial<Record<'war' | 'build' | 'farm' | 'trade' | 'sea' | 'faith', number>>, note?: string, src?: 'ai') {
+   *  patch 只含想调整的维度；note 以王国口吻播报进编年史（'brain' 事件）
+   *  src：'ai' = LLM 外脑 / 'cortex' = 文明皮层微型网络（每文明本地演化大脑） */
+  setCivBrain(civId: number, patch: Partial<Record<'war' | 'build' | 'farm' | 'trade' | 'sea' | 'faith', number>>, note?: string, src?: 'ai' | 'cortex') {
     const civ = this.civs[civId];
     if (!civ?.alive) return null;
     const cl = (v: number) => Math.max(0.05, Math.min(0.95, v));

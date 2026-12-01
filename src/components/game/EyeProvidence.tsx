@@ -14,7 +14,7 @@ import { SpeedDialContent, fmtSpeed } from './SpeedDial';
 import {
   Clock, Flower2, Sun, Leaf, CloudSnow, Users, Swords, Flame, PawPrint,
   Pause, Play, FastForward, ChevronsRight, Gauge, Search, ScrollText, CircleHelp, Save,
-  LayoutGrid, Crown, MountainSnow, UsersRound, GitBranch, Network, BrainCircuit,
+  LayoutGrid, Crown, MountainSnow, UsersRound, GitBranch, Network, BrainCircuit, Dna,
   Sparkles, BookOpen, Zap, Trophy, X, Eye,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
@@ -35,6 +35,7 @@ const PANELS: { label: string; icon: LucideIcon; open: () => void }[] = [
   { label: '进化图谱', icon: GitBranch, open: () => useGameStore.getState().openMobilePanel('evo') },
   { label: '社会涌现', icon: Network, open: () => useGameStore.getState().openMobilePanel('societal') },
   { label: '神经核心', icon: BrainCircuit, open: () => useGameStore.getState().openMobilePanel('neuro') },
+  { label: '文明皮层', icon: Dna, open: () => useGameStore.getState().openMobilePanel('cortex') },
   { label: '神谕 AI', icon: Sparkles, open: () => useGameStore.getState().openMobilePanel('oracle') },
   { label: '造物图鉴', icon: BookOpen, open: () => useGameStore.getState().toggleCodex() },
   { label: '触发器', icon: Zap, open: () => useGameStore.getState().openMobilePanel('triggers') },
