@@ -1,7 +1,7 @@
 // ============ 版本与更新日志（设置中心「关于」节 + 标题屏版本徽章共用） ============
 
 /** 当前游戏版本（预览版阶段：主版本.轮次-preview） */
-export const GAME_VERSION = 'v0.100-preview';
+export const GAME_VERSION = 'v1.0.0';
 
 /** 更新日志条目：版本号 + 日期 + 玩家视角要点（新条目在最前） */
 export interface ChangelogEntry {
@@ -11,6 +11,16 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    ver: 'v1.0.0',
+    date: '2026-12-01',
+    items: [
+      '【1.0 正式版·神谕在线】Cloudflare Pages 全功能后端上线：游戏站本身就是神谕后端——「内置模型」零配置开箱即答（服务端 GLM-4.7-flash，免费额度每日恢复），云存档 / 编年史 / 中枢决策 / 结构化国策同源可用；域名不变（pixel-world-box.pages.dev），大陆直连与静态加载速度零影响（仅 /api 请求走函数，静态资源仍走纯 CDN）',
+      '【神谕可用性】打开面板即知状态：厂商芯片实时亮灯（绿点 = 内置模型已接活）；未接活时给出三步替代路径（DeepSeek / Kimi / 通义千问填 Key 即用、本地模型离线免费、自建中继）——「点进去发现是假 AI」的体验根除',
+      '【安全】API Key 新增「仅本次会话保存」开关（关闭浏览器标签页即消失，默认仍记住）；更安全的服务端代理方案就绪——在 Pages 项目环境变量配置 DEFAULT_OPENAI_* 三元组后，密钥永不出现在前端',
+      '【护栏】内置小模型单回合工具循环至多 24 轮：防止空世界上马拉松式探索全部 66 工具拖垮回合时长',
+    ],
+  },
   {
     ver: 'v0.100-preview',
     date: '2026-12-01',

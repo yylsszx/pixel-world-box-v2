@@ -7,18 +7,26 @@ export const PROVIDER_STORE_KEY = 'oracle-provider-v1';
 
 export const DEFAULT_PROVIDER: OracleProviderConfig = { kind: 'builtin', label: '内置 Z.ai' };
 
-/** 从 localStorage 恢复 provider 配置（防御式：坏 JSON / 非法 kind / 非 DOM 环境一律回默认） */
+/** API Key 会话作用域存储键（与 OraclePanel 同源：session 作用域时密钥存 sessionStorage） */
+const KEY_SCOPE_STORE = 'oracle-key-scope-v1';
+const SESSION_KEY_STORE = 'oracle-provider-key-v1';
+
+/** 从 localStorage 恢复 provider 配置（防御式：坏 JSON / 非法 kind / 非 DOM 环境一律回默认；
+ *  会话作用域时 apiKey 从 sessionStorage 合并——与面板 loadProvider 同一语义） */
 export function loadStoredProvider(): OracleProviderConfig {
   try {
     const raw = globalThis.localStorage?.getItem(PROVIDER_STORE_KEY);
     if (!raw) return DEFAULT_PROVIDER;
     const p = JSON.parse(raw) as OracleProviderConfig;
     if (p && (p.kind === 'builtin' || p.kind === 'openai' || p.kind === 'anthropic' || p.kind === 'local')) {
+      const sessionScoped =
+        globalThis.localStorage?.getItem(KEY_SCOPE_STORE) === 'session' && typeof globalThis.sessionStorage !== 'undefined';
+      const apiKey = sessionScoped ? globalThis.sessionStorage.getItem(SESSION_KEY_STORE) ?? '' : p.apiKey;
       return {
         kind: p.kind as ProviderKind,
         label: p.label,
         baseUrl: p.baseUrl,
-        apiKey: p.apiKey,
+        apiKey,
         model: p.model,
         temperature: p.temperature,
         forceCpu: p.forceCpu,

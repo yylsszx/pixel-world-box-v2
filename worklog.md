@@ -6218,6 +6218,45 @@ Stage Summary:
 - v0.98 时代预存的 WASM↔JS 跨路径单位差异（本轮新代码零引入，已用「同路径对基线」口径绕开；根治需逐 bail 类排查）
 - 中间密度档降采样摩尔纹（v0.97 遗留未动）
 
+## 2026-12-01 #95（1.0 正式版·神谕在线）：Cloudflare Pages 全功能后端 + 大陆流畅访问保真 + 内置模型开箱即答 + 密钥会话保存，升位 v1.0.0
+
+**用户指令**：①当前部署点「局势研判」直接报「神谕离线：纯静态托管」——概念 8.5 分、实际体验 3 分的落差必须在默认入口堵上；②localStorage 明文存 API Key 不理想；③不能用 workers.dev（大陆被墙）——若用服务端必须大陆流畅可访问；④sealos 中继如何重建（回复中给步骤）
+
+**部署架构定论：Pages Functions 目录模式（workers.dev 绝不使用）**
+- `functions/` 目录（11 文件，由 cloudflare/worker.js v3.0 移植）：仅 /api/* 与 /healthz 走函数，**静态游戏资源零函数开销**——大陆访问与加载速度与纯静态版完全一致；域名保持 pixel-world-box.pages.dev
+- 端点全家桶同源复活：POST /api/oracle/agent（SSE 线协议与 Next 路由/oracle-server 逐字节一致，GET 405 探测契约保持）、/api/capabilities（能力协商）、/api/civ-brain、/api/agent/decide、/api/chronicle、/api/save/*（KV 云存档四端点）、/api/_middleware（CORS 预检 204——GitHub Pages 前端可把本站填进「中继后端」跨站使用）
+- 共享库 functions/_lib.js：resolveProvider 服务端默认厂商注入（DEFAULT_OPENAI_* 环境变量优先于 Workers AI——部署者显式配置的更好模型 > 免费兜底；密钥永不出现在前端）；apiKey 只经内存转发
+- 绑定配置走 wrangler.toml（pages_build_output_dir 声明式）：**REST PATCH deployment_configs.bindings 数组形态会被 Cloudflare 静默忽略**（Nova-Wizard 同坑实证），AI + KV 绑定须走 wrangler.toml 让 wrangler 代为翻译——`[ai] binding="AI"` + `[[kv_namespaces]] SAVES_KV`
+
+**内置模型选型（Workers AI 2026 目录实弹测试）**
+- llama-3.1-8b 已于 2026-05-30 弃用（5028）；glm-5.3 / deepseek-v4.1-flash 免费计划不可用（5035）
+- 实测可用：glm-4.7-flash ✓ / qwen3.8-27b ✓ / gpt-oss-20b ✓ / llama-3.3-70b-fp8-fast ✓；单发协议测试三者全部正确发出 ```json tool_calls 块（并行查询 get_kingdoms+get_wars+get_stats）
+- **定论 glm-4.7-flash**：~5.5 neurons/M input（单 agent 回合 ≈67 neurons → 免费额度 ≈30 回合/天）vs qwen-27b 41/M；中文神谕人格最佳（实测「空白纪元/诞生前的极乐宁静」）；gpt-oss-20b 最快（2s）但中文人格逊色
+- **Workers AI 双格式泵**（streamWorkersAI 重写）：legacy {"response"} 行 × OpenAI chunk（delta.content/reasoning_content——2026 新目录模型全是此格式）× 完成对象（绑定不走 SSE 的形态）；**绑定返回 ReadableStream 本体**而非 Response（aiRes.body undefined 的真坑，JSON.stringify(ReadableStream)==={} 实证定位）
+- resolveProvider 文案：未配置内置时给出可行动路径（大陆直连三厂/本地模型/部署者配置项）
+
+**UX 明确化（「假 AI」观感根除）**
+- direct-client 新增 probeBackendCapabilities（/api/capabilities 60s TTL）：面板启动探测，厂商芯片亮灯（builtin 时绿点=接活/黄点=未配置，title 说明）
+- ProviderConfig 内置提示三态：接活（✓ 服务端 GLM 闪存档，免费额度每日恢复）/ 后端在线未配置（三步替代路径）/ 纯静态托管（同上）；builtin 离线文案同步换新（不再是泛泛的「需要服务端」）
+- **API Key 会话保存**：KeyScope 开关（默认记住=localStorage 旧行为；取消勾选=sessionStorage 关标签页即消失，scope 存 oracle-key-scope-v1，切换即迁移现有 Key）；provider-store.loadStoredProvider 同步合并会话密钥；页脚更新 + 指引服务端代理方案
+- builtin 护栏（agent.ts v9 路径）：轮数钳制 24——实测空世界 GLM 马拉松探索 66 工具（每轮 20-60s 思考，回合总时长破 120s 单调用超时被中止）；自定义厂商保持 400
+
+**与 #94（v0.100 AI SDK 内核）的统一**
+- 本轮与 #94 并行开发撞车（同一任务两个会话）：#94 的 agent-v2.ts 引擎（含 oracle-server v1.3.0 passthrough 透传）为基线保留；本轮原生引擎原型（engine-native/ai-tools/ai-model/agent-util）退役
+- 移植保留：functions/ 后端全家桶、wrangler.toml、部署脚本（scripts/deploy-pages.mjs + pages-bindings.mjs）、面板 UX（能力徽章/会话密钥/引导文案）、direct-client 能力探测、provider-store 会话合并、agent.ts 24 轮护栏、scripts/test-builtin-models.ts（模型对比诊断）
+- 引擎协同实证：builtin/local/旧中继 → v9 兼容内核 → 同源 /api/oracle/agent（本轮 Pages 后端）→ Workers AI；openai/anthropic → V2 原生内核（直连或 oracle-server≥1.3 透传）→ 首请求网络级失败 → v9 兜底
+
+**QA 与线上验收**
+- tsc 零错误 / eslint 零告警 / 静态导出通过；#94 的 Mock E2E 24/24 复跑通过（统一后无回归）
+- 部署链：export-static 根路径 → bunx wrangler@4 pages deploy（探活 /healthz 200 + /api/oracle/agent 405 + / 200）
+- **线上端到端（agent-browser 实弹，https://pixel-world-box.pages.dev）**：①内置模型「局势研判」→ GLM 思考流 + 真实工具调用（get_kingdoms/get_wars/get_introspection ✓ 真实数据）+「空白纪元」研判（空世界人格化应答）②建国指令「在地图中央创建一个人类王国」→ civ_control ✓ {created:true, name:"Mistcrest", at:[128,80], founders:6} → 前后 get_kingdoms 核验（0→1）→ 已执行清单复述——**查→做→验→复述全链路开箱即通，零配置**
+- KV 云存档四端点实测通过（backup/list/get/delete）；CORS 预检 204
+
+**部署与推送**
+- Cloudflare Pages 生产部署（pixel-world-box.pages.dev，main 分支）：绑定 AI + SAVES_KV（KV namespace pwb-saves cd58b98743f94d658c6e13dfb58103ef）
+- 部署入口：`CLOUDFLARE_API_TOKEN=… bun run deploy:pages`（scripts/deploy-pages.mjs：导出→部署→探活）；绑定调整 `bun run pages:bindings`
+- Sealos 重建（v1.3.0 passthrough 镜像）见 README；GitHub main 同步推送
+
 ## 2026-12-01 #94（神谕 AI 深度重造·AI SDK 7 内核）：Vercel AI SDK 原生工具调用引擎 + 中继透传面 v1.3，升位 v0.100-preview
 
 **用户指令**：选一个最适合本游戏的最强最快的 agent SDK，深度改造神谕 AI（现状已拉完，烂的要死，没救了）

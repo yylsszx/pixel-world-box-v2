@@ -173,6 +173,50 @@ export async function resolveCloudBackend(): Promise<string> {
   return OFFICIAL_CLOUD_RELAY;
 }
 
+// ============ 后端能力协商（/api/capabilities：Pages Functions / Worker 全功能版） ============
+
+export interface BackendCapabilities {
+  /** 后端在线（同源 /api/* 可用） */
+  backend: boolean;
+  /** 内置模型接活（Workers AI 或服务端默认厂商任一配置） */
+  builtinAlive: boolean;
+  /** 内置模型标识（如 @cf/zai-org/glm-4.7-flash） */
+  aiModel: string | null;
+  /** 云存档 KV 可用 */
+  kv: boolean;
+}
+
+let capCache: { at: number; cap: BackendCapabilities } | null = null;
+
+/** 探测同源后端能力（60s TTL；静态托管 → {backend:false}）——面板启动徽章与引导文案共用 */
+export async function probeBackendCapabilities(now = Date.now()): Promise<BackendCapabilities> {
+  if (capCache && now - capCache.at < PROBE_TTL_MS) return capCache.cap;
+  const cap: BackendCapabilities = await (async () => {
+    try {
+      const res = await fetch('/api/capabilities', { cache: 'no-store' });
+      if (!res.ok) return { backend: false, builtinAlive: false, aiModel: null, kv: false };
+      const j: unknown = await res.json().catch(() => null);
+      const rec = j !== null && typeof j === 'object' ? (j as Record<string, unknown>) : null;
+      if (!rec || rec.service !== 'pwb-oracle-worker') return { backend: false, builtinAlive: false, aiModel: null, kv: false };
+      return {
+        backend: true,
+        builtinAlive: rec.builtin_alive === true,
+        aiModel: typeof rec.ai_model === 'string' ? rec.ai_model : null,
+        kv: rec.kv === true,
+      };
+    } catch {
+      return { backend: false, builtinAlive: false, aiModel: null, kv: false };
+    }
+  })();
+  capCache = { at: now, cap };
+  return cap;
+}
+
+/** 能力探测缓存失效（「测试连通」手动触发前调用） */
+export function invalidateCapabilitiesProbe(): void {
+  capCache = null;
+}
+
 // ============ 通道 A/B：中继后端 / 本站后端（同一线协议 SSE 泵） ============
 
 /** 中继地址归一化：去尾斜杠；已含 /api/oracle/agent 用原样，否则拼接；
@@ -525,10 +569,11 @@ async function streamDirectAnthropic(
 
 // ============ 路由决策入口 ============
 
-/** builtin（内置 Z.ai）专用：后端不在时的准确文案（唯一允许「离线」字样的场景） */
+/** builtin（内置模型）专用：后端不在时的准确文案（唯一允许「离线」字样的场景） */
 const BUILTIN_OFFLINE_MSG =
-  '神谕离线：此部署为纯静态托管，内置 Z.ai 需要服务端。替代路径：厂商接入中改用自定义厂商（浏览器直连）、' +
-  '本地模型（浏览器推理），或部署 oracle-server 中继后端后填入「中继后端」地址。';
+  '神谕离线：本部署为纯静态托管（无同源后端），内置模型需要服务端。替代路径（任选其一）：' +
+  '①「厂商接入」改选 DeepSeek / Kimi / 通义千问（大陆浏览器直连，填 API Key 即用）；' +
+  '② 本地模型（浏览器推理，免费离线）；③ 部署 oracle-server 中继后端后填入「中继后端」地址。'
 
 /**
  * 统一路由入口：按 provider 配置选择最优通道。永不 throw——错误折进 err。
@@ -584,6 +629,7 @@ export interface ConnectTestResult {
 /** 最小会话连通测试：走 routeCallModel 全路由（与真实对话完全同路径），读首个增量判定。 */
 export async function runConnectivityTest(provider: OracleProviderConfig): Promise<ConnectTestResult> {
   invalidateBackendProbe(); // 用户手动触发 → 强制重新探测（后端刚部署好的场景）
+  invalidateCapabilitiesProbe();
   let ok = false;
   const result = await routeCallModel(
     provider,

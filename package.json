@@ -11,7 +11,9 @@
     "db:push": "prisma db push --accept-data-loss",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
-    "db:reset": "prisma migrate reset"
+    "db:reset": "prisma migrate reset",
+    "deploy:pages": "node scripts/deploy-pages.mjs",
+    "pages:bindings": "node scripts/pages-bindings.mjs"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.112",

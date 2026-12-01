@@ -13,7 +13,7 @@ import { useGameStore, getEngine } from '@/store/gameStore';
 import type { OracleMode, OracleMsg, CondExpr } from '@/lib/game/types';
 import type { AgentChatMessage, AgentToolCall, AgentToolResult, OracleProviderConfig, ProviderKind } from '@/lib/oracle/types';
 import { runOracleAgentTurn, type AgentTurnResult } from '@/lib/oracle/agent';
-import { runConnectivityTest, validateProviderConfig, runDshSessionTurn, type DshSnapshot } from '@/lib/oracle/direct-client';
+import { runConnectivityTest, validateProviderConfig, runDshSessionTurn, probeBackendCapabilities, type DshSnapshot, type BackendCapabilities } from '@/lib/oracle/direct-client';
 import { executeOracleTool } from '@/lib/oracle/bridge';
 import { loadDshOn, storeDshOn, loadOrCreateSessionId, rotateSessionId } from '@/lib/oracle/session';
 import { renderToolCatalog, AGENT_TOOLS } from '@/lib/oracle/tools';
@@ -98,15 +98,28 @@ const PROVIDER_PRESETS: ProviderPreset[] = [
 
 const PROVIDER_STORE_KEY = 'oracle-provider-v1';
 const DEFAULT_PROVIDER: OracleProviderConfig = { kind: 'builtin', label: '内置 Z.ai' };
+/** API Key 作用域：local=localStorage 持久（默认/旧行为）；session=sessionStorage 仅本会话（关闭标签页即消失） */
+const KEY_SCOPE_STORE = 'oracle-key-scope-v1';
+const SESSION_KEY_STORE = 'oracle-provider-key-v1';
+export type KeyScope = 'local' | 'session';
 
-/** 从 localStorage 恢复 provider 配置（防御式：坏 JSON / 非法 kind 一律回默认） */
+function loadKeyScope(): KeyScope {
+  try {
+    return localStorage.getItem(KEY_SCOPE_STORE) === 'session' ? 'session' : 'local';
+  } catch {
+    return 'local';
+  }
+}
+
+/** 从存储恢复 provider 配置（防御式：坏 JSON / 非法 kind 一律回默认；会话作用域时密钥从 sessionStorage 合并） */
 function loadProvider(): OracleProviderConfig {
   try {
     const raw = localStorage.getItem(PROVIDER_STORE_KEY);
     if (!raw) return DEFAULT_PROVIDER;
     const p = JSON.parse(raw) as OracleProviderConfig;
     if (p && (p.kind === 'builtin' || p.kind === 'openai' || p.kind === 'anthropic' || p.kind === 'local')) {
-      return { kind: p.kind as ProviderKind, label: p.label, baseUrl: p.baseUrl, apiKey: p.apiKey, model: p.model, temperature: p.temperature, forceCpu: p.forceCpu, relayUrl: p.relayUrl };
+      const apiKey = loadKeyScope() === 'session' ? sessionStorage.getItem(SESSION_KEY_STORE) ?? '' : p.apiKey;
+      return { kind: p.kind as ProviderKind, label: p.label, baseUrl: p.baseUrl, apiKey, model: p.model, temperature: p.temperature, forceCpu: p.forceCpu, relayUrl: p.relayUrl };
     }
   } catch {
     /* 坏存档回默认 */
@@ -487,11 +500,43 @@ function Empty({ onPick }: { onPick: (m: 'narrate' | 'analyze' | 'prophesy' | 'c
 
 // ---------------- 厂商配置 Popover ----------------
 
-function ProviderConfig({ provider, onApply }: { provider: OracleProviderConfig; onApply: (p: OracleProviderConfig) => void }) {
+function ProviderConfig({
+  provider,
+  onApply,
+  cap,
+  keyScope,
+  onKeyScope,
+}: {
+  provider: OracleProviderConfig;
+  onApply: (p: OracleProviderConfig) => void;
+  /** 同源后端能力（null=探测中；backend=false=纯静态托管） */
+  cap: BackendCapabilities | null;
+  keyScope: KeyScope;
+  onKeyScope: (s: KeyScope) => void;
+}) {
   const [test, setTest] = useState<{ state: 'idle' | 'testing' | 'ok' | 'fail'; msg?: string }>({ state: 'idle' });
   const activeKey = matchPresetKey(provider);
   const isBuiltin = provider.kind === 'builtin';
   const isLocal = provider.kind === 'local';
+
+  /** 内置模型可用性文案（探测中静默；在线分两档：接活 / 未配置） */
+  const builtinHint =
+    cap === null
+      ? null
+      : cap.backend && cap.builtinAlive
+        ? {
+            cls: 'border-teal-400/30 bg-teal-400/5 text-teal-300/90',
+            text: `✓ 内置模型已启用（服务端 ${cap.aiModel?.includes('glm') ? 'GLM 闪存档' : '推理'}，免费额度每日恢复）——无需任何配置，直接提问即可。`,
+          }
+        : cap.backend
+          ? {
+              cls: 'border-amber-400/30 bg-amber-400/5 text-amber-300/90',
+              text: '本部署后端在线，但服务端未配置内置模型——推荐改选 DeepSeek / Kimi / 通义千问（大陆直连，填 Key 即用）或本地模型。',
+            }
+          : {
+              cls: 'border-amber-400/30 bg-amber-400/5 text-amber-300/90',
+              text: '本部署为纯静态托管：内置模型需要服务端。推荐 DeepSeek / Kimi / 通义千问（浏览器直连，填 Key 即用）或本地模型（免费离线）——下方预设任选。',
+            };
 
   /** 测试连通：走 routeCallModel 全路由（中继→本站后端→浏览器直连），与真实对话完全同路径 */
   const runTest = useCallback(async () => {
@@ -541,12 +586,17 @@ function ProviderConfig({ provider, onApply }: { provider: OracleProviderConfig;
         })}
       </div>
 
-      {/* 端点配置（内置 Z.ai 免密钥，仅温度） */}
+      {/* 端点配置（内置：能力徽章；本地：说明） */}
       {isBuiltin || isLocal ? (
-        <p className="rounded-sm border border-teal-400/30 bg-teal-400/5 px-1.5 py-1 text-[9px] leading-relaxed text-teal-300/80">
+        <p
+          className={`rounded-sm border px-1.5 py-1 text-[9px] leading-relaxed ${
+            isLocal ? 'border-teal-400/30 bg-teal-400/5 text-teal-300/80' : builtinHint?.cls ?? 'border-zinc-700 bg-zinc-800/60 text-zinc-400'
+          }`}
+        >
           {isLocal
             ? '本地模型在浏览器端直接运行（transformers.js），无需服务端与密钥；首次使用会下载模型权重（约几百 MB），随后浏览器缓存离线可用。'
-            : '内置 Z.ai 经后端直连，无需密钥；静态托管下需部署中继后端（见下）。'}
+            : (builtinHint?.text ??
+              '内置模型经本站后端直连，无需密钥。')}
         </p>
       ) : (
         <div className="flex flex-col gap-1.5">
@@ -584,6 +634,21 @@ function ProviderConfig({ provider, onApply }: { provider: OracleProviderConfig;
               className={inputCls}
               aria-label="API 密钥"
             />
+          </label>
+          {/* 密钥存储作用域：默认 localStorage 持久；取消勾选 = 仅本会话（sessionStorage，关标签页即消失） */}
+          <label className="flex cursor-pointer items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={keyScope === 'local'}
+              onChange={(e) => onKeyScope(e.target.checked ? 'local' : 'session')}
+              className="h-3 w-3 rounded border-zinc-600 bg-zinc-800 text-amber-400 focus:ring-amber-400"
+            />
+            <span className="text-[9px] leading-relaxed text-zinc-400">
+              记住 API Key（本浏览器持久保存）；
+              <span className={keyScope === 'local' ? 'text-zinc-600' : 'text-amber-300'}>
+                {keyScope === 'local' ? '取消勾选 = 仅本次会话有效（更安全，关闭标签页即消失）' : '当前：仅本次会话有效（更安全，关闭标签页即消失）'}
+              </span>
+            </span>
           </label>
         </div>
       )}
@@ -692,7 +757,7 @@ function ProviderConfig({ provider, onApply }: { provider: OracleProviderConfig;
       )}
 
       <p className="text-[8px] leading-relaxed text-zinc-600">
-        apiKey 仅存本浏览器 localStorage；云端请求按「中继后端 → 本站后端 → 浏览器直连」路由转发至厂商——不出现在日志与世界存档中。
+        密钥按上方作用域存储（localStorage 持久 / sessionStorage 仅会话），按「中继后端 → 本站后端 → 浏览器直连」路由转发至厂商——不出现在日志与世界存档中。更安全方案：在本站后端配置服务端默认厂商密钥（Cloudflare 仪表盘 → Pages 项目 → Variables and Secrets），密钥永不进入前端。
       </p>
     </div>
   );
@@ -949,14 +1014,20 @@ function OracleBody() {
   const [sessionId, setSessionId] = useState('');
   /** agent 运行中的实时流（阶段/工具卡/思考流/逐 token 正文） */
   const [live, setLive] = useState<LiveState | null>(null);
+  /** 同源后端能力（null=探测中；backend=false=纯静态托管）——内置模型徽章与引导文案共用 */
+  const [cap, setCap] = useState<BackendCapabilities | null>(null);
+  /** API Key 存储作用域（local=localStorage 持久；session=sessionStorage 仅会话） */
+  const [keyScope, setKeyScope] = useState<KeyScope>('local');
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // 恢复持久化的厂商配置与 dsh 会话面
+  // 恢复持久化的厂商配置与 dsh 会话面；探测同源后端能力（内置模型可用性徽章）
   useEffect(() => {
     setProvider(loadProvider());
+    setKeyScope(loadKeyScope());
     setDshOn(loadDshOn());
     setSessionId(loadOrCreateSessionId());
+    void probeBackendCapabilities().then(setCap);
   }, []);
 
   /** 切换 dsh 持久会话面并持久化 */
@@ -971,15 +1042,49 @@ function OracleBody() {
     setSessionId(rotateSessionId());
   }, [clearOracle]);
 
-  /** 更新并持久化厂商配置 */
-  const applyProvider = useCallback((next: OracleProviderConfig) => {
-    setProvider(next);
-    try {
-      localStorage.setItem(PROVIDER_STORE_KEY, JSON.stringify(next));
-    } catch {
-      /* 存储配额/隐私模式：内存态仍生效 */
-    }
-  }, []);
+  /** 更新并持久化厂商配置（密钥按 keyScope 分流：session 作用域 → sessionStorage，localStorage 落盘时剥离） */
+  const applyProvider = useCallback(
+    (next: OracleProviderConfig) => {
+      setProvider(next);
+      try {
+        if (keyScope === 'session') {
+          sessionStorage.setItem(SESSION_KEY_STORE, next.apiKey ?? '');
+          const { apiKey: _strip, ...rest } = next;
+          void _strip;
+          localStorage.setItem(PROVIDER_STORE_KEY, JSON.stringify({ ...rest, apiKey: '' }));
+        } else {
+          sessionStorage.removeItem(SESSION_KEY_STORE);
+          localStorage.setItem(PROVIDER_STORE_KEY, JSON.stringify(next));
+        }
+      } catch {
+        /* 存储配额/隐私模式：内存态仍生效 */
+      }
+    },
+    [keyScope],
+  );
+
+  /** 切换密钥作用域（立即迁移现有 Key；session→local 时从 sessionStorage 取回并入 localStorage） */
+  const applyKeyScope = useCallback(
+    (scope: KeyScope) => {
+      setKeyScope(scope);
+      try {
+        localStorage.setItem(KEY_SCOPE_STORE, scope);
+        if (scope === 'session') {
+          sessionStorage.setItem(SESSION_KEY_STORE, provider.apiKey ?? '');
+          const { apiKey: _strip, ...rest } = provider;
+          void _strip;
+          localStorage.setItem(PROVIDER_STORE_KEY, JSON.stringify({ ...rest, apiKey: '' }));
+        } else {
+          const k = sessionStorage.getItem(SESSION_KEY_STORE) ?? '';
+          sessionStorage.removeItem(SESSION_KEY_STORE);
+          localStorage.setItem(PROVIDER_STORE_KEY, JSON.stringify({ ...provider, apiKey: k }));
+        }
+      } catch {
+        /* 隐私模式：仅内存态生效 */
+      }
+    },
+    [provider],
+  );
 
   // 新消息 / 流式增量 / 视图切换时滚到底部
   useEffect(() => {
@@ -1273,6 +1378,14 @@ function OracleBody() {
             >
               <Cpu className="h-3 w-3 shrink-0" aria-hidden />
               <span className="min-w-0 truncate">{chipLabel}</span>
+              {/* 内置模型可用性点：绿=服务端接活；黄=纯静态/未配置（点击展开有引导） */}
+              {provider.kind === 'builtin' && cap !== null && (
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${cap.backend && cap.builtinAlive ? 'bg-emerald-400' : 'bg-amber-400'}`}
+                  title={cap.backend && cap.builtinAlive ? '内置模型已启用（服务端接活）' : '内置模型未启用——点击查看替代方案'}
+                  aria-hidden
+                />
+              )}
             </Button>
           </PopoverTrigger>
           <PopoverContent
@@ -1280,7 +1393,7 @@ function OracleBody() {
             sideOffset={6}
             className="w-72 rounded-sm border-2 border-zinc-700 bg-zinc-900/95 p-2.5 shadow-[0_4px_0_rgba(0,0,0,0.6)]"
           >
-            <ProviderConfig provider={provider} onApply={applyProvider} />
+            <ProviderConfig provider={provider} onApply={applyProvider} cap={cap} keyScope={keyScope} onKeyScope={applyKeyScope} />
           </PopoverContent>
         </Popover>
         <Button

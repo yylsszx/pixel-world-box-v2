@@ -458,6 +458,10 @@ export async function runOracleAgentTurn(
   maxTurns = 400,
   deep = false,
 ): Promise<AgentTurnResult> {
+  // builtin（免费 Workers AI 小模型）专用护栏：轮数钳制 24——实测空世界上小模型会
+  // 马拉松式探索全部 66 工具（每轮 20-60s 思考，回合总时长轻松破 120s 单调用超时）；
+  // 自定义厂商（用户自己的 Key）保持原上限。
+  const turnsCap = provider.kind === 'builtin' ? Math.min(maxTurns, 24) : maxTurns;
   const toolEvents: OracleToolEvent[] = [];
   const writeLedger: string[] = [];
   let failedWrites = 0;
@@ -485,7 +489,7 @@ export async function runOracleAgentTurn(
   let lastProgressTurn = 0;
   let rerouteNotified = false;
 
-  for (let turn = 1; turn <= maxTurns; turn++) {
+  for (let turn = 1; turn <= turnsCap; turn++) {
     if (cb.signal?.aborted) return { content: '', toolEvents, turns: turn - 1, error: '已中止' };
 
     // —— 无进展守卫：连续 8 轮无任何成功调用 → 注入收束指令 ——
@@ -628,17 +632,17 @@ export async function runOracleAgentTurn(
   // —— 事实无限的循环也不会空手而归：收束指令强制产出最终总结 ——
   messages.push({
     role: 'user',
-    content: `【系统】工具循环已达安全上限（${maxTurns} 轮——这几乎不可能自然触及）。请立即基于以上全部工具回执给出最终回答，不要再调用任何工具：已完成了什么（逐项列出工具回执）、还有什么没做完、建议造物主下一步怎么做。${writeLedger.length ? `\n已执行写操作台账：\n- ${writeLedger.join('\n- ')}` : ''}`,
+    content: `【系统】工具循环已达安全上限（${turnsCap} 轮——这几乎不可能自然触及）。请立即基于以上全部工具回执给出最终回答，不要再调用任何工具：已完成了什么（逐项列出工具回执）、还有什么没做完、建议造物主下一步怎么做。${writeLedger.length ? `\n已执行写操作台账：\n- ${writeLedger.join('\n- ')}` : ''}`,
   });
   const wrap = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
   if (wrap.content) {
-    return { content: stripLedgerEcho(stripToolBlocks(wrap.content)), toolEvents, turns: maxTurns, reasoning: wrap.reasoning };
+    return { content: stripLedgerEcho(stripToolBlocks(wrap.content)), toolEvents, turns: turnsCap, reasoning: wrap.reasoning };
   }
   return {
     content: '',
     toolEvents,
-    turns: maxTurns,
-    error: wrap.err || `已达最大循环轮数（${maxTurns}）——请简化指令或分步下达`,
+    turns: turnsCap,
+    error: wrap.err || `已达最大循环轮数（${turnsCap}）——请简化指令或分步下达`,
     reasoning: wrap.reasoning,
   };
 }
