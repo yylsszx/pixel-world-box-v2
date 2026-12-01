@@ -2205,6 +2205,14 @@ fn disembark(ctx: &mut Ctx, s: usize) -> Result<bool, u32> {
 // ---------------- updateUnit 主体（2370-3147 位精确移植） ----------------
 /// 返回 Err(bail) 时：BAIL 区已填好（含 slot），上层停止批处理
 fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
+    // 【性能 v0.99 A1】船槽位直接跳过（旧版 Err(BAIL_BOAT) 每 tick 每船一次停批：
+    // 回放+写回+重打包 ≈ 0.3-0.5ms/bail，3-4 条常驻贸易船 = 每 tick ~2ms 永久税 —— bail 风暴）。
+    // 船的航海/贸易/靠岸全套复杂逻辑由 TS 预通道在 pack2 前全量处理（与 JS 回退路径同序同语义），
+    // 本槽位镜像已是船的 tick 后状态 —— 跳过即位等（含时之奔流双跳的既有差异修复：预通道完整
+    // 走 parity+haste 双跳，与纯 JS 路径一致）。
+    if u8_at(OFF_UBOAT, s) != 0 {
+        return Ok(());
+    }
     let race = u32_at(OFF_URACE, s) as usize;
     let fxp = u8_at(OFF_FXP, 0);
     let laws = u8_at(OFF_LAWS, 0);
@@ -2212,10 +2220,6 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
     // hurt--（L2372）
     if f64_at(OFF_UHURT, s) > 0.0 {
         set_f64_at(OFF_UHURT, s, f64_at(OFF_UHURT, s) - 1.0);
-    }
-    // 殖民船分流（L2374）——BAIL：TS 从 updateUnit 接管（hurt 已减）
-    if u8_at(OFF_UBOAT, s) != 0 {
-        return Err(BAIL_BOAT);
     }
     dirty(s);
 

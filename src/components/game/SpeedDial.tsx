@@ -80,18 +80,36 @@ export function SpeedDialContent({ onSet }: { onSet?: (v: number) => void }) {
   const speed = useGameStore((s) => s.speed);
   const setSpeed = useGameStore((s) => s.setSpeed);
   // Task 72 遗留收口：实际生效速率读数 —— simUps（每秒模拟 tick 数，引擎 500ms 窗口 EMA）
-  // 换算为信义倍率（TICK_MS=66 → 1× ≈ 15.15 tps）；自适应保护降速时与设定值拉开差距即亮提示
+  // 换算为倍率（TICK_MS=66 → 1× ≈ 15.15 tps）；自适应保护降速时与设定值拉开差距即亮提示
+  // 【v0.99 C】横幅迟滞 + 宽限：①调速后 1.2s 宽限期（EMA 收敛 + 积压追赶期不误报）；
+  // ②亮起需连续 2 拍 < 0.85×，熄灭需回升 ≥ 0.92× —— 边界抖动不再闪烁；③暂停/后台空窗
+  // 由引擎侧窗口剔除（simUps 不再骤降误报「实际 0×」）。
   const [eff, setEff] = useState(0);
+  const [throttled, setThrottled] = useState(false);
+  const strikesRef = useRef(0);
   useEffect(() => {
     const iv = setInterval(() => {
-      const ups = getEngine()?.perf.simUps ?? 0;
+      const eng = getEngine();
+      const ups = eng?.perf.simUps ?? 0;
+      const sp = eng?.speed ?? 0;
       setEff((ups * TICK_MS) / 1000);
+      if (!eng) return;
+      const sinceChange = performance.now() - (eng.perf.speedAt ?? 0);
+      if (sp <= 0.5 || sinceChange < 1200 || ups <= 3) { strikesRef.current = 0; setThrottled(false); return; }
+      const ratio = (ups * TICK_MS) / 1000 / sp;
+      if (ratio < 0.85) {
+        if (++strikesRef.current >= 2) setThrottled(true);
+      } else if (ratio >= 0.92) {
+        strikesRef.current = 0;
+        setThrottled(false);
+      }
     }, 600);
     return () => clearInterval(iv);
   }, []);
-  const throttled = speed > 0.5 && eff > 0.2 && eff < speed * 0.88;
   const apply = (v: number) => {
     setSpeed(v);
+    strikesRef.current = 0;
+    setThrottled(false);
     onSet?.(v);
   };
   return (

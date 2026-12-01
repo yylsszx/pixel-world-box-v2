@@ -1178,15 +1178,16 @@ export const useGameStore = create<GameStore>((set, get) => ({
   setSpeed: (v) => {
     sfx.click();
     // 无极调速：钳制 0–20 并保留两位小数（负数/NaN/超界一律归位；0 = 暂停）
+    // 【v0.99 C】走引擎 setSpeed 统一入口：积压钳制防提速/恢复突发 + 调速盖戳（横幅宽限期）
     const safe = Number.isFinite(v) ? Math.max(0, Math.min(20, Math.round(v * 100) / 100)) : 1;
-    if (_engine) _engine.speed = safe;
+    if (_engine) _engine.setSpeed(safe);
     set({ speed: safe });
   },
   togglePause: () => {
     const cur = get().speed;
     const next = cur === 0 ? 1 : 0;
     sfx.click();
-    if (_engine) _engine.speed = next;
+    if (_engine) _engine.setSpeed(next);
     set({ speed: next });
   },
   showNote: (text, tone) => {

@@ -174,7 +174,7 @@ export function GameCanvas() {
     };
     // 引擎音效上报 → WebAudio 合成器（AudioContext 在首次用户手势时初始化）
     engine.onSound = (kind) => sfx.play(kind);
-    engine.speed = store.speed;
+    engine.setSpeed(store.speed); // v0.99 C：统一入口（积压钳制 + 调速盖戳）—— mount 面恢复设定速度
     engine.brush = store.brush;
     {
       const def = TOOL_BY_ID[store.tool];

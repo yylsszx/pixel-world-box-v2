@@ -470,6 +470,10 @@ export interface Unit {
   chill?: number;
   /** 所属军团 id（-1/undefined = 无军团；军团编成期间的阵位归届） */
   army?: number;
+  /** 【v0.99 性能】生态位缓存位（race 不变 → 每单位一次定型；懒自愈：undefined 时引擎现算回填）：
+   *  bit0 水生非滩栖（beachedAquaticTick 主过滤）/ bit1 水生含滩（猎手水陆分账）/
+   *  bit2 猎物链底层（isHerbivoreRace 且非文明）/ bit3 野生捕食者（predator 且非不死非文明） */
+  _ufl?: number;
   // ---------------- 神力增益（神恩祝福/神罚诅咒/爱之甘霖；tick 倒计时，瞬态不入档） ----------------
   /** 神恩祝福剩余 tick：伤害 ×1.3 + 缓慢回血 + 金色微光 */
   bless?: number;

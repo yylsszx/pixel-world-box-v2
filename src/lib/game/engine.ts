@@ -59,6 +59,16 @@ function bodyRadius(def: (typeof RACES)[number] | undefined, u: Unit): number {
   return 0.38;
 }
 
+/** 【v0.99 A1】船型单位（镜像预通道谓词）：真船 + 虚拟船（商队/克拉肯/巡逻机 ——
+ *  wbspatial.pack2 以 boat=1 伪装迫使批内核让位 JS 全逻辑，两侧谓词必须逐字一致，
+ *  否则虚拟船在预通道漏接 → 永停 tick） */
+function isBoatLike(u: Unit): boolean {
+  if (u.boat) return true;
+  if ((u.caravan ?? 0) > 0) return true;
+  const sp = RACES[u.race]?.sprite;
+  return sp === 'kraken' || sp === 'plane';
+}
+
 /** TriggerDef → TriggerRow 紧凑存档行 */
 function triggerToRow(t: TriggerDef): TriggerRow {
   return [t.id, t.name, JSON.stringify(t.cond), t.action, t.brush, t.x, t.y, t.r, t.enabled ? 1 : 0, t.once ? 1 : 0, t.fired, t.cd, t.nextFireYear];
@@ -724,7 +734,7 @@ export class GameEngine {
 
   // ---------------- 性能仪表（Task 42-a：纯数据采集，供后续性能 HUD 低频轮询，不走 zustand 不入档） ----------------
   /** 引擎侧指标 EMA：simMs 单次 tick 模拟耗时 / simUps 每秒模拟 tick 数；drawMs/fps 由渲染帧循环回写 */
-  perf = { simMs: 0, simUps: 0, drawMs: 0, fps: 0 };
+  perf = { simMs: 0, simUps: 0, drawMs: 0, fps: 0, speedAt: 0 }; // speedAt：最近一次调速时刻（【v0.99 C】SpeedDial 宽限期）
   /** simUps 采样窗口：窗口内 tick 计数与窗口起始时刻（每 500ms 结算一次，热路径仅一次加法与比较） */
   private _perfWinT = 0;
   private _perfWinN = 0;
@@ -3290,8 +3300,13 @@ export class GameEngine {
       this._perfWinN++;
       const pw = performance.now();
       if (pw - this._perfWinT >= 500) {
-        const ups = this._perfWinT > 0 ? (this._perfWinN * 1000) / (pw - this._perfWinT) : 0;
-        this.perf.simUps = this.perf.simUps > 0 ? this.perf.simUps * 0.6 + ups * 0.4 : ups;
+        // 【v0.99 C】空窗剔除：暂停/后台标签期间窗口跨着死时间（旧版照算 → 解除暂停后首窗
+        // ups≈0 → 「实际 0×」误报闪现）。跨窗 > 1.5s 视为含空窗 → 丢弃不计，窗口重置。
+        const span = pw - this._perfWinT;
+        if (this._perfWinT > 0 && span < 1500) {
+          const ups = (this._perfWinN * 1000) / span;
+          this.perf.simUps = this.perf.simUps > 0 ? this.perf.simUps * 0.6 + ups * 0.4 : ups;
+        }
         this._perfWinT = pw;
         this._perfWinN = 0;
       }
@@ -3352,12 +3367,25 @@ export class GameEngine {
     return { level, sx, sy, len };
   }
 
+  /** 【v0.99 C】速度变更统一入口：①钳制积压（提速/暂停恢复时 acc 可能存着整段虚拟时间，
+   *  直接放行会 30-tick 连发造成可感知冻结；与预算用尽/长帧同口径 ≤2 tick）②盖戳调速时刻
+   *  （SpeedDial 宽限期用 —— EMA 收敛前的误报不亮横幅）。gameStore.setSpeed/togglePause 走此。 */
+  setSpeed(v: number) {
+    this.speed = v;
+    this.perf.speedAt = performance.now();
+    if (v > 0) this.acc = Math.min(this.acc, TICK_MS * 2);
+    else this.acc = 0;
+  }
+
   frame(dtMs: number) {
     this.frameCount++;
     this.updateZoomAnim(dtMs);
     // 【性能 v75】≥12× 隔帧渲染：奇数帧不绘制 —— 模拟独占帧（budget 内嵌感知），渲染半频 ≈30fps
     // 在高速档内眼足够；速度回落自动恢复逐帧渲染。GameCanvas 每帧读取本标记。
-    this.renderSkip = this.speed >= 12 && (this.frameCount & 1) === 1;
+    // 【v0.99 C】自适应拓宽：6-12× 档渲染真正昂贵（drawMs EMA > 9.5ms）时同样隔帧 ——
+    // 中速重画面场景不再牺牲帧率硬撑（旧版仅 ≥12× 才让路，6-12× 重画面会掉到 40fps 以下）。
+    this.renderSkip = (this.frameCount & 1) === 1
+      && (this.speed >= 12 || (this.speed >= 6 && this.perf.drawMs > 9.5));
     if (this.speed > 0) {
       this.acc += dtMs * this.speed;
       // —— 帧预算式步进调度【性能修复 v74 → v75 吞吐优先自适应】——
@@ -3381,6 +3409,10 @@ export class GameEngine {
         this.acc -= TICK_MS;
         if (++steps >= 30) { this.acc = Math.min(this.acc, TICK_MS - 1); break; }
       }
+      // 【v0.99 C】环后有界积压钳制：预算/30 步帽已把单帧突发封死（防冻结本就完备），
+      // 此处只防「卡顿后积压无界堆积」—— 保留 ≤4 tick 追赶余量（时间不丢、恢复平滑）。
+      // 旧位置（环前 dt>34 预钳）在低帧率设备上会每帧误杀追赶量（实测 27fps 无头渲染 20× 只能跑 11×）。
+      if (this.acc > TICK_MS * 4) this.acc = TICK_MS * 4;
     }
     // —— 渲染插值：tick 内位置已定格，按 tick 进度（acc/TICK_MS）计算每单位的平滑渲染坐标 ——
     // 暂停时定格在终点（alpha=1），避免单位悬浮在半格位置
@@ -3999,15 +4031,23 @@ export class GameEngine {
    *        ②零受击反馈位移 —— 挨打者原地不动只有闪烁。
    *  根治：①桶式软分离（同格密集个体互推，不可穿墙入水）；
    *        ②受击击退（新伤 + 附近有敌 → 按体重沿攻击向位移，重者幾乎不动，轻者飞退）。
-   *  两 pass 均为确定性纯函数（读 tick 后状态），WASM/JS 双路径同行为。 */
+   *  两 pass 均为确定性纯函数（读 tick 后状态），WASM/JS 双路径同行为。 
+   *  【v0.99 A3】软分离已由 Rust 物理内核接管（镜像桶网格两两互推 + 贴边收缩位等移植，
+   *  unitsTickCore 内 writeback 后、unitsReap 前执行 —— 槽位与 pack 行对齐）；
+   *  本方法剩：JS 兜底软分离（内核不可用时）+ 受击击退（JS 稀疏通道，kbCd 非镜像列）。 */
+  /** 本 tick 软分离已由内核完成（physicsTick 据此跳过 JS 兜底段） */
+  private _physKernelDone = false;
   physicsTick() {
     const units = this.units;
     const n = units.length;
-    if (n < 2) return;
+    if (n < 2) { this._physKernelDone = false; return; }
+    const physDone = this._physKernelDone;
+    this._physKernelDone = false;
     const buckets = this.buckets;
     const bw = this.bw;
     const bh = this.bh;
     // —— ① 软分离：同桶两两互推（桶 4×4 tile；每桶限 24 只防密集风暴） ——
+    if (!physDone) {
     for (let cy = 0; cy < bh; cy++) {
       for (let cx = 0; cx < bw; cx++) {
         const ci = cy * bw + cx;
@@ -4042,6 +4082,7 @@ export class GameEngine {
         }
       }
     }
+    } // —— JS 兜底软分离结束（内核路径已在上文 unitsTickCore 完成） ——
     // —— ② 受击击退：本 tick 新受重击（hurt 高 + 击退冷却完）且近旁有敌 → 沿敌向位移 ——
     for (let i = 0; i < n; i++) {
       const u = units[i];
@@ -4124,6 +4165,24 @@ export class GameEngine {
   unitsTickCore() {
     const parity = this.tickCount % 2;
     const wbOn = WB.active();
+    // —— 【性能 v0.99 A1】船预通道：boat 单位稀少而逻辑重（殖民/贸易/靠岸/海难全套 JS 依赖）——
+    //    Rust 批内核跳过船槽位（零 bail，根除 kind-1 bail 风暴：旧版每船每 tick 停批一次，
+    //    回放+写回+重打包 ≈ 0.3-0.5ms，3-4 条常驻贸易船 = 每 tick ~2ms 永久税）。
+    //    预通道在 pack2 前跑 → 镜像自然吸收船的 tick 后状态；与 JS 回退路径同序同语义
+    //    （先船后陆、parity + 时之奔流双跳 + 镜像同步 —— 顺带修复旧 bail 接力漏掉奔流双跳的路径分歧）。
+    {
+      const wbSaved = this._wbBatch;
+      this._wbBatch = true; // 预通道期间 Stage-1 扫描镜像可能滞后（批内核模式下停更）—— 与 bail 接力同口径
+      for (let i = 0; i < this.units.length; i++) {
+        const ub = this.units[i];
+        if (isBoatLike(ub) && ub.parity === parity && !ub.dead) {
+          this.updateUnit(ub);
+          if ((ub.haste ?? 0) > 0 && !ub.dead) this.updateUnit(ub);
+          if (wbOn) WB.syncAfterUpdate(ub);
+        }
+      }
+      this._wbBatch = wbSaved;
+    }
     // —— Stage 2：Rust 批内核接管（位精确；稀疏路径 bail → JS 接力 → 续批）——
     // 【性能修复 v74】guard 触发后不再永久放弃批内核 —— 冷却到期 retryDue 自动重试（指数退避），
     // 避免长会话（海军/商队风暴一次触发）永久跌回慢速 JS 路径（实测吞吐直接砍半）
@@ -4205,12 +4264,17 @@ export class GameEngine {
         const tW1 = performance.now();
         WBB.writeback(this);
         this.rngA = WBB.getRng();
+        // 【v0.99 A3】软分离内核接管（storm 尾部与 reap 之前 —— 镜像现位 + 槽位与 pack 行严格对齐：
+        // 尾部 JS 接力会移动剩余槽位且 reap 会换位数组，那之后回写清单会错位/回退）
+        this._physKernelDone = WBB.physicsTick(this) >= 0;
         this._wbBatch = false;
         if (stormFrom >= 0) {
           // 风暴软降级尾部：剩余槽位 JS 接力（parity 心跳/时之奔流双跳/镜像同步与纯 JS 路径同口径）
+          // 【v0.99 A1】船已在预通道处理 —— 尾部跳过（防双跳）
+          // 【v0.99 A3】尾部单位当 tick 的分离距离用镜像批后位（位差仅限风暴 tick 的尾部单位，下 tick 自愈）
           for (let k = stormFrom; k < this.units.length; k++) {
             const u2 = this.units[k];
-            if (u2.parity === parity && !u2.dead) {
+            if (!isBoatLike(u2) && u2.parity === parity && !u2.dead) {
               this.updateUnit(u2);
               if ((u2.haste ?? 0) > 0 && !u2.dead) this.updateUnit(u2);
               if (wbOn) WB.syncAfterUpdate(u2);
@@ -4230,8 +4294,9 @@ export class GameEngine {
     }
     const jsT0 = performance.now();
     this._kernelTick = false; // JS 路径接管（双心跳生效，热列补偿关闭）
+    // 【v0.99 A1】船已在顶部预通道处理（先船后陆 —— 与 WASM 路径同序，跨路径位等）
     for (const u of this.units) {
-      if (u.parity === parity && !u.dead) {
+      if (!isBoatLike(u) && u.parity === parity && !u.dead) {
         this.updateUnit(u);
         // —— 时之奔流：奔涌时域中的生灵获得第二次心跳（移动/战斗/成长/衰老 ×2 —— 岁月飞逝的双刃剑）——
         if ((u.haste ?? 0) > 0 && !u.dead) this.updateUnit(u);
@@ -7592,7 +7657,8 @@ export class GameEngine {
    *  触发：交战中、行军目标距离远且直线跨水、当前在陆地步行、附近有可下锚海域。
    *  在 moveUnit 被地形阻断时调用（走不过去 = 隔海，登船绕过去） */
   maybeBoardForWar(u: Unit): boolean {
-    WBB.touchMeta(); // Stage 3：战争登船 boat 列收口
+    // 【性能 v0.99 C】touchMeta 移入成功路径：旧版置顶调用 —— 早退分支（非军人/非战时/近距/非跨海）
+    // 占绝大多数却每调用都引发全表 meta 重灌（实测 768 次/600 tick = 每 tick 1.3 次全表重灌的元凶）
     if (u.boat || !RACES[u.race].isCiv) return false;
     const job = u.job ?? 0;
     if (job !== 2 && job !== 3) return false; // 只有作战职业会跨海远征
@@ -7643,6 +7709,7 @@ export class GameEngine {
     if (fleet >= 3) {
       this.addEvent('war', `「${this.civs[u.civ]?.name ?? ''}」的一支舰队（${fleet} 艘战船）跨海远征`, { colorHex: this.civs[u.civ]?.colorHex, x: u.x, y: u.y });
     }
+    WBB.touchMeta(); // Stage 3：战争登船 boat 列收口（【v0.99 C】仅实际登船时 —— 编队 ≤4 行的 boat 列变化）
     return true;
   }
 
@@ -8363,7 +8430,9 @@ export class GameEngine {
 
   /** 军团状态机主循环（每 5 tick） */
   armyTick() {
-    WBB.touchMeta(); // Stage 3：军团状态机写 army/boat 等 meta 列收口（保守超集）
+    // 【性能 v0.99 C】旧版置顶 blanket touchMeta（保守超集）：每 5 tick 一次全表 meta 重灌，
+    // 实际写点已全部自带收口（tryFormArmy/解散/舰队登船/行军涉水）—— 成员跟队的船列翻转
+    // 在下方 naval 分支事件级触发。删除 blanket 后 meta 重灌从每 tick 一次降至真实变异频率。
     // 战时文明周期性组建军团
     if (this.tickCount % 60 === 0) {
       for (const civ of this.civs) {
@@ -8648,18 +8717,19 @@ export class GameEngine {
       u.tx = fx; u.ty = fy;
       if (a.naval) {
         const inWater = isWater(this.terrain[idx(Math.floor(u.x), Math.floor(u.y))]);
-        if (!u.boat && inWater) { u.boat = 1; u.boatTTL = 1600; }
+        if (!u.boat && inWater) { u.boat = 1; u.boatTTL = 1600; WBB.touchMeta(); }
         if (u.boat) {
           u.boatTTL = Math.max(u.boatTTL ?? 0, 200); // 舰队补给：不海难
           // 落后的旱鸭子跳上旗舰（距旗 < 3 直接登船）
           if (!inWater && Math.hypot(u.x - a.x, u.y - a.y) < 3) {
             const w = this.findWaterNear(a.x, a.y, 3);
-            if (w) { u.boat = 1; u.boatTTL = 1600; u.x = w.x; u.y = w.y; u.lx = w.x; u.ly = w.y; }
+            if (w) { u.boat = 1; u.boatTTL = 1600; u.x = w.x; u.y = w.y; u.lx = w.x; u.ly = w.y; WBB.touchMeta(); }
           }
         }
       } else if (u.boat && Math.hypot(u.x - a.x, u.y - a.y) < 4) {
         // 已转陆路但仍有成员漂着 → 靠岸归队
         u.boat = 0; u.boatTTL = 0;
+        WBB.touchMeta();
         const s = this.nearestStandable(Math.floor(u.x), Math.floor(u.y));
         u.x = s.x; u.y = s.y; u.lx = s.x; u.ly = s.y;
       }
@@ -15687,17 +15757,56 @@ export class GameEngine {
    *     （beachT 每 proc +1，≥15 ≈ 300 tick 挣扎窗口 → 标记死亡走常规收尸；内核拥有 hp，
    *     TS 扣血会被回读覆写 —— 实测无效 —— 故用瞬态计数）。
    *  近岸个体形成「挣扎回海」窗口，深内陆个体窒息终局 —— 陆生鱼群无法自续，退化生态自愈。 */
+  /** 【v0.99 B1/B2】单位生态位缓存位（懒自愈：旧档/直构对象 undefined 时现算回填）。
+   *  bit0 水生非滩栖 / bit1 水生含滩 / bit2 猎物链底层 / bit3 野生捕食者 —— 热循环免逐单位
+   *  RACES 查表 + isHerbivoreRace 动态链徒步（水生/猎手世界的主扫成本）。 */
+  private ufl(u: Unit): number {
+    let f = u._ufl;
+    if (f === undefined) {
+      const def = RACES[u.race];
+      f = 0;
+      if (def) {
+        if (def.aquatic && !def.beach) f |= 1;
+        if (def.aquatic) f |= 2;
+        if (this.isHerbivoreRace(u.race)) f |= 4;
+        if (def.predator && !def.undead && !def.isCiv) f |= 8;
+      }
+      u._ufl = f;
+    }
+    return f;
+  }
+
   private beachedAquaticTick() {
     const retarget = this.tickCount % 20 === 0; // 目标采样每 20 tick 一次；断言逐 tick 廉价
+    // 【v0.99 B1】①生态位缓存位快速过滤（旧版逐单位 RACES 查表 + 双属性读）
+    // ②鲨群候选清单化：旧版每鲨全表扫描 ×9 邻域读；现一次构建共享（同集合同序——位等）
+    let preyList: Unit[] | null = null;
+    const buildPreyList = () => {
+      const list: Unit[] = [];
+      for (const q of this.units) {
+        if (q.dead || (this.ufl(q) & 4) === 0) continue;
+        const qx = Math.floor(q.x), qy = Math.floor(q.y);
+        const qj = qy * W + qx;
+        if (!isWater(this.terrain[qj])) continue; // 只追水中猎物（防导向陆地扑空搁浅）
+        // 实体水过滤：猎物须身处 ≥5 邻水的实心水体 —— 岸边浅洼里的鱼不去追
+        let wn = 0;
+        for (let ny = -1; ny <= 1; ny++) for (let nx = -1; nx <= 1; nx++) {
+          const xx = qx + nx, yy = qy + ny;
+          if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+          if (isWater(this.terrain[yy * W + xx])) wn++;
+        }
+        if (wn >= 6) list.push(q);
+      }
+      return list;
+    };
     for (const u of this.units) {
       if (u.dead) continue;
-      const def = RACES[u.race];
-      if (!def.aquatic || def.beach) continue;
+      if ((this.ufl(u) & 1) === 0) continue;
       const ti = idx(Math.floor(u.x), Math.floor(u.y));
       if (isWater(this.terrain[ti])) {
         u.beachT = 0;
         if ((u.fleeT ?? 0) > 0) { u.beachTx = undefined; u.beachTy = undefined; continue; } // 逃亡交给内核 AI
-        if (def.predator) {
+        if ((this.ufl(u) & 8) !== 0) {
           // 全时段猎游导向（Task 98 终版）：旧设计「饱食 ≥300 交内核自便」会把肥鲨随机游走带离
           // 鱼群几十格，饿到阈值再导向 —— 散逸-通勤循环在多种子长程下反复把舰队送进死亡螺旋
           // （yr38-46 十二鲨四年零扑杀 / yr12 后击杀归零等多起实证）。终版：任何食物水平都导向
@@ -15723,21 +15832,10 @@ export class GameEngine {
             }
             if (!tgt) {
               const cands: { q: Unit; d2: number }[] = [];
-              for (const q of this.units) {
-                if (q.dead || q.race === u.race) continue;
-                if (RACES[q.race].isCiv || !this.isHerbivoreRace(q.race)) continue;
-                const qx = Math.floor(q.x), qy = Math.floor(q.y);
-                const qj = qy * W + qx;
-                if (!isWater(this.terrain[qj])) continue; // 只追水中猎物（防导向陆地扑空搁浅）
-                // 实体水过滤：猎物须身处 ≥5 邻水的实心水体 —— 岸边浅洼里的鱼不去追
-                // （否则猎游目标与归海导向拔河，鲨鱼会追着一尾岸沟鱼活活搁浅而死 —— Task 96 实测）
-                let wn = 0;
-                for (let ny = -1; ny <= 1; ny++) for (let nx = -1; nx <= 1; nx++) {
-                  const xx = qx + nx, yy = qy + ny;
-                  if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
-                  if (isWater(this.terrain[yy * W + xx])) wn++;
-                }
-                if (wn < 6) continue;
+              // 【v0.99 B1】共享候选清单（懒建：本 tick 首次需要时；集合/序与旧逐鲨扫描位等）
+              if (preyList === null) preyList = buildPreyList();
+              for (const q of preyList) {
+                if (q.race === u.race) continue;
                 const dx = q.x - u.x, dy = q.y - u.y;
                 cands.push({ q, d2: dx * dx + dy * dy });
               }
@@ -15761,8 +15859,11 @@ export class GameEngine {
           if (u.beachTx != null && u.beachTy != null) { u.tx = u.beachTx; u.ty = u.beachTy; }
           continue;
         }
-        u.beachTx = undefined; u.beachTy = undefined;
-        if (retarget || u.beachTx == null) {
+        // 【v0.99 B1】游走重采样门修复：旧版此处无条件清空 beachTx 后紧接判空 → 门恒真 →
+        // 鱼群每 tick 重采样（8 候选 × 2 rng × 全体水生 ≈ 每帧数千 rng 抽——与「目标采样每 20 tick
+        // 一次」的自文档相悳；且方向每拍抖变不成行进）。现仅逃亡时清空（上方分支），游走目标保质期
+        // 归 20 tick 门管：鱼群短线直线游、采样成本 ×1/20。
+        if (retarget || u.beachTx == null || u.beachTy == null) {
           // 水域内随机游走：采样 8 个候选点，取首个「实体水」（自身+≥5 邻水）—— 防止指向孤水坑/岸边
           // 25% 远散布（±14）：鱼群低频外溢 —— 高密鱼团让鲨鱼的校际通勤饿毙（Task 96 实测 102 格通勤）
           const far = this.rng() < 0.25;
@@ -15808,13 +15909,21 @@ export class GameEngine {
     // 垄断到海里一只也轮不上（Task 96 实测鲨鱼在狼 boom 世代集体饿毙的隐形之手）
     // 猎物存量普查（O(n) 每 20 tick 一次）：弹性预算的依据 —— 狼把羊吃到 0 的整群清盘
     // 是吸收态，迁徙重建要 3.3 年起步；猎物崩溃期收刀，给猎物种群一个喘息窗口（Task 97）
+    // 【v0.99 B2】普查与猎场扫描改生态位缓存位 + 共享清单（旧版逐单位 RACES 查表 +
+    //   isHerbivoreRace 动态链徒步 × 每猎手全表扫 —— 80 狩 × 900 单位 ≈ 72K 次/轮的隐性二次方）
     let preyAlive = 0;
     let fishAlive = 0;
+    const preyList: Unit[] = []; // 猎物清单（活 + 非抓 + 猎物链底层；units 序 → 平局先到先得位等）
+    const civList: Unit[] = []; // 文明个体清单（进犯窗口用；units 序 —— 全部 civ≥0，与原扫描同集）
     for (const q of this.units) {
-      if (!q.dead && !RACES[q.race].isCiv && this.isHerbivoreRace(q.race)) {
+      if (q.dead) continue;
+      const fl = this.ufl(q);
+      if ((fl & 4) !== 0) {
         preyAlive++;
-        if (RACES[q.race].aquatic) fishAlive++;
+        if ((fl & 2) !== 0) fishAlive++;
+        if ((q.grab ?? 0) <= 0) preyList.push(q);
       }
+      if (q.civ >= 0 && (q.grab ?? 0) <= 0) civList.push(q);
     }
     // 水生预算随饿鲨规模伸缩（Task 98）：固定 4/轮是单鲨时代的参数 —— 猎场网络修通后鲨群恢复
     // 到 11+ 头，4 杀/轮连舰队折旧都盖不住（每杀 +25 vs 耗 0.5/tick → 11 头需 ~4.4 杀/轮持平），
@@ -15823,8 +15932,7 @@ export class GameEngine {
     let hungryAqua = 0;
     for (const p of this.units) {
       if (p.dead) continue;
-      const pd = RACES[p.race];
-      if (pd.predator && pd.aquatic && !pd.undead && !pd.isCiv && (p.food ?? 70) <= 300) hungryAqua++;
+      if ((this.ufl(p) & 10) === 10 && (p.food ?? 70) <= 300) hungryAqua++;
     }
     // 分级预算：猎物>150 满额（陆 8 固定 / 水 4-10 弹性）→ ≤150 减半 → ≤60 收缩 → ≤25 生态保护期禁猎
     let capLand = 8;
@@ -15840,21 +15948,20 @@ export class GameEngine {
     let killsCiv = 0; // 进犯文明的独立账本（狼袭羊圈）—— 与野物扑杀预算分开记账
     for (const p of this.units) {
       if (p.dead) continue;
-      const pd = RACES[p.race];
-      if (!pd.predator || pd.undead || pd.isCiv) continue;
-      if (pd.aquatic ? killsAqua >= capAqua : killsLand >= capLand) continue; // 弹性预算（随猎物存量收缩）
+      const pfl = this.ufl(p);
+      if ((pfl & 8) === 0) continue; // 野生捕食者（bit3）
+      const aq = (pfl & 2) !== 0; // 水生含滩（bit1）
+      if (aq ? killsAqua >= capAqua : killsLand >= capLand) continue; // 弹性预算（随猎物存量收缩）
       // 出手门（Task 98）：水生与猎游阈值同轨（≤300）—— 旧门 ≤45 + 每杀 +25 是「贴地均衡」
       // （45→70→45 振荡，净亏 0.5/tick），鲨群永远在饥饿线下、任何通勤开销即死；陆生维持 45
       // （狼-羊平衡是 Task 95/97 调好的，勿动）。水生鲨群在猎场吃饱到 ~300，才有通勤/繁衍的盈余。
-      if ((p.food ?? 70) > (pd.aquatic ? 300 : 45)) continue; // 只有饥饿者出手（饱食者不滥杀）
+      if ((p.food ?? 70) > (aq ? 300 : 45)) continue; // 只有饥饿者出手（饱食者不滥杀）
       let prey: Unit | null = null;
       // 常规猎场扫描（食草野物）—— 优先安全的野味：绝望不等于疯狂，身边有羊先吃羊
-      let bd = pd.aquatic ? 196 : 2.56; // 扑杀窗口：陆捕 r=1.6 / 水捕 r=14（深海突袭抽象 —— 内核猎物惊逃感知半径
+      let bd = aq ? 196 : 2.56; // 扑杀窗口：陆捕 r=1.6 / 水捕 r=14（深海突袭抽象 —— 内核猎物惊逃感知半径
       // 大于追击可闭合距离，插桩实测 3 鲨 750 tick 零扑杀的死亡螺旋；r=14 让导向鲨在惊逃启动前
       // 稳定落爪，防过杀由弹性预算 + 猎物存量平滑耦合把守）
-      for (const q of this.units) {
-        if (q.dead || (q.grab ?? 0) > 0) continue; // 神明手中之物不捕
-        if (RACES[q.race].isCiv || !this.isHerbivoreRace(q.race)) continue;
+      for (const q of preyList) {
         const dx = q.x - p.x, dy = q.y - p.y;
         const d2 = dx * dx + dy * dy;
         if (d2 < bd) { bd = d2; prey = q; }
@@ -15866,10 +15973,9 @@ export class GameEngine {
       // 猎尽期叙事就此耦合：LV 猎物崩溃（野味绝迹）自动转化为对文明的压力，守卫的箭雨与
       // 肉块战利品又成为文明的回应。健康狼群（food>45）与野味丰盛区（常态）永不扰民。
       // 双重限流：每轮 2 杀硬顶 + 出手掷签对半 —— 年化顶格 ≈2，常态 ≈0（濒死狼本就罕见）。
-      if (!prey && !pd.aquatic && (p.food ?? 70) <= 25 && killsCiv < 2 && this.rng() < 0.5) {
+      if (!prey && !aq && (p.food ?? 70) <= 25 && killsCiv < 2 && this.rng() < 0.5) {
         let rd = 2.56; // 近身窗口与陆捕同款（r=1.6）—— 真闯进人烟才下口
-        for (const q of this.units) {
-          if (q.dead || (q.grab ?? 0) > 0 || q.civ < 0) continue; // 神明手中之物与荒野游魂不入册
+        for (const q of civList) {
           const dx = q.x - p.x, dy = q.y - p.y;
           const d2 = dx * dx + dy * dy;
           if (d2 < rd) { rd = d2; prey = q; }
@@ -15877,14 +15983,14 @@ export class GameEngine {
         if (prey) {
           killsCiv++;
           this.predMem.set(prey.civ, this.tickCount); // #31 兽患记忆：这个村子该加塔了（与破城记忆同型，接入守军建造倾向）
-          this.addEvent('eco', `「${this.civs[prey.civ]?.name ?? '?'}」遭遇兽患——饥饿的${pd.name}闯入人烟，叼走了牲口与村民`, { colorHex: '#f59e0b', x: prey.x, y: prey.y });
+          this.addEvent('eco', `「${this.civs[prey.civ]?.name ?? '?'}」遭遇兽患——饥饿的${RACES[p.race]?.name ?? '猛兽'}闯入人烟，叼走了牲口与村民`, { colorHex: '#f59e0b', x: prey.x, y: prey.y });
         }
       }
       if (!prey) continue;
       prey.dead = true;
       WB.syncDead(prey); // WASM 镜像：后续扫描即刻跳过亡者
       this.fx('blood', prey.x, prey.y, 14);
-      if (pd.aquatic) {
+      if (aq) {
         killsAqua++;
         // 深海突袭水花（Task 98 遗留④）：r=14 的引擎级扑杀本是"隔空"抽象 —— 水花 + 血渍
         // 双特效把 hit 翻译成可读的突袭视觉（水花蓝色四溅 + 中心水柱闪光，与灭火同款语言）

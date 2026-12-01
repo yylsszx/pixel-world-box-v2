@@ -480,6 +480,13 @@ const OFF_TBR = 130, OFF_TBF = 131, OFF_TBJ = 132, OFF_TBI = 133, OFF_TBIN = 134
 const OFF_FRSTOFF = 135, OFF_FRSTN = 136, OFF_FRSTP = 137, OFF_FAMP = 138, OFF_TBT = 139, OFF_MLOOT = 140;
 const OFF_NEUCALL = 141, OFF_COLEN = 142, OFF_DMGL = 143, OFF_DMGN = 144, OFF_FIREN = 145;
 const OFF_WILDCAP = 146, OFF_MONCAP = 147, OFF_MISC = 148, OFF_TBHP = 149, OFF_GUNBM = 150, OFF_BEAMBM = 151;
+// —— v0.99 性能内核段（与 rust-core/src/lib.rs 末尾追加段一一对应；旧段偏移不变） ——
+const OFF_USEP = 152, OFF_URAD = 153;
+const OFF_ATMCTL = 154, OFF_ATMPS = 155, OFF_ATMST = 156;
+const OFF_ATMMOIST = 157, OFF_ATMASH = 158, OFF_ATMSST = 159, OFF_ATMFLOOD = 160, OFF_ATMRAIN = 161, OFF_ATMSCR = 162, OFF_ATMEFF = 163;
+const OFF_PHYLIST = 164;
+const MAX_ATM_CELLS = 4096;
+const MAX_PHY_LIST = 8192;
 
 const TILES = 40960;
 const MAX_FAM = 256, MAX_BLD = 1024, MAX_ITEMS2 = 256, MAX_TRAITS2 = 32, MAX_ITEMDEFS = 128;
@@ -513,6 +520,10 @@ const EP_KEYS = ['pop.reproMul', 'eco.regrowBase', 'eco.grazeRate', 'fire.spread
 interface WbExports2 extends WbExports {
   wb_units_batch(from: number, limit: number): number;
   wb_grow(n: number): void;
+  /** v0.99 A2：大气场一步（灰烬/蒸发/平流/降雨/洪水）→ 效果格数 */
+  wb_atm_step(): number;
+  /** v0.99 A3：软分离一步（镜像网格互推 + 移动清单）→ 互推对数 */
+  wb_physics_tick(): number;
 }
 
 class ActReader {
@@ -582,7 +593,7 @@ class WbBatch {
   /** Stage 3+ 行级增量：仅重灌标记行（spawn 新行 / reap 移位行）—— 避免繁衍活跃期全表重灌 */
   private rowDirty: Uint8Array | null = null;
   private rowDirtyN = 0;
-  stats = { batchMs: 0, batches: 0, bails: 0, replayMs: 0, pack2Ms: 0, packs: 0, litePacks: 0, actions: 0, p2grid: 0, p2tab: 0, p2rows: 0, p2misc: 0, p2civ: 0, p2bld: 0, metaSkips: 0, metaHits: 0, sentryWarn: 0 };
+  stats = { batchMs: 0, batches: 0, bails: 0, replayMs: 0, pack2Ms: 0, packs: 0, litePacks: 0, actions: 0, p2grid: 0, p2tab: 0, p2rows: 0, p2misc: 0, p2civ: 0, p2bld: 0, p2hot: 0, metaSkips: 0, metaHits: 0, sentryWarn: 0 };
 
   private ex: WbExports2 | null = null;
   private bootPromise: Promise<boolean> | null = null;
@@ -598,6 +609,9 @@ class WbBatch {
   private traitIdMap = new Map<string, number>();
   private traitKeys: string[] = [];
   private dec = new TextDecoder('utf-8', { fatal: false });
+  // v0.99 A3：种族静态（软分离 hot 列 —— 与 engine.ts bodyRadius/separable 的种族侧同步；每 packTables 重算，动态种后补）
+  private raceRad = new Float64Array(0);
+  private raceFlyAq = new Uint8Array(0);
 
   // 视图
   private mem!: ArrayBuffer;
@@ -608,6 +622,11 @@ class WbBatch {
   private vBailP!: Float64Array; private vDlist!: Uint32Array; private vRng!: Uint32Array;
   private vUx!: Float64Array; private vUy!: Float64Array; private vUciv!: Int32Array; private vUrace!: Uint32Array;
   private vUid!: Uint32Array; private vUcell!: Uint32Array; private vUdead!: Uint8Array; private vUHasPanic!: Uint8Array; private vUPanic!: Float64Array;
+  // v0.99 内核视图
+  private vUsep!: Uint8Array; private vUrad!: Float64Array;
+  private aCtl!: Float64Array; private aPs!: Float64Array; private aSt!: Float64Array;
+  private aMoist!: Float32Array; private aAsh!: Float32Array; private aSst!: Float32Array; private aFlood!: Float32Array;
+  private aRain!: Uint8Array; private aEff!: Uint32Array; private phyList!: Uint32Array;
 
   active(): boolean { return this.enabledCheck() && this.ready && !this.failed; }
   private enabledCheck(): boolean { return (WB as unknown as { enabled: boolean }).enabled; } // 与 Stage 1 共享开关
@@ -622,7 +641,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 2) throw new Error('wbcore v2 mismatch');
+        if (ex.wb_version() !== 3) throw new Error('wbcore v3 mismatch'); // v0.99：物理/大气内核 ABI
         this.ex = ex;
         this.ready = true;
       } catch (e) {
@@ -688,6 +707,19 @@ class WbBatch {
     this.gBldk = new Uint8Array(m, A(OFF_BLDK), TILES);
     this.gOwn = new Int16Array(m, A(OFF_OWN), TILES);
     if (this.virtBoat.length !== NU) this.virtBoat = new Uint8Array(NU);
+    // —— v0.99 内核视图（物理 hot 列 + 大气场段） ——
+    this.vUsep = new Uint8Array(m, A(OFF_USEP), NU);
+    this.vUrad = new Float64Array(m, A(OFF_URAD), NU);
+    this.aCtl = new Float64Array(m, A(OFF_ATMCTL), 16);
+    this.aPs = new Float64Array(m, A(OFF_ATMPS), 32);
+    this.aSt = new Float64Array(m, A(OFF_ATMST), 24);
+    this.aMoist = new Float32Array(m, A(OFF_ATMMOIST), MAX_ATM_CELLS);
+    this.aAsh = new Float32Array(m, A(OFF_ATMASH), MAX_ATM_CELLS);
+    this.aSst = new Float32Array(m, A(OFF_ATMSST), MAX_ATM_CELLS);
+    this.aFlood = new Float32Array(m, A(OFF_ATMFLOOD), MAX_ATM_CELLS);
+    this.aRain = new Uint8Array(m, A(OFF_ATMRAIN), MAX_ATM_CELLS);
+    this.aEff = new Uint32Array(m, A(OFF_ATMEFF), MAX_ATM_CELLS + 1);
+    this.phyList = new Uint32Array(m, A(OFF_PHYLIST), MAX_PHY_LIST + 1);
     this.vAct = new Uint8Array(m, A(OFF_ACT), 262144);
     this.actDv = new DataView(m, A(OFF_ACT), 262144);
     this.actBase = A(OFF_ACT);
@@ -711,6 +743,23 @@ class WbBatch {
   private packTables(engine: GameEngine): void {
     const ex = this.ex!;
     const m = this.mem; const A = this.at;
+    // —— v0.99 A3：种族静态（每次重算 —— 动态种族后补不漏；~100 次迭代可忽略） ——
+    {
+      if (this.raceRad.length !== 512) { this.raceRad = new Float64Array(512); this.raceFlyAq = new Uint8Array(512); }
+      this.raceRad.fill(0.38);
+      this.raceFlyAq.fill(1); // 未知种族 → 不可分离（separable 的 !def 分支）
+      for (const k of Object.keys(RACES)) {
+        const id = Number(k);
+        if (id < 0 || id >= 512) continue;
+        const d = RACES[id];
+        this.raceFlyAq[id] = d.flying || d.aquatic ? 1 : 0;
+        const s = d.sprite;
+        this.raceRad[id] = (s === 'bear' || s === 'camel' || s === 'horse' || s === 'troll' || s === 'ogre' || s === 'kraken' || s === 'sandworm' || s === 'dragon' || s === 'hydra' || s === 'basilisk') ? 0.5
+          : s === 'person' ? 0.42
+          : (s === 'chicken' || s === 'rabbit' || s === 'fish' || s === 'penguin' || s === 'snake' || s === 'scorpion' || s === 'crab') ? 0.3
+          : 0.38;
+      }
+    }
     // —— 物品注册表（ITEM_DEFS 静态：仅首灌）——
     if (this.itemIdMap.size === 0) {
       const keys = Object.keys(ITEM_DEFS);
@@ -1118,7 +1167,9 @@ class WbBatch {
     const metaPass = full || this.metaDirty;
     // Task 50：截面门控 —— meta 段被跳过时不清 metaDirty（保留至下次全量 pack 兑现）；hot 段必含（批内核正确性依赖）
     const rowPass = (sections & WP_META) !== 0 && (metaPass || this.rowDirtyN > 0);
+    let tHot0 = 0;
     if (sections & WP_HOT) {
+    tHot0 = performance.now();
     for (let i = 0; i < n; i++) {
       const u = units[i];
       // —— hot 列 ——
@@ -1132,6 +1183,15 @@ class WbBatch {
       R.hurt[i] = u.hurt ?? 0; R.detour[i] = u.detour ?? NaN; // 瞬态列 NaN=undefined 哨兵（三态保真）
       R.inf[i] = u.infected ? 1 : 0; R.flip[i] = u.flip ? 1 : 0;
       R.chill[i] = u.chill ?? NaN;
+      // v0.99 A3：软分离镜像列（可分离标志 + 碰撞半径 —— 与 engine.ts separable/bodyRadius 逐字同步；
+      // dead 为 pack 时快照，批内死亡由 Rust 侧 OFF_UDEAD 即时过滤）
+      const rRace = u.race;
+      this.vUsep[i] = (this.raceFlyAq[rRace] === 0 && !u.dead && !u.boat && (u.caravan ?? 0) <= 0
+        && (u.grab ?? 0) <= 0 && (u.thrT ?? 0) <= 0 && !u.sleep && u.army == null) ? 1 : 0;
+      const mh = u.maxHp;
+      this.vUrad[i] = u.trait === 'giant' ? 0.62
+        : mh !== undefined && mh >= 300 ? 0.62
+        : this.raceRad[rRace];
       // cell
       let cx = (u.x / 4) | 0; let cy = (u.y / 4) | 0;
       if (cx > maxX) cx = maxX; else if (cx < 0) cx = 0;
@@ -1139,6 +1199,7 @@ class WbBatch {
       this.vUcell[i] = cy * bw + cx;
     }
     } // WP_HOT 结束
+    this.stats.p2hot = this.stats.p2hot * 0.9 + (performance.now() - tHot0) * 0.1;
     if (rowPass) {
       this.stats.metaHits++;
       const GEAR_KEYS: (keyof Unit)[] = ['wep', 'arm', 'hlm', 'shd', 'bts', 'rng', 'amu'];
@@ -1220,6 +1281,7 @@ class WbBatch {
     }
     ex.wb_pack_end(n);
     this.batchReady = true;
+    this.lastPackTick = engine.tickCount; // v0.99 A3：镜像新鲜度戳（物理内核前置条件）
     const t1 = performance.now();
     this.stats.packs++;
     this.lastPackN = n; // Task 50：packSail 一致性守卫基准
@@ -1242,6 +1304,77 @@ class WbBatch {
   private lastPackN = -1;
 
   getRng(): number { return this.vRng[0]; }
+
+  // ══════════ v0.99 A3：物理软分离内核（镜像网格 → 移动清单回写）══════════
+  /** 本 tick 镜像是否已 pack（物理内核前置条件 —— grid/热列新鲜度） */
+  mirrorFresh(engine: GameEngine): boolean { return this.active() && this.batchReady && this.ensureWorld(engine) && this.lastPackTick === engine.tickCount; }
+  private lastPackTick = -1;
+
+  /** 软分离一步：Rust 桶式两两互推 → 移动清单 x/y 拷回 JS 单位（在 unitsReap 之前调用 —— 槽位与 pack 行对齐）。
+   *  返回互推对数；-1 = 内核不可用（调用方走 JS 原路径）。 */
+  physicsTick(engine: GameEngine): number {
+    if (!this.mirrorFresh(engine)) return -1;
+    const pairs = this.ex!.wb_physics_tick();
+    const units = engine.units;
+    const n = Math.min(units.length, this.nu);
+    const cnt = this.phyList[0];
+    if (cnt === 0xFFFFFFFF) {
+      // 溢出兜底（常态远不可达）：全量位置同步
+      for (let i = 0; i < n; i++) { units[i].x = this.vUx[i]; units[i].y = this.vUy[i]; }
+      return pairs;
+    }
+    for (let k = 1; k <= cnt; k++) {
+      const s = this.phyList[k];
+      if (s < n) { units[s].x = this.vUx[s]; units[s].y = this.vUy[s]; }
+    }
+    return pairs;
+  }
+
+  // ══════════ v0.99 A2：大气场内核（场计算一步 → 效果格清单回放）══════════
+  /** 大气内核就绪（wasm v3 + worldInit 完成） */
+  atmReady(engine: GameEngine): boolean { return this.active() && this.ensureWorld(engine); }
+
+  /** 打包一步所需的输入（ctl/气压系统/风暴/四场 + 地形镜像补灌） */
+  atmPack(engine: GameEngine, p: {
+    season: number; itcz: number; jet: number; windPhase: number; seed: number;
+    ps: { x: number; y: number; kind: number; str: number }[];
+    storms: { x: number; y: number; strength: number }[];
+    moist: Float32Array; ash: Float32Array; sst: Float32Array | null; flood: Float32Array;
+    aw: number; ah: number;
+  }): void {
+    if (!this.atmReady(engine)) return;
+    const C = this.aCtl;
+    const psN = Math.min(8, p.ps.length);
+    const stN = Math.min(8, p.storms.length);
+    C[0] = p.season; C[1] = p.itcz; C[2] = p.jet; C[3] = p.windPhase; C[4] = p.seed;
+    C[5] = psN; C[6] = stN; C[7] = 0; C[8] = p.aw; C[9] = p.ah;
+    for (let k = 0; k < psN; k++) { const q = p.ps[k]; this.aPs[k * 4] = q.x; this.aPs[k * 4 + 1] = q.y; this.aPs[k * 4 + 2] = q.kind; this.aPs[k * 4 + 3] = q.str; }
+    for (let k = 0; k < stN; k++) { const q = p.storms[k]; this.aSt[k * 3] = q.x; this.aSt[k * 3 + 1] = q.y; this.aSt[k * 3 + 2] = q.strength; }
+    const n = p.aw * p.ah;
+    this.aMoist.set(p.moist.subarray(0, n));
+    this.aAsh.set(p.ash.subarray(0, n));
+    if (p.sst) this.aSst.set(p.sst.subarray(0, n)); else this.aSst.fill(0, 0, n);
+    this.aFlood.set(p.flood.subarray(0, n));
+    // 地形镜像：批内核活跃时 pack2 本 tick 已灌（gTerr 新鲜）；仅大气模式自灌（40KB memcpy ≈ 0.01ms 可忽略，
+    // 无条件灌零陈旧风险）
+    if (!this.batchReady) this.gTerr.set(engine.terrain);
+  }
+
+  /** 场计算一步 → 效果格数（-1 = 内核不可用） */
+  atmStep(): number { return this.ex ? this.ex.wb_atm_step() : -1; }
+
+  /** 拷回四场 + 全局灰烬平均 */
+  atmSync(p: { moist: Float32Array; ash: Float32Array; flood: Float32Array; rain: Uint8Array; n: number }): number {
+    p.moist.set(this.aMoist.subarray(0, p.n));
+    p.ash.set(this.aAsh.subarray(0, p.n));
+    p.flood.set(this.aFlood.subarray(0, p.n));
+    p.rain.set(this.aRain.subarray(0, p.n));
+    return this.aCtl[7];
+  }
+
+  /** 效果格（降雨 ≥45，格下标升序 —— TS 按原序回放 rng 门控效果保持消费序位等） */
+  atmEffCount(): number { return this.aEff[0]; }
+  atmEffCell(k: number): number { return this.aEff[1 + k]; }
 
   /** Task 50：纯航行 bail 专用超轻重灌 —— 单行热列 + rng + fx 队列（0.7ms → ~0.01ms）。
    *  前置条件（engine 侧 pureSail 判定已保证）：接力段只动了该船自身（updateBoat 航行路径

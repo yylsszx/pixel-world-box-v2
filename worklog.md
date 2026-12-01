@@ -6168,3 +6168,52 @@ Stage Summary:
 - 中间密度档（zoom 5.85-8）整幅降采样摩尔纹（引擎超采样架构课题，v0.97 遗留未动）
 - 山地/裸地在超远档的纹理区分度可再加强（VLM 8/10 的扣分点）
 - drawItem（地面物品）未迁移；MINI 档装备覆盖层不画；骑兵步频与马 gallop 联动（均 v0.97 前遗留）
+
+## 2026-12-01 #93（性能大翻修·Rust 内核三期）：船预通道根除 bail 风暴 + 大气/物理 Rust 内核 + 生态通道清单化 + 性能保护系统修复，升位 v0.99-preview
+
+**用户指令**：用 Rust 大幅提升性能；修复性能保护系统；push；同步 Cloudflare Pages
+
+**基线剖析（无头剖析台 scripts/v099-perf-profile.mjs，1200 单位 8 王国世界）**
+- v0.98 基线：均 tick 9.98ms → 理论上限 6.7×（真 20× 需 ≤3.30ms）
+- 热点排行：unitsTickCore 4.80（内含 **kind-1 船 bail 风暴：900 tick 内 3796 次**）· nature.atmTick 1.90（每 10 tick 单步 19ms）· predatorHuntTick 0.73 · physicsTick 0.64 · beachedAquaticTick 0.69 · pack2 meta 段 1.04（**每 tick 全表重灌**）
+- 纯 JS 兜底路径对照：20.9ms/tick（Rust 路径为其 4.4 倍速）
+
+**A1 船预通道（根除 bail 风暴，-2.2ms/tick）**
+- 病根：units.rs update_unit 对 boat 槽位 Err(BAIL_BOAT)——每船每 tick 停批一次：回放+写回+重打包 ≈ 0.3-0.5ms；且 pack2 把商队/克拉肯/巡逻机伪装成「虚拟船」同受此税 → 3-4 条常驻船 = 每 tick ~2ms 永久税
+- 根治：Rust 船槽位直接跳过（Ok(())）；TS unitsTickCore 顶部预通道先船后陆（parity + 时之奔流双跳 + 镜像同步，与纯 JS 路径同序同语义——顺带修复旧 bail 接力漏掉奔流双跳的路径分歧）。isBoatLike 谓词与 pack2 虚拟船规则逐字对齐（防漏接永停）
+- 实证：bailKinds 3796→0（kind-2 繁衍稀疏接力保留为设计内行为）
+
+**A2 大气场内核 wb_atm（atmTick 1.90→0.05，单步 19ms→0.5ms）**
+- rust-core/src/kernel.rs 新模块：灰烬平流/蒸发+平流/降雨/洪水累计四场环位精确移植（windAt 三环纬向风+双急流+湍流+气压旋涡+风暴环流全部内联）
+- 位等关键：valueNoise/hash2 逐行移植（**js_to_int32 复刻 ECMA ToInt32；hash2 第二行乘法保持 f64 舍入语义**）；f32 只作存储宽度（JS Float32Array 同宽读回）；fd_exp/fd_hypot/js_min/js_round 全走 jsmath；V8 `x**2`≡`x*x` 实测 300 万样本 0 差后采用 d*d 写法
+- TS 侧（nature.ts）：atmTick 分发内核/JS 双路径；rng 门控效果（灭火探针/复苏/洪水/雷暴）由效果格清单（升序）回放——rng 消费序与原路径逐位一致；pressureTick（rng 驱动）与彩虹/流星留 TS
+- arena 段 154-164 追加（旧段偏移零变化，wb_version 2→3）
+
+**A3 物理软分离内核 wb_physics（physicsTick 0.64→0.18）**
+- 桶式两两互推移植：成员资格 = pack 时网格（counting-sort slot 稳定序 = JS 桶序，含死行）；距离 = tick 后镜像现位（= JS 现位）；USEP 可分离标志 + URAD 半径为 pack2 新热列（与 engine.ts separable/bodyRadius 逐字同步；批内死亡由 Rust 侧 OFF_UDEAD 即时过滤）
+- 调用点：unitsTickCore 内 writeback 后、storm 尾部与 unitsReap 之前（移动清单槽位与 pack 行严格对齐——尾部/reap 之后回写会错位或回退）；击退（稀疏、kbCd 非镜像列）留 JS
+- 位等陷阱清单：reap 换位（槽错位）· 批内死亡（USEP 陈旧）· storm 尾部 JS 移位（镜像滞后）——全部在调用序上规避
+
+**B 组 TS 侧热点（-1.3ms/tick）**
+- B1 水生通道：u._ufl 生态位缓存位（水生非滩/水生含滩/猎物链底层/野生捕食者，懒自愈）；**游走重采样门修复**——旧版 beachTx 清空后紧接判空 → 门恒真 → 鱼群每 tick 重采样（8 候选×2 rng×全体水生 ≈ 每帧数千 rng 抽 + 方向抖变），与「目标采样每 20 tick 一次」自文档相悖；现保质期归门管，成本 ×1/20、鱼群短线直线游
+- B2 猎手通道：普查/猎场扫描清单化（旧版每猎手全表扫 × RACES 查表 × isHerbivoreRace 动态链徒步——80 狩×900 单位 ≈ 72K 次/轮的隐性二次方）；0.73→0.045（16×）
+- C 组 meta 重灌频率（pack2 1.61→0.66，p2meta 1.04→0.17）：**maybeBoardForWar 的 touchMeta 置顶 bug**——早退分支占绝大多数却每调用全表重灌（768 次/600 tick 元凶）；armyTick 同病（120 次/600）——均改为事件级触发（登船成功/海军成员船列翻转时）
+
+**性能保护系统修复（frame 调度 + SpeedDial 横幅）**
+- 引擎 setSpeed(v) 统一入口：积压钳制（提速/恢复不再 30-tick 连发冻结感）+ perf.speedAt 盖戳
+- simUps 窗口空窗剔除：暂停/后台跨窗 > 1.5s 丢弃不计（解除暂停不再闪「实际 0×」误报）
+- 横幅迟滞 + 宽限：亮起需连续 2 拍 < 0.85×、熄灭 ≥ 0.92×（边界不闪烁）、调速后 1.2s 宽限（EMA 收敛期不误报）
+- renderSkip 自适应拓宽：6-12× 且 drawMs > 9.5ms 同样隔帧（旧版仅 ≥12×）
+- **排障实录**：环前 dt>34 积压预钳在低帧率设备每帧误杀追赶量（无头软渲染 27fps 下 20× 只能跑 11×）→ 改环后有界钳制（≤4 tick 余量）——预算环+30 步帽本就封死突发，预钳是重复保险反伤吞吐
+
+**QA 实录**
+- tsc 零错误 / eslint 零告警 / cargo release 零错误
+- **跨路径位等**：A2/A3 上线前后 WASM 路径 800 tick 逐位一致（672 单位全字段 + 地形/大气四场/rng/文明/计数全同）——三内核与 v0.98 行为位等得证；JS 路径同理逐位一致（B 组前）。B1 重采样门修复为有意行为变更（鱼群游走节律 + rng 序），双进程确定性各自保持
+- 内核啮合实证：atm 80 步全走 Rust、物理 800 调用 72955 对互推、bail 风暴清零
+- 浏览器实测（agent-browser + VLM）：wasm v3 挂载批内核激活；**渲染便宜时 20× 实跑 18.8×**（285 tps @ 468 单位）；15s 长跑零错误零告警；VLM 画面验收 9/10（地形/单位/UI 完整）
+- 最终剖析：1200 单位（活 805）均 tick **4.68ms → 理论上限 14.1×（基线 6.7×，整体 2.13×）**；2000 单位重载 6.3ms → 10.5×
+
+**遗留池（下期）**
+- pack2 p2hot 0.34 / writeback 0.67（镜像税：热列打包与脏行回写——列级脏位或更深 Rust 化可再省 ~0.5ms）
+- v0.98 时代预存的 WASM↔JS 跨路径单位差异（本轮新代码零引入，已用「同路径对基线」口径绕开；根治需逐 bail 类排查）
+- 中间密度档降采样摩尔纹（v0.97 遗留未动）

@@ -20,6 +20,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod jsmath;
+pub mod kernel;
 pub mod units;
 
 // ---------------- 常量 ----------------
@@ -259,7 +260,29 @@ pub const OFF_TBHP: u32 = 149; // f64 × 16（BUILDING_DEFS hp/kind 索引）
 pub const OFF_GUNBM: u32 = 150; // u32 × 4（物品 gun 位图 128 位）
 pub const OFF_BEAMBM: u32 = 151; // u32 × 4（物品 beam 位图）
 
-pub const N_REGIONS: usize = 154; // 152/153 预留（调试区已移除）
+pub const N_REGIONS: usize = 166; // v0.99：152+ 新增物理/大气内核段（末尾追加，旧偏移不变）
+
+// —— v0.99 A3 物理内核段 ——
+pub const OFF_USEP: u32 = 152; // u8 × MAX_UNITS（可分离标志，hot）
+pub const OFF_URAD: u32 = 153; // f64 × MAX_UNITS（碰撞半径，hot）
+// —— v0.99 A2 大气场内核段 ——
+pub const OFF_ATMCTL: u32 = 154; // f64 × 16 控制块（season/itcz/jet/windPhase/seed/psN/stN/ashOut/aw/ah）
+pub const OFF_ATMPS: u32 = 155; // f64 × 4 × 8 气压系统（x/y/kind/str）
+pub const OFF_ATMST: u32 = 156; // f64 × 3 × 8 风暴（x/y/strength）
+pub const OFF_ATMMOIST: u32 = 157; // f32 × MAX_ATM_CELLS
+pub const OFF_ATMASH: u32 = 158; // f32 × MAX_ATM_CELLS
+pub const OFF_ATMSST: u32 = 159; // f32 × MAX_ATM_CELLS（sstAnom 镜像）
+pub const OFF_ATMFLOOD: u32 = 160; // f32 × MAX_ATM_CELLS（洪水累计）
+pub const OFF_ATMRAIN: u32 = 161; // u8 × MAX_ATM_CELLS（降雨强度出）
+pub const OFF_ATMSCR: u32 = 162; // f32 × MAX_ATM_CELLS（双缓冲草稿）
+pub const OFF_ATMEFF: u32 = 163; // u32 × (MAX_ATM_CELLS + 1)（效果格清单：[0]=count）
+pub const OFF_PHYLIST: u32 = 164; // u32 × (MAX_PHY_LIST + 1)（软分离移动清单：[0]=count/溢出標记）
+// 165 预留
+
+/** 大气格上限（AW×AH = 32×20 = 640；留裕量） */
+pub const MAX_ATM_CELLS: usize = 4096;
+/** 软分离移动清单容量（互推对数远小于单位数；溢出退化全量同步） */
+pub const MAX_PHY_LIST: usize = 8192;
 
 // ---------------- 状态 ----------------
 pub struct State {
@@ -463,7 +486,7 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    2
+    3 // v0.99：新增物理/大气内核段与导出（旧段偏移不变，Stage-1 scan ABI 不变）
 }
 
 #[no_mangle]
@@ -796,6 +819,32 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     place!(OFF_BEAMBM, 4 * 4);
     align8!();
     place!(OFF_TBHP, 16 * 8);
+    // —— v0.99：物理/大气内核段（末尾追加 —— 旧段偏移全部不变，向后兼容） ——
+    place!(OFF_USEP, nu);
+    align8!();
+    place!(OFF_URAD, nu * 8);
+    align8!();
+    place!(OFF_ATMCTL, 16 * 8);
+    align8!();
+    place!(OFF_ATMPS, 8 * 4 * 8);
+    align8!();
+    place!(OFF_ATMST, 8 * 3 * 8);
+    align8!();
+    place!(OFF_ATMMOIST, MAX_ATM_CELLS * 4);
+    align8!();
+    place!(OFF_ATMASH, MAX_ATM_CELLS * 4);
+    align8!();
+    place!(OFF_ATMSST, MAX_ATM_CELLS * 4);
+    align8!();
+    place!(OFF_ATMFLOOD, MAX_ATM_CELLS * 4);
+    align8!();
+    place!(OFF_ATMRAIN, MAX_ATM_CELLS);
+    align8!();
+    place!(OFF_ATMSCR, MAX_ATM_CELLS * 4);
+    align8!();
+    place!(OFF_ATMEFF, (MAX_ATM_CELLS + 1) * 4);
+    align8!();
+    place!(OFF_PHYLIST, (MAX_PHY_LIST + 1) * 4);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1

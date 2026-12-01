@@ -1,0 +1,435 @@
+// ============ kernel.rs — v0.99 性能内核扩展（A2 大气场 + A3 物理软分离） ============
+// A2 wb_atm_step：atmTick 纯场计算段位精确移植（灰烬平流 / 蒸发+平流 / 降雨 / 洪水累计）。
+//    TS 侧每大气步（10 tick）打包 moist/ashF/sst/flood + 气压/风暴表 → 一步 Rust → 拷回 + 效果回放。
+// A3 wb_physics_tick：physicsTick 软分离段位精确移植（桶式两两互推 + 不可通行贴边收缩）。
+//    成员资格 = pack 时网格（= JS 桶：含死行、slot 稳定序）；距离 = tick 后镜像位置（= JS 现位）。
+//
+// 位等铁律：全部中间量 f64、运算顺序与 JS 逐行一致；f32 仅是存储宽度（JS Float32Array 同宽，
+// 读回即晋升 f64 —— 所有「读回」点都必须经 f32 往返）。超越函数走 jsmath（fdlibm 级 0 位差）。
+#![allow(clippy::missing_safety_doc)]
+
+use crate::jsmath::{fd_exp, fd_hypot, js_max, js_min, js_round};
+use crate::*;
+
+// ---------------- 常量（与 types.ts / nature.ts 对齐） ----------------
+const CELL: f64 = 8.0; // 大气格边长（tile）
+const CELL_U: usize = 8;
+// T 枚举（types.ts）
+const TT_DEEP: u8 = 0;
+const TT_WATER: u8 = 1;
+const TT_HILL: u8 = 5;
+const TT_MOUNTAIN: u8 = 6;
+const TT_LAVA: u8 = 8;
+
+// ---------------- ECMA 数值语义 ----------------
+/** ECMA ToInt32（|x|>2^53 时 JS 乘法已先行舍入 —— 上游保持 f64 乘即复现） */
+#[inline]
+fn js_to_int32(x: f64) -> i32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let t = x.trunc();
+    let mut m = t % 4294967296.0;
+    if m < 0.0 {
+        m += 4294967296.0;
+    }
+    if m >= 2147483648.0 {
+        m -= 4294967296.0;
+    }
+    m as i32
+}
+
+/** noise.ts hash2 位精确（注意：第二行乘法是 JS f64 乘 —— 超过 2^53 的舍入必须保留） */
+fn js_hash2(x: f64, y: f64, seed: f64) -> f64 {
+    let mut h = js_to_int32(x * 374761393.0 + y * 668265263.0 + seed * 1442695041.0);
+    let big = (h ^ (((h as u32) >> 13) as i32)) as f64 * 1274126177.0;
+    h = js_to_int32(big);
+    h ^= ((h as u32) >> 16) as i32;
+    ((h as u32) as f64) / 4294967296.0
+}
+
+/** noise.ts valueNoise 位精确 */
+fn js_value_noise(x: f64, y: f64, seed: f64) -> f64 {
+    let xi = x.floor();
+    let yi = y.floor();
+    let xf = x - xi;
+    let yf = y - yi;
+    let v00 = js_hash2(xi, yi, seed);
+    let v10 = js_hash2(xi + 1.0, yi, seed);
+    let v01 = js_hash2(xi, yi + 1.0, seed);
+    let v11 = js_hash2(xi + 1.0, yi + 1.0, seed);
+    let sx = xf * xf * (3.0 - 2.0 * xf);
+    let sy = yf * yf * (3.0 - 2.0 * yf);
+    let l = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    l(l(v00, v10, sx), l(v01, v11, sx), sy)
+}
+
+// ---------------- f32 段访问（大气场） ----------------
+#[inline(always)]
+fn f32_at(id: u32, idx: usize) -> f32 {
+    let off = off_of(id);
+    unsafe {
+        let p = state().arena.as_ptr().add(off + idx * 4) as *const u32;
+        f32::from_bits(p.read_unaligned())
+    }
+}
+#[inline(always)]
+fn set_f32_at(id: u32, idx: usize, v: f32) {
+    let off = off_of(id);
+    unsafe {
+        let p = state().arena.as_mut_ptr().add(off + idx * 4) as *mut u32;
+        p.write_unaligned(v.to_bits());
+    }
+}
+
+// ---------------- A2：大气场内核 ----------------
+struct WindCtx {
+    aw: usize,
+    ah: usize,
+    itcz: f64,
+    jet: f64,
+    wind_phase: f64,
+    seed: f64,
+    ps_n: usize,
+    st_n: usize,
+}
+
+/** nature.ts windAt 位精确（三环纬向风 + 双急流 + 湍流 + 气压旋涡 + 风暴环流） */
+fn wind_at(c: &WindCtx, cx: usize, cy: usize) -> (f64, f64) {
+    let lat = cy as f64 / (c.ah as f64 - 1.0);
+    let lat_a = (lat - c.itcz).abs() * 2.0;
+    let mut u = if lat_a < 0.32 {
+        -0.55 + lat_a * 0.9
+    } else if lat_a < 0.72 {
+        0.75 - (lat_a - 0.32) * 0.35
+    } else {
+        -0.45 + (lat_a - 0.72) * 1.6
+    };
+    let d1 = lat_a - 0.38;
+    let g1 = fd_exp(-(d1 * d1) / 0.005);
+    let d2 = lat_a - 0.62;
+    let g2 = fd_exp(-(d2 * d2) / 0.0098);
+    u += (g1 * 0.55 + g2 * 0.95) * c.jet;
+    let n = js_value_noise(cx as f64 / 6.0 + c.wind_phase, cy as f64 / 6.0 - c.wind_phase * 0.6, c.seed + 313.0) - 0.5;
+    let n2 = js_value_noise(cx as f64 / 9.0 - c.wind_phase * 0.7, cy as f64 / 9.0 + c.wind_phase * 0.4, c.seed + 727.0) - 0.5;
+    u += n * 0.5;
+    let mut v = n2 * 0.35;
+    for k in 0..c.ps_n {
+        let px = f64_at(OFF_ATMPS, k * 4);
+        let py = f64_at(OFF_ATMPS, k * 4 + 1);
+        let kind = f64_at(OFF_ATMPS, k * 4 + 2);
+        let str_ = f64_at(OFF_ATMPS, k * 4 + 3);
+        let dx = cx as f64 - px / CELL;
+        let dy = cy as f64 - py / CELL;
+        let d = fd_hypot(dx, dy);
+        if d < 7.0 && d > 0.3 {
+            let nh = if lat < 0.5 { 1.0 } else { -1.0 };
+            let sw = (str_ * 1.35) / (d * 0.8 + 1.0);
+            let sgn = if kind == 0.0 { 1.0 } else { -1.0 };
+            u += (-dy / d) * nh * sw * sgn + (dx / d) * sw * (if kind == 0.0 { -0.22 } else { 0.16 });
+            v += (dx / d) * nh * sw * sgn + (dy / d) * sw * (if kind == 0.0 { -0.22 } else { 0.16 });
+        }
+    }
+    for k in 0..c.st_n {
+        let sx = f64_at(OFF_ATMST, k * 3) / CELL;
+        let sy = f64_at(OFF_ATMST, k * 3 + 1) / CELL;
+        let str_ = f64_at(OFF_ATMST, k * 3 + 2);
+        let dx = cx as f64 - sx;
+        let dy = cy as f64 - sy;
+        let d = fd_hypot(dx, dy);
+        if d < 5.0 && d > 0.4 {
+            let pull = (str_ * 1.6) / (d * d + 1.0) * 0.8;
+            u += (-dy / d) * pull;
+            v += (dx / d) * pull;
+        }
+    }
+    (u, v)
+}
+
+/** nature.ts cellStats 位精确（水域占比 / 平均海拔）—— 直读镜像地形网格 */
+fn cell_stats(w: usize, h: usize, cx: usize, cy: usize) -> (f64, f64) {
+    let mut water: i64 = 0;
+    let mut elev: i64 = 0;
+    let x0 = cx * CELL_U;
+    let y0 = cy * CELL_U;
+    let mut y = y0;
+    while y < y0 + CELL_U && y < h {
+        let mut x = x0;
+        while x < x0 + CELL_U && x < w {
+            let t = u8_at(OFF_TERR, y * w + x);
+            if t == TT_DEEP || t == TT_WATER {
+                water += 1;
+            } else if t == TT_MOUNTAIN {
+                elev += 3;
+            } else if t == TT_HILL {
+                elev += 2;
+            } else if t == TT_LAVA {
+                elev += 3;
+            } else {
+                elev += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let n = (CELL_U * CELL_U) as f64;
+    (water as f64 / n, elev as f64 / n)
+}
+
+/// 大气场一步（每 10 tick 一次）。ctl/psys/storms/moist/ash/sst/flood 由 TS 预先打包；
+/// 地形读镜像 OFF_TERR（WBB 活跃时本 tick pack2 已刷新；仅大气内核模式由 TS 自行灌入）。
+/// 返回效果格数（OFF_ATMEFF[0]=count，[1..]=格下标升序 —— TS 按原顺序回放 rng 门控效果）。
+#[no_mangle]
+pub extern "C" fn wb_atm_step() -> u32 {
+    let aw = f64_at(OFF_ATMCTL, 8) as usize;
+    let ah = f64_at(OFF_ATMCTL, 9) as usize;
+    if aw == 0 || ah == 0 || aw * ah > MAX_ATM_CELLS {
+        return u32::MAX;
+    }
+    let st = state();
+    let w = st.bw as usize * 4;
+    let h = st.bh as usize * 4;
+    let n = aw * ah;
+    let c = WindCtx {
+        aw,
+        ah,
+        itcz: f64_at(OFF_ATMCTL, 1),
+        jet: f64_at(OFF_ATMCTL, 2),
+        wind_phase: f64_at(OFF_ATMCTL, 3),
+        seed: f64_at(OFF_ATMCTL, 4),
+        ps_n: f64_at(OFF_ATMCTL, 5) as usize,
+        st_n: f64_at(OFF_ATMCTL, 6) as usize,
+    };
+    let season = f64_at(OFF_ATMCTL, 0);
+
+    // —— 灰烬平流（半拉格朗日上风取样 + 湍流扩散 + 干沉降）——
+    let mut sum = 0f64;
+    for cy in 0..ah {
+        for cx in 0..aw {
+            let i = cy * aw + cx;
+            let (u, v) = wind_at(&c, cx, cy);
+            let sx = js_min((aw - 1) as f64, js_max(0.0, js_round(cx as f64 - u * 1.6))) as usize;
+            let sy = js_min((ah - 1) as f64, js_max(0.0, js_round(cy as f64 - v * 1.6))) as usize;
+            let mut a = f32_at(OFF_ATMASH, i) as f64 * 0.9 + f32_at(OFF_ATMASH, sy * aw + sx) as f64 * 0.1;
+            a = js_max(0.0, a * 0.996 - 0.00028);
+            set_f32_at(OFF_ATMSCR, i, js_min(1.0, a) as f32);
+            sum += f32_at(OFF_ATMSCR, i) as f64; // JS：sum += nextA[i]（f32 读回）
+        }
+    }
+    for i in 0..n {
+        set_f32_at(OFF_ATMASH, i, f32_at(OFF_ATMSCR, i));
+    }
+    set_f64_at(OFF_ATMCTL, 7, sum / n as f64); // 全局平均灰烬（tint/滤镜/火山冬判定）
+
+    // —— 蒸发 + 平流（半拉格朗日）——
+    for cy in 0..ah {
+        for cx in 0..aw {
+            let i = cy * aw + cx;
+            let (u, v) = wind_at(&c, cx, cy);
+            let (water_frac, _) = cell_stats(w, h, cx, cy);
+            let mut m = f32_at(OFF_ATMMOIST, i) as f64;
+            if water_frac > 0.5 {
+                let lat_a = (cy as f64 / (ah as f64 - 1.0) - c.itcz).abs() * 2.0;
+                let mut evap = (if season == 1.0 { 0.028 } else if season == 3.0 { 0.012 } else { 0.02 })
+                    * (1.0
+                        + (if lat_a > 0.28 && lat_a < 0.4 { 0.3 } else { 0.0 })
+                        + (if lat_a < 0.08 { 0.25 } else { 0.0 }));
+                if f32_at(OFF_ATMSST, i) > 0.0 {
+                    evap *= 1.15; // 暖流海面蒸发加成
+                }
+                m = js_min(1.0, m + evap);
+            }
+            let sx = js_min((aw - 1) as f64, js_max(0.0, js_round(cx as f64 - u * 1.6))) as usize;
+            let sy = js_min((ah - 1) as f64, js_max(0.0, js_round(cy as f64 - v * 1.6))) as usize;
+            m = m * 0.82 + f32_at(OFF_ATMMOIST, sy * aw + sx) as f64 * 0.18;
+            set_f32_at(OFF_ATMSCR, i, m as f32);
+        }
+    }
+    for i in 0..n {
+        set_f32_at(OFF_ATMMOIST, i, f32_at(OFF_ATMSCR, i));
+    }
+
+    // —— 降雨（地形抬升 / ITCZ 深对流 / 气压调制）——
+    for i in 0..n {
+        set_u8_at(OFF_ATMRAIN, i, 0);
+    }
+    for cy in 0..ah {
+        for cx in 0..aw {
+            let i = cy * aw + cx;
+            let (water_frac, elev) = cell_stats(w, h, cx, cy);
+            if water_frac > 0.5 || f32_at(OFF_ATMMOIST, i) as f64 <= 0.55 {
+                continue;
+            }
+            let (u, v) = wind_at(&c, cx, cy);
+            let nx = js_min((aw - 1) as f64, js_max(0.0, cx as f64 + if u > 0.0 { 1.0 } else { -1.0 })) as usize;
+            let ny = js_min((ah - 1) as f64, js_max(0.0, cy as f64 + if v > 0.15 { 1.0 } else if v < -0.15 { -1.0 } else { 0.0 })) as usize;
+            let (_, elev_n) = cell_stats(w, h, nx, ny);
+            let orographic = if elev_n > elev + 0.5 {
+                1.7
+            } else if elev_n < elev - 0.5 {
+                0.55
+            } else {
+                1.0
+            };
+            let mut rain = (f32_at(OFF_ATMMOIST, i) as f64 - 0.55) * 0.5 * orographic;
+            if season == 3.0 {
+                rain *= 0.7; // 冬季干燥大陆气团
+            }
+            if (cy as f64 / (ah as f64 - 1.0) - c.itcz).abs() < 0.07 {
+                rain += 0.045 + f32_at(OFF_ATMMOIST, i) as f64 * 0.05; // ITCZ 深对流带
+            }
+            for k in 0..c.ps_n {
+                let px = f64_at(OFF_ATMPS, k * 4);
+                let py = f64_at(OFF_ATMPS, k * 4 + 1);
+                let kind = f64_at(OFF_ATMPS, k * 4 + 2);
+                let str_ = f64_at(OFF_ATMPS, k * 4 + 3);
+                if (cx as f64 - px / CELL).abs() < 4.0 && (cy as f64 - py / CELL).abs() < 4.0 {
+                    let d = fd_hypot(cx as f64 - px / CELL, cy as f64 - py / CELL);
+                    if d < 4.0 {
+                        rain *= if kind == 0.0 {
+                            1.0 + str_ * (1.0 - d / 4.0) * 0.9
+                        } else {
+                            1.0 - str_ * (1.0 - d / 4.0) * 0.55
+                        };
+                    }
+                }
+            }
+            if rain > 0.0 {
+                set_f32_at(OFF_ATMMOIST, i, (f32_at(OFF_ATMMOIST, i) as f64 - rain * 0.6) as f32);
+                set_u8_at(OFF_ATMRAIN, i, js_min(255.0, js_round(rain * 420.0)) as u8);
+            }
+        }
+    }
+
+    // —— 洪水累计 + 效果格清单（r≥45 升序；r<45 衰减）——
+    // 注：>1 触顶清零 + natureFlood 由 TS 效果回放按原序执行（保持 rng 消费序）。
+    let mut eff_n = 0usize;
+    for i in 0..n {
+        let r = u8_at(OFF_ATMRAIN, i);
+        if r < 45 {
+            set_f32_at(OFF_ATMFLOOD, i, js_max(0.0, f32_at(OFF_ATMFLOOD, i) as f64 - 0.03) as f32);
+            continue;
+        }
+        set_u32_at(OFF_ATMEFF, 1 + eff_n, i as u32);
+        eff_n += 1;
+        set_f32_at(OFF_ATMFLOOD, i, (f32_at(OFF_ATMFLOOD, i) as f64 + (r as f64 - 60.0) / 4200.0) as f32);
+    }
+    set_u32_at(OFF_ATMEFF, 0, eff_n as u32);
+    eff_n as u32
+}
+
+// ---------------- A3：物理软分离内核 ----------------
+/** 位移落地（nudgeUnit 位精确）：不可通行处贴边收缩（先 x 后 y），四面皆阻不动 */
+fn phys_nudge(s: usize, dx: f64, dy: f64, w: usize, h: usize) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let ux = f64_at(OFF_UX, s);
+    let uy = f64_at(OFF_UY, s);
+    let nx = js_max(0.5, js_min(w as f64 - 0.5, ux + dx));
+    let ny = js_max(0.5, js_min(h as f64 - 0.5, uy + dy));
+    let ti = (ny.floor() as usize) * w + (nx.floor() as usize);
+    let tt = u8_at(OFF_TERR, ti);
+    // separable 已排除飞行/水生 → 陆行不可推入山/岩浆/水/深水
+    if tt == TT_MOUNTAIN || tt == TT_LAVA || tt == TT_WATER || tt == TT_DEEP {
+        let tix = (uy.floor() as usize) * w + (nx.floor() as usize);
+        let ttx = u8_at(OFF_TERR, tix);
+        if ttx != TT_MOUNTAIN && ttx != TT_LAVA && ttx != TT_WATER && ttx != TT_DEEP {
+            set_f64_at(OFF_UX, s, nx);
+            return;
+        }
+        let tiy = (ny.floor() as usize) * w + (ux.floor() as usize);
+        let tty = u8_at(OFF_TERR, tiy);
+        if tty != TT_MOUNTAIN && tty != TT_LAVA && tty != TT_WATER && tty != TT_DEEP {
+            set_f64_at(OFF_UY, s, ny);
+            return;
+        }
+        return; // 四面皆阻：不推（贴墙挤压感）
+    }
+    set_f64_at(OFF_UX, s, nx);
+    set_f64_at(OFF_UY, s, ny);
+}
+
+/// 软分离一步（每 tick，unitsTickCore 之后）。成员 = pack 时网格（含死行、slot 稳定序 —— 与
+/// JS 桶完全同构成）；距离 = 镜像现位（= JS 现位）。互推落点写回镜像 + 记入移动清单
+/// （OFF_PHYLIST[0]=count；TS 按清单把 x/y 拷回 JS 单位）。返回互推对数。
+#[no_mangle]
+pub extern "C" fn wb_physics_tick() -> u32 {
+    let st = state();
+    let bw = st.bw as usize;
+    let bh = st.bh as usize;
+    let w = bw * 4;
+    let h = bh * 4;
+    let cells = bw * bh;
+    let cap_list = MAX_PHY_LIST;
+    let mut moved = 0u32;
+    let mut pairs = 0u32;
+    for ci in 0..cells {
+        let s0 = u32_at(OFF_CELL_START, ci) as usize;
+        let s1 = u32_at(OFF_CELL_START, ci + 1) as usize;
+        let cn = s1 - s0;
+        if cn < 2 {
+            continue;
+        }
+        let cap = if cn < 24 { cn } else { 24 };
+        // 可分离 = USEP（pack 时快照：飞行/水生/船/商队/抓取/掷出/睡眠/军团）+ UDEAD（批内死亡即时值 ——
+        // 与 JS separable 的 u.dead 现查同口径）
+        let sep = |s: usize| -> bool { u8_at(OFF_USEP, s) != 0 && u8_at(OFF_UDEAD, s) == 0 };
+        for ai in 0..cap {
+            let ua = u32_at(OFF_CELL_ITEMS, s0 + ai) as usize;
+            if !sep(ua) {
+                continue;
+            }
+            for bi in (ai + 1)..cap {
+                let ub = u32_at(OFF_CELL_ITEMS, s0 + bi) as usize;
+                if !sep(ub) {
+                    continue;
+                }
+                let ra = f64_at(OFF_URAD, ua);
+                let rb = f64_at(OFF_URAD, ub);
+                let min_d = ra + rb;
+                let mut dx = f64_at(OFF_UX, ub) - f64_at(OFF_UX, ua);
+                let mut dy = f64_at(OFF_UY, ub) - f64_at(OFF_UY, ua);
+                let d2 = dx * dx + dy * dy;
+                if d2 >= min_d * min_d || d2 < 1e-6 {
+                    continue;
+                }
+                let d = d2.sqrt();
+                let overlap = (min_d - d) * 0.32; // 软推：每次只推开重叠量的 1/3
+                dx /= d;
+                dy /= d;
+                let ha = {
+                    let v = f64_at(OFF_UMAXHP, ua);
+                    if v.is_finite() {
+                        v
+                    } else {
+                        40.0
+                    }
+                };
+                let hb = {
+                    let v = f64_at(OFF_UMAXHP, ub);
+                    if v.is_finite() {
+                        v
+                    } else {
+                        40.0
+                    }
+                };
+                let wa = hb / (ha + hb); // 质量加权：重者少动
+                phys_nudge(ua, -dx * overlap * wa, -dy * overlap * wa, w, h);
+                phys_nudge(ub, dx * overlap * (1.0 - wa), dy * overlap * (1.0 - wa), w, h);
+                pairs += 1;
+                if (moved as usize) < cap_list {
+                    set_u32_at(OFF_PHYLIST, 1 + moved as usize, ua as u32);
+                    moved += 1;
+                }
+                if (moved as usize) < cap_list {
+                    set_u32_at(OFF_PHYLIST, 1 + moved as usize, ub as u32);
+                    moved += 1;
+                }
+            }
+        }
+    }
+    // 溢出标记（cap 打满 → TS 全量位置同步兜底；常态远达不到）
+    set_u32_at(OFF_PHYLIST, 0, if (moved as usize) >= cap_list { u32::MAX } else { moved });
+    pairs
+}

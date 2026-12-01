@@ -12,6 +12,7 @@ import { W, H } from './constants';
 import { T, R } from './types';
 import { mulberry32, valueNoise } from './noise';
 import { ep } from './engineParams';
+import { WBB } from '@/lib/wasm/wbspatial';
 
 /** 大气粗网格：8 tile 一格（32×20）——平流/风场/云在此粒度演化 */
 export const AW = Math.floor(W / 8);
@@ -433,7 +434,151 @@ export class NatureSystem {
     const n = CELL * CELL;
     return { waterFrac: water / n, elev: elev / n };
   }
+  /** 【v0.99 A2】大气步入口：Rust 场内核（位精确移植）优先，JS 原路径兜底。
+   *  场计算（灰烬/蒸发/平流/降雨/洪水累计）在内核一步完成；rng 门控效果（灭火探针/复苏/洪水/
+   *  雷暴）由效果清单按格下标升序回放 —— 与 JS 原路径的 rng 消费序逐位一致。 */
   atmTick() {
+    if (WBB.atmReady(this.eng)) this.atmTickKernel();
+    else this.atmTickJS();
+  }
+
+  private atmTickKernel() {
+    const eng = this.eng;
+    if (!eng.laws.atmosphere) {
+      this.prevRain.fill(0); // 大气关停期间清空快照：重启后首拍不得用残留旧雨情误判「骤停出彩虹」
+      return;
+    }
+    if (this.boltCool > 0) this.boltCool -= 10;
+    if (this.rainbowCool > 0) this.rainbowCool -= 10;
+    if (this.meteorCool > 0) this.meteorCool -= 10;
+    this.windPhase += 0.012;
+    const s = this.season;
+    this.pressureTick(); // rng 驱动的气压生命周期（TS 原路径）
+    const ws = eng.worldsim;
+    const n = AW * AH;
+    WBB.atmPack(eng, {
+      season: s, itcz: this.itczLat, jet: this.jetMul(), windPhase: this.windPhase, seed: this.seed,
+      ps: this.pSystems, storms: this.storms,
+      moist: this.moist, ash: this.ashF, sst: ws ? ws.sstAnom : null, flood: this.floodAcc,
+      aw: AW, ah: AH,
+    });
+    const effN = WBB.atmStep();
+    if (effN < 0 || effN > n) {
+      this.atmTickJS(); // 内核异常 → JS 兜底（本步全量原路径）
+      return;
+    }
+    this.ash = WBB.atmSync({ moist: this.moist, ash: this.ashF, flood: this.floodAcc, rain: this.rainCell, n });
+    // —— 效果回放（rng 门控序 = JS 原路径第 4 循环的 r≥45 段 —— r<45 段无 rng 且已在内核完成） ——
+    const winterBolt = s === 3; // 冬季降水为雪：雷暴即「雷打雪」罕见景观
+    for (let k = 0; k < effN; k++) {
+      const i = WBB.atmEffCell(k);
+      const cx = i % AW;
+      const cy = (i / AW) | 0;
+      const r = this.rainCell[i];
+      // 灭火：雨区内火焰
+      if (r > 70) {
+        const x0 = cx * CELL;
+        const y0 = cy * CELL;
+        for (let q = 0; q < 6; q++) {
+          const fi = eng.rainFireProbe(x0, y0);
+          if (fi < 0) break;
+        }
+      }
+      // 复苏：焦土提前返青（regrow 计时 -60 tick）
+      if (eng.rng() < 0.3 && r > 80) eng.rainRegrow(cx * CELL, cy * CELL);
+      // 洪水触顶清零（累计已在内核；>1 判定读回同步值）
+      if (this.floodAcc[i] > 1 && eng.laws.naturalDisasters) {
+        this.floodAcc[i] = 0;
+        eng.natureFlood(cx * CELL + 4, cy * CELL + 4);
+      }
+      // 雷暴：强对流暴雨云（r≥190）中的自然闪电
+      if (r >= 190 && this.boltCool <= 0 && eng.laws.naturalDisasters && eng.rng() < (winterBolt ? 0.012 : 0.05)) {
+        this.boltCool = winterBolt ? 600 + Math.floor(eng.rng() * 600) : 180 + Math.floor(eng.rng() * 240);
+        this.lightningN++;
+        eng.natureLightning(cx * CELL + 4, cy * CELL + 4);
+        if (winterBolt) {
+          if (!this.tSnowChronDone) {
+            this.tSnowChronDone = true;
+            eng.toast('雷打雪——暴雪云中惊雷乍响，冬雷震震', 'danger');
+            eng.addEvent('geo', '雷打雪：罕见的冬季雷暴在暴雪云中炸响，冬雷震震（雷击对暴露的单位有危险）', { x: cx * CELL + 4, y: cy * CELL + 4 });
+          }
+        } else if (!this.boltChronDone) {
+          this.boltChronDone = true;
+          eng.toast('雷暴降临——暴雨云中电光乍裂，惊雷滚过大地', 'danger');
+          eng.addEvent('geo', '雷暴降临：强对流暴雨中的闪电开始叩击大地（雷击对暴露的单位有危险）', { x: cx * CELL + 4, y: cy * CELL + 4 });
+        }
+      }
+    }
+    this.atmSkyTick(s); // 彩虹 / 流星（rng 序与 JS 原路径一致）
+    this.prevRain.set(this.rainCell);
+  }
+
+  /** 彩虹 / 月虹 / 流星（两路径共用尾部 —— rng 消费序与原实现一致） */
+  private atmSkyTick(_s: number) {
+    const eng = this.eng;
+    if (this.rainbowTTL > 0) {
+      this.rainbowTTL -= 10;
+    } else if (this.rainbowCool <= 0) {
+      const dp = eng.dayPhase();
+      const day = dp < 0.42;
+      const deepNight = dp > 0.54 && dp < 0.86;
+      if (day || deepNight) {
+        const moon = deepNight; // 月虹：深夜骤停暴雨的罕见变体
+        for (let i = 0; i < AW * AH; i++) {
+          if (this.prevRain[i] >= 120 && this.rainCell[i] === 0 && eng.rng() < (moon ? 0.008 : 0.02)) {
+            this.rainbowTTL = 2400;
+            this.rainbowCool = 5400; // 谢幕后 50s 间隔
+            this.rainbowMoon = moon;
+            this.rainbowX = (i % AW) * CELL + CELL / 2;
+            this.rainbowY = ((i / AW) | 0) * CELL + CELL / 2;
+            if (moon) {
+              if (!this.moonChronDone) {
+                this.moonChronDone = true;
+                eng.toast('月虹——雨歇的夜空挂起一道苍白的虹', 'good');
+                eng.addEvent('geo', '月虹：骤歇的暴雨在月色里留下一道苍白的虹，如梦似幻');
+              }
+            } else if (!this.rainbowChronDone) {
+              this.rainbowChronDone = true;
+              eng.toast('雨过天青——一道彩虹横跨天际', 'good');
+              eng.addEvent('geo', '雨过天青：骤歇的暴雨在天幕留下一道彩虹');
+            }
+            break;
+          }
+        }
+      }
+    }
+    // —— 晴夜流星 ——
+    if (this.meteorTTL > 0) {
+      this.meteorTTL -= 10;
+    } else if (this.meteorCool <= 0) {
+      const p = eng.dayPhase();
+      if (p > 0.54 && p < 0.86) {
+        let rainy = false;
+        for (let i = 0; i < AW * AH; i += 4) {
+          if (this.rainCell[i] > 15) { rainy = true; break; }
+        }
+        if (!rainy && eng.rng() < 0.045) {
+          this.meteorCool = 600 + Math.floor(eng.rng() * 900);
+          this.meteorTTL = 60;
+          const ang = 0.32 + eng.rng() * 0.6;
+          const dir = eng.rng() < 0.5 ? -1 : 1;
+          this.meteorDx = Math.cos(ang) * dir;
+          this.meteorDy = Math.sin(ang);
+          this.meteorX = Math.min(W - 24, Math.max(24, eng.cam.x + (eng.rng() - 0.5) * 180));
+          this.meteorY = Math.min(H - 56, Math.max(14, eng.cam.y - 44 + (eng.rng() - 0.5) * 70));
+          this.meteorsN++;
+          if (!this.meteorChronDone) {
+            this.meteorChronDone = true;
+            eng.toast('星陨——一颗流星划过夜空', 'good');
+            eng.addEvent('geo', '星陨：晴朗的深夜里一颗流星倏然划过天幕，转瞬即逝');
+          }
+        }
+      }
+    }
+  }
+
+  /** JS 原路径（原 atmTick 全量 —— 内核不可用/异常时兑底；位等参考实现） */
+  private atmTickJS() {
     const eng = this.eng;
     if (!eng.laws.atmosphere) {
       this.prevRain.fill(0); // 大气关停期间清空快照：重启后首拍不得用残留旧雨情误判「骤停出彩虹」
@@ -566,74 +711,8 @@ export class NatureSystem {
         }
       }
     }
-    // —— 雨后彩虹/月虹：上一拍的大雨（≥120）本拍骤停 + 概率门 → 天幕挂一道渐隐虹；
-    //    昼夜分化（与雷暴/雷打雪同款同构件分叉）：白昼骤停 → 七色彩虹（p 0.02）；
-    //    深夜骤停（0.54-0.86，月光足够亮）→ 苍白月虹（p 0.008，更罕见——真实月虹极罕）；
-    //    黄昏/破晓窗口不触发（昼夜过渡带虹不可辨）；全场至多一道（rainbowTTL 期间不再触发）
-    //    + 谢幕节流（rainbowCool：90s 内不出第二道，昼虹/月虹共享）；prevRain 快照供下一拍对比 ——
-    if (this.rainbowTTL > 0) {
-      this.rainbowTTL -= 10;
-    } else if (this.rainbowCool <= 0) {
-      const dp = eng.dayPhase();
-      const day = dp < 0.42;
-      const deepNight = dp > 0.54 && dp < 0.86;
-      if (day || deepNight) {
-        const moon = deepNight; // 月虹：深夜骤停暴雨的罕见变体
-        for (let i = 0; i < AW * AH; i++) {
-          if (this.prevRain[i] >= 120 && this.rainCell[i] === 0 && eng.rng() < (moon ? 0.008 : 0.02)) {
-            this.rainbowTTL = 2400;
-            this.rainbowCool = 5400; // 谢幕后 50s 间隔（TTL 40s + 50s = 90s 一道上限）
-            this.rainbowMoon = moon;
-            this.rainbowX = (i % AW) * CELL + CELL / 2;
-            this.rainbowY = ((i / AW) | 0) * CELL + CELL / 2;
-            if (moon) {
-              if (!this.moonChronDone) {
-                this.moonChronDone = true;
-                eng.toast('月虹——雨歇的夜空挂起一道苍白的虹', 'good');
-                eng.addEvent('geo', '月虹：骤歇的暴雨在月色里留下一道苍白的虹，如梦似幻');
-              }
-            } else if (!this.rainbowChronDone) {
-              this.rainbowChronDone = true;
-              eng.toast('雨过天青——一道彩虹横跨天际', 'good');
-              eng.addEvent('geo', '雨过天青：骤歇的暴雨在天幕留下一道彩虹');
-            }
-            break;
-          }
-        }
-      }
-    }
-    // —— 晴夜流星：夜色深沉（0.54-0.86 深夜档）× 万里无云（任一格有降水即遮星）×
-    //    概率门 × 间隔冷却（60-150s）→ 一道白金色流星划过天幕；首见播报「星陨」。
-    //    天幕家族的天文象限：极光=冬夜常驻 / 神光=夏日白昼 / 彩虹=雨后白昼 / 流星=深夜稀客
-    //    ——稀有、短暂（约 1s 划过）、可遇不可求 ——
-    if (this.meteorTTL > 0) {
-      this.meteorTTL -= 10;
-    } else if (this.meteorCool <= 0) {
-      const p = eng.dayPhase();
-      if (p > 0.54 && p < 0.86) {
-        let rainy = false;
-        for (let i = 0; i < AW * AH; i += 4) {
-          if (this.rainCell[i] > 15) { rainy = true; break; }
-        }
-        if (!rainy && eng.rng() < 0.045) {
-          this.meteorCool = 600 + Math.floor(eng.rng() * 900); // 60-150s 后才可能有下一道
-          this.meteorTTL = 60; // 划过约 1s（tick 驱动 6 段步进：像素定格动画语感，speed=0 冻结）
-          const ang = 0.32 + eng.rng() * 0.6; // 俯角 18°-53° 斜落
-          const dir = eng.rng() < 0.5 ? -1 : 1;
-          this.meteorDx = Math.cos(ang) * dir;
-          this.meteorDy = Math.sin(ang);
-          // 锚定观测者：相机邻域随机（天象在头顶——走到哪都能撞见；落在视口外则自然错过）
-          this.meteorX = Math.min(W - 24, Math.max(24, eng.cam.x + (eng.rng() - 0.5) * 180));
-          this.meteorY = Math.min(H - 56, Math.max(14, eng.cam.y - 44 + (eng.rng() - 0.5) * 70));
-          this.meteorsN++;
-          if (!this.meteorChronDone) {
-            this.meteorChronDone = true;
-            eng.toast('星陨——一颗流星划过夜空', 'good');
-            eng.addEvent('geo', '星陨：晴朗的深夜里一颗流星倏然划过天幕，转瞬即逝');
-          }
-        }
-      }
-    }
+    // 【v0.99 A2】彩虹/流星抽为共用尾部 atmSkyTick（与内核路径同一实现 —— rng 消费序不变）
+    this.atmSkyTick(s);
     this.prevRain.set(this.rainCell);
   }
 
