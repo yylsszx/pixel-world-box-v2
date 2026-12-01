@@ -9,6 +9,7 @@ import type { Building } from '../types'
 import { BUILD_KINDS } from '../types'
 import { C, hexOf, ROOF, WALL, deepen, lighten, css } from './palette'
 import { bakeGrid, type Grid, type GridPalette } from './grid'
+import { getBuildingSprite } from './apollo/sprite'
 
 // ---------------------------------------------------------------------------
 // —— CharArt：字母画布（THB Art 的字符版；set/rect/hline/vline/dots/stamp） ——
@@ -1188,6 +1189,24 @@ export function drawArtBuilding(
   opts: ArtBuildingOpts,
 ): void {
   const { tier, hpRatio, fc, night } = opts
+  // —— #96 时代深化：高阶住宅（3 哥特庄园 / 4 公寓楼 / 5 摩天楼）切 Apollo 全库宅邸 ——
+  //    坐标系与下方同源（scale 0.25 → 8px/格；居中×底边贴地）；夜窗点亮/冬季雪顶内置。
+  if (b.kind === B.HOUSE && tier >= 3) {
+    const kind = tier >= 5 ? 'Skyscraper' : tier === 4 ? 'Apartment' : 'Manor'
+    const cv = getBuildingSprite(kind, tier >= 5 ? 5 : tier === 4 ? 5 : 5, 5, b.i & 7, night ? 2 : 0, 1, 4)
+    if (cv) {
+      wc.save()
+      wc.scale(0.25, 0.25)
+      try {
+        const cx = b.x * 8 + 4
+        const base = b.y * 8 + 8
+        wc.drawImage(cv, cx - (cv.width >> 1), base - cv.height + 4)
+      } finally {
+        wc.restore()
+      }
+      return
+    }
+  }
   const isWonder = STAGE_PAINTERS[b.kind] !== undefined
   const stage: 0 | 1 | 2 = hpRatio < 0.34 ? 0 : hpRatio < 1 ? 1 : 2
   const lit = night && (b.kind !== B.HOUSE || opts.bedN > 0)

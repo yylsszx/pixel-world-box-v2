@@ -21,6 +21,10 @@ const raceIcon: Record<string, string> = {
   // 契约新增动物种族（像素图标已入 ICONS 表）：单位头像不再误回退 human
   chicken: 'chicken', pig: 'pig', rabbit: 'rabbit', fox: 'fox',
   fish: 'fish', crab: 'crab', turtle: 'turtle', shark: 'shark',
+  cow: 'cow', cat: 'cat', duck: 'duck', crocodile: 'crocodile', monkey: 'monkey',
+  goat: 'goat', elephant: 'elephant', lion: 'lion', zebra: 'zebra', polar_bear: 'polar_bear',
+  kangaroo: 'kangaroo', owl: 'owl', bee: 'bee', frog: 'frog', whale: 'whale',
+  alien: 'alien', ufo: 'ufo',
 };
 
 interface UnitInfo {

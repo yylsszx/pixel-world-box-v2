@@ -27,6 +27,17 @@
     瓦垄正坡顶、gable 山墙、wall 受光墙、雉堞、窗/门/烟囱印模）—— 移植为
     CharArt 字符画布套件（`src/lib/game/art/structures.ts`），20 种建筑画家
     为本仓库按同一规范新绘。
+  - `pixel-art/` 全建筑库 1:1 移植（v1.1.0 #96）：`art.ts`（像素画布）/ 
+    `buildings/`（homes/homes-early/trades/civic/faith/towers/industry/farm/
+    landmarks/modern/props/wear/house-forms/shapes 共 16 文件，~178 种建筑
+    画作）—— 落地为 `src/lib/game/art/apollo/`（营造图鉴 + 时代演化宅邸 +
+    文明街饰），`building-painters/{kit,sprite,shadow}.ts` 的烘焙缓存与落影
+    几何移植为 `apollo/sprite.ts`；`building-draw/footprint-table.ts` 的脚印
+    表移植为 `apollo/footprints.ts`；`buildings/index.ts` 的 DRAWN/FLAT 注册
+    表原样保留于 `apollo/buildings/index.ts`。
+  - `pixel-fauna.ts` 的 17 种动物网格 1:1 移植（v1.1.0 #96：牛/猫/鸭/鳄/猴/
+    山羊/象/狮/斑马/北极熊/袋鼠/猫头鹰/蜜蜂/青蛙/鲸/外星人/飞碟，含共享
+    字母调色板）—— `src/lib/game/art/apollo-fauna.ts`。
   - `art-palette.ts` 的地形色（OCEAN 六梯 / GRASS / SAND / ROCK / SNOW /
     BIOME_TONES）—— 用于地形基色调色（`src/lib/game/constants.ts`）。
 

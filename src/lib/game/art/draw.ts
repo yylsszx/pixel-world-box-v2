@@ -21,6 +21,10 @@ import {
   SHARK, SHARK_PAL, EAGLE_A, EAGLE_B, EAGLE_PAL,
 } from './fauna'
 import {
+  APOLLO_FAUNA_PAL, COW, CAT, DUCK, CROCODILE, MONKEY, GOAT, ELEPHANT, LION, ZEBRA,
+  POLAR_BEAR, KANGAROO, OWL, BEE, FROG, WHALE, ALIEN, UFO,
+} from './apollo-fauna'
+import {
   DRAGON_A, DRAGON_B, DRAGON_PAL, DEMON_A, DEMON_B, DEMON_PAL, ANGEL_A, ANGEL_B, ANGEL_PAL,
   PHOENIX_A, PHOENIX_B, PHOENIX_PAL, ENT_A, ENT_B, ENT_PAL, LICH_A, LICH_B, LICH_PAL,
   TROLL_A, TROLL_B, TROLL_PAL, OGRE_A, OGRE_B, OGRE_PAL, KRAKEN_A, KRAKEN_B, KRAKEN_PAL,
@@ -79,6 +83,24 @@ export const SPRITES: Record<string, SpriteDef> = {
   shark: D(SHARK, SHARK_PAL, { hop: 4 }),
   horse: D([HORSE_STAND, HORSE_WALK_A, HORSE_STAND, HORSE_WALK_B], HORSE_PAL, { hop: 2, size: 0.85 }),
   eagle: D([EAGLE_A, EAGLE_B], EAGLE_PAL, { hop: 2, size: 0.9 }),
+  // —— Apollo 动物全库（THB pixel-fauna 1:1：INK 手工描边原样保留 auto=false，网格朝右）——
+  cow: D(COW, APOLLO_FAUNA_PAL, { auto: false }),
+  cat: D(CAT, APOLLO_FAUNA_PAL, { auto: false, hop: 2 }),
+  duck: D(DUCK, APOLLO_FAUNA_PAL, { auto: false, hop: 2 }),
+  crocodile: D(CROCODILE, APOLLO_FAUNA_PAL, { auto: false, hop: 4 }),
+  monkey: D(MONKEY, APOLLO_FAUNA_PAL, { auto: false, hop: 2 }),
+  goat: D(GOAT, APOLLO_FAUNA_PAL, { auto: false }),
+  elephant: D(ELEPHANT, APOLLO_FAUNA_PAL, { auto: false }),
+  lion: D(LION, APOLLO_FAUNA_PAL, { auto: false }),
+  zebra: D(ZEBRA, APOLLO_FAUNA_PAL, { auto: false }),
+  polar_bear: D(POLAR_BEAR, APOLLO_FAUNA_PAL, { auto: false }),
+  kangaroo: D(KANGAROO, APOLLO_FAUNA_PAL, { auto: false, hop: 2 }),
+  owl: D(OWL, APOLLO_FAUNA_PAL, { auto: false, hop: 2 }),
+  bee: D(BEE, APOLLO_FAUNA_PAL, { auto: false, hop: 2 }),
+  frog: D(FROG, APOLLO_FAUNA_PAL, { auto: false, hop: 2 }),
+  whale: D(WHALE, APOLLO_FAUNA_PAL, { auto: false, hop: 4 }),
+  alien: D(ALIEN, APOLLO_FAUNA_PAL, { auto: false, hop: 2 }),
+  ufo: D(UFO, APOLLO_FAUNA_PAL, { auto: false, hop: 3 }),
   bird: D(BIRD, BIRD_PAL),
   goldbird: D(GOLDBIRD, GOLDBIRD_PAL),
   dragon: D([DRAGON_A, DRAGON_B], DRAGON_PAL, { hop: 4 }),

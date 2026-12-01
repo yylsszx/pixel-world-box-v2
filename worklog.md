@@ -3,6 +3,48 @@
 ## 项目概述
 像素级复刻 WorldBox（上帝模拟器）：Next.js 16 + TypeScript + Canvas 像素渲染管线 + 完整文明模拟引擎。
 
+## 2026-12-02 #96（美术工程四期·全面吸收 The Human Box）：Apollo 全建筑库 1:1 移植 + 营造图鉴 + 17 新动物 + 活着的村庄 + 住宅时代演化，升位 v1.1.0
+
+**用户指令**：全面吸收 the human box 的美术资源（很好看），不要漏掉，没有的元素就直接造即可。
+
+**盘点定局（吸收面全景）**：#89-#92 已吸收单位/建筑/树/地形基线（Apollo 色板、44 生物、20 建筑、9 植被、地形调色）。本轮盘点 THB `apps/web/src/game/render` 全目录，锁定三块剩余资产：①pixel-art 全建筑库（~178 画作，16 文件 6400 行——此前只移植了 kit 几何体系）；②pixel-fauna 17 种 PWB 缺失动物；③建筑烘焙缓存链（building-painters：PAD 留白格 + shadowRows 落影 + snowOn/wornOn 风化雪顶）。特效层（battles/festivals/water-fx）经比对 PWB 已有等价系统，不入移植清单。
+
+**交付一：Apollo 全建筑库 1:1 移植（`src/lib/game/art/apollo/`）**
+- 移植脚本 `scripts/port-apollo.sh`：THB pixel-art/{palette,art,to-canvas} + buildings/ 16 文件 + footprint-table → 去 `.ts` 导入后缀逐字节落库；tsc 零错误一次通过（THB 代码本就 strict）
+- `apollo/sprite.ts`：烘焙缓存链移植（PAD=8/PAD_TOP=26/PAD_BOT=4 留白格、shadowRows 底右平涂落影、HOUSE_LIKE 雪顶集、LRU 2400 缓存；缓存键 kind|footprint|variant|night|cond|tier|state|snow|land|roof）
+- `apollo/registry.ts`：178 kind 中文化注册表（民居/商铺/市政/信仰/塔楼/农庄/工业/地标/现代/街饰十类，含 THB kinds-sheet 全部画作名）
+
+**交付二：营造神力（新「营造」页签——「没有的元素就直接造」的兑现面）**
+- 引擎装饰系统：`DecorBuilding{id,kind,x,y,variant,src:'god'|'civ',civ}`；placeDecor（陆地/无占用/700 硬帽校验）+ removeDecorNear（拆除橡皮擦）+ applyTool `build_<Kind>` 分发（count 散布）+ 存档持久化（未知 kind 剔除防跨版本脏档）
+- 渲染：render.ts 深度合成 pass 第 4 类（it.d）——与建筑/单位/树同 y 排序，apollo-draw.ts 镜像 structures 坐标系（层 B ×0.25 → 8px/格，格心居中底边贴地）；夜窗点亮（dayPhase→night 桶）+ 冬季雪顶
+- UI：TOOLS 自动生成 178 件营造工具 + 拆除；十大类 chips（buildCat 入 store）；**工具按钮缩略图 = ApolloIcon 真实精灵**（烘焙 canvas contain 缩放最近邻）——选「宝塔」看到的就是落地后的宝塔；桌面 Super Dock 与移动 DivineDial 双端接入（Landmark 图腾）
+
+**交付三：17 新动物物种（「没有的元素」的模拟层兑现）**
+- 提取脚本 `scripts/port-apollo-fauna.py`：THB pixel-fauna SPRITES 表解析（含点号常量 art-palette 色值内联）→ `apollo-fauna.ts`（56 字母共享调色全覆盖校验通过）；牛/猫/鸭/鳄/猴/山羊/象/狮/斑马/北极熊/袋鼠/猫头鹰/蜜蜂/蛙/鲸/外星人/飞碟（ID 44-60）
+- 模拟层全接入：RACES 定义（生态位对标同型物种）、canEat 菜单（鳄伏击涉水者/猫只猎小型/猫头鹰夜菜单/北极熊袭文明/鹰菜单扩容）、isHerbivoreRace（牛鸭猴山羊象斑马袋鼠蛙入猎物链）、isPredatorRace（狮鳄北极熊猫头鹰）、wildCapOf 按体型定帽、worldgen 开局播种 + wildlifeRebound 灭绝回迁、动物页工具/图标/Inspector 头像/水生渲染门控（鲸鳄）
+- 外星人/飞碟入「智慧生物」页作可召唤灾厄（hostile，不入自然生态）
+
+**交付四：活着的村庄（文明街饰点缀）**
+- buildBuilding 落成钩子 `maybeDecorate`：18% 概率按建筑类型×时代从街饰池抽件摆邻格（住宅→井/长椅/灯/鸽舍；集市→摊位/小吃车/报亭；神殿→神龛/墓碑；王都→旗杆/喷泉/雕像；港口→板车/起重机；图书馆→长椅/雕像；时代升级：早期板车→中期灯柱鸽舍→现代电灯/广告牌/公交站）；每国上限 6+houses/3、道路格不摆、8 向邻格搜索
+- 实测：27 座建筑村庄 → 10 件街饰自然生长（旗杆飘旗/水井/长椅被 VLM 逐一辨认）；VLM「活着的定居点」7.5/10
+
+**交付五：住宅时代演化（天际线随科技成长）**
+- houseTierOf 扩展：哥特→3 庄园（THB Manor）/ 蒸汽→4 公寓楼（Apartment）/ 流水装配→5 摩天楼（Skyscraper）；drawArtBuilding 高阶分支直绘 Apollo 宅邸（坐标系同源、夜窗/雪顶内置）
+- 人口容量同步：每宅 4→9 人（popCapOf houseTierOf 加成自然衔接——摩天楼时代的人口密度名副其实）；buildTierName 住宅阶位名（茅草屋→石砌宅→堡垒宅→哥特庄园→公寓楼→摩天楼）
+
+**QA 实录**
+- tsc 零错误；eslint 新增文件零告警（预存 7 条 react-hooks 7.1 新规则误报不属本轮）；静态导出 5.4M（+100KB，Apollo 库并入主 chunk 可忽略）
+- 沙盒回收坑实录：node_modules 的 react-dom/client 被截断（module not found）→ 重装 react/react-dom/scheduler 修复
+- agent-browser 实弹链路全通：营造页 178 件+十类 chips（「178 件」计数正确）；三连放大教堂 → decors 精确落位 (128,82)/(141,87)/(154,91)；**大教堂特写 VLM 8.5/10**（双尖塔蓝顶/白墙/玫瑰窗/拱门/1px 暖深描边/左上光/底右落影全数辨认）；牛群特写 8/10（白底黑斑手绘精灵）；建国 2500 tick → 27 建筑 + 10 街饰（FlagPole×1/Well×2/Bench×3/Cart×1）；拆除橡皮擦精确移除；页面零 JS 错误
+- 帮助手册新增「营造图鉴」页；ASSETS_CREDITS 致谢链补全本轮移植清单；版本 v1.1.0 + CHANGELOG
+
+**遗留池（下期）**
+- 营造建筑当前纯视觉（不阻挡寻路/不可点燃/无经济语义）——「真建筑化」需权衡玩法边界
+- civ 街饰在灭国后保留为废墟观感（有氛围但无回收）——可选「废墟风化」pass
+- 战斗特效（battles.ts）与节日旗装（festivals.ts）THB 有独立实现，PWB 已有等价系统——如需 THB 视觉语言统一可单开一轮
+- ApolloIcon 缩略图 178 件首次滚动时逐个烘焙（LRU 兜底无卡顿，但可加虚拟化）
+
+
 ## 核心架构
 - `src/lib/game/types.ts` — 地形/种族/特质/单位/文明/特效类型定义（10 种地形、10 个物种、8 种特质）
 - `src/lib/game/constants.ts` — 世界尺寸(256x160)、调色板、30+ 工具定义、8x8 像素图标位图库

@@ -10,7 +10,7 @@
 // 桌面端（≥640px）继续用 Super Dock（Toolbar.tsx），本组件 sm:hidden 互不干扰。
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useGameStore } from '@/store/gameStore';
-import { TAB_META, TOOLS, TOOL_BY_ID, RACE_TOOL, ITEM_TOOL } from '@/lib/game/constants';
+import { TAB_META, TOOLS, TOOL_BY_ID, RACE_TOOL, ITEM_TOOL, BUILD_CATS, APOLLO_CAT_OF_TOOL, APOLLO_BUILD_COUNT } from '@/lib/game/constants';
 import type { ToolTab } from '@/lib/game/constants';
 import { ITEM_COUNT, RARITY_META } from '@/lib/game/items';
 import { ITEM_DEFS } from '@/lib/game/types';
@@ -19,8 +19,9 @@ import {
   type CreationEntry,
 } from '@/lib/game/creations';
 import { PixelIcon } from './PixelIcon';
+import { ApolloIcon } from './ApolloIcon';
 import { ParamPanel } from './Toolbar';
-import { Sparkles, Eye, Sprout, PawPrint, Mountain, Zap, Gem, ChevronUp } from 'lucide-react';
+import { Sparkles, Eye, Sprout, PawPrint, Mountain, Zap, Gem, Landmark, ChevronUp } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
 /** 图腾 → lucide 图标映射：分类不用文字，图腾语义一眼可辨
@@ -32,6 +33,7 @@ const TOTEM_ICONS: Record<ToolTab, LucideIcon> = {
   disasters: Zap,
   powers: Sparkles,
   items: Gem,
+  builds: Landmark,
 };
 
 /** 印记上滑唤出阈值（px）：起点 y − 当前 y 超过它才算手势，过滤滚动误触 */
@@ -118,6 +120,14 @@ export function DivineDial() {
       ? TOOLS.filter((t) => t.tab === 'items' && !t.id.startsWith('item_'))
       : TOOLS.filter((t) => t.tab === 'items' && t.id.startsWith('item_') && ITEM_DEFS[t.id.slice(5)]?.slot === itemCat);
   }
+  // 营造页：按分类筛选（~180 件 Apollo 建筑 + 拆除）
+  const buildCat = useGameStore((s) => s.buildCat);
+  const setBuildCat = useGameStore((s) => s.setBuildCat);
+  if (tab === 'builds' && buildCat === 'erase') {
+    tools = TOOLS.filter((t) => t.tab === 'builds' && t.id === 'build_erase');
+  } else if (tab === 'builds' && buildCat !== 'all') {
+    tools = TOOLS.filter((t) => t.tab === 'builds' && t.id.startsWith('build_') && t.id !== 'build_erase' && APOLLO_CAT_OF_TOOL[t.id] === buildCat);
+  }
   const activeDef = TOOL_BY_ID[tool] ?? creTools.find((t) => t.id === tool);
   // 参数泡判定：带放置参数，或可编辑原始数据（生物/宝物工具）都显示（Task 71 数据编辑；ParamPanel 内部再分流）
   const hasParamPanel =
@@ -131,6 +141,7 @@ export function DivineDial() {
     );
 
   const isItems = tab === 'items';
+  const isBuilds = tab === 'builds';
   // 物品按钮按稀有度染色边框（与 Dock 同规则：金框优先级最高，稀有度仅作非选中态描边）
   const rarityBorder = (id: string): string => {
     if (!id.startsWith('item_')) return '';
@@ -271,9 +282,35 @@ export function DivineDial() {
             </div>
           )}
 
+          {/* 营造页分类 chips：横滑紧凑条（h-8），随行显示件数 */}
+          {isBuilds && (
+            <div className="game-scroll-x mb-2 mt-3 flex gap-1 overflow-x-auto">
+              {BUILD_CATS.map((c) => {
+                const active = buildCat === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setBuildCat(c.id)}
+                    aria-pressed={active}
+                    className={`flex h-8 shrink-0 items-center gap-1 rounded-[9px] border px-1.5 text-[10px] font-semibold tracking-wide transition-colors ${
+                      active
+                        ? 'border-[#c8964a] bg-[rgba(217,163,90,0.16)] text-[#e6ba6c]'
+                        : 'border-[rgba(214,178,120,0.16)] bg-[rgba(50,42,31,0.55)] text-[#8f836a]'
+                    }`}
+                  >
+                    <PixelIcon icon={c.icon} size={13} />
+                    {c.label}
+                  </button>
+                );
+              })}
+              <span className="shrink-0 self-center pl-1 font-mono text-[10px] text-[#75694f]">{APOLLO_BUILD_COUNT} 件</span>
+            </div>
+          )}
+
           {/* 工具散开区：key 绑 tab+itemCat，切图腾时重挂载 → su-scatter 散开动画重放 */}
           <div
-            key={`${tab}-${itemCat}`}
+            key={`${tab}-${itemCat}-${buildCat}`}
             className="su-scatter game-scroll mt-3 grid max-h-[34dvh] grid-cols-6 gap-1.5 overflow-y-auto"
           >
             {tools.map((t) => {
@@ -301,6 +338,9 @@ export function DivineDial() {
                   style={!active && (rb || creTint) ? { borderColor: rb || creTint || undefined } : undefined}
                 >
                   <PixelIcon icon={creEntry ? creIcon(creEntry) : t.icon} size={22} />
+                  {isBuilds && t.id.startsWith('build_') && t.id !== 'build_erase' && (
+                    <ApolloIcon kind={t.id.slice(6)} size={26} />
+                  )}
                   {/* 造物种族色点：与图鉴染色一致的识别标记 */}
                   {creTint && <span className="absolute left-1 top-1 h-1.5 w-1.5 rounded-full" style={{ backgroundColor: creTint }} aria-hidden />}
                   <span

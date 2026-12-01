@@ -1,6 +1,7 @@
 // ============ WorldBox Replica — Constants, Palette, Tools & Pixel Icons ============
 import { T, R } from './types';
 import { ALL_ITEMS, RARITY_META, SLOT_NAMES, buildItemIcons, rollItem } from './items';
+import { APOLLO_KINDS, APOLLO_CATS, type ApolloCat } from './art/apollo/registry';
 
 export const W = 256; // world width in tiles
 export const H = 160; // world height in tiles
@@ -533,6 +534,124 @@ export const ICONS: Record<string, string[]> = {
     '........', '...m....', '..mmmm..', '.mmmkmm.',
     'mmmmmmm.', '.mmmmmm.', 'm.mm.m..', '........',
   ],
+  // —— Apollo 动物全库图标（8x8；色符见 PIX）——
+  cow: [
+    '........', '..ww.ww.', '.wwwwww.', 'wwwkwkw.',
+    '.wwwwww.', '.NwwwwN.', '.k..k.k.', 'k..k..k.',
+  ],
+  cat: [
+    '........', '.k..k...', '.kKkK...', 'kKkKkK..',
+    '.KkKkk..', '.K.K....', '.k.k....', 'k..k....',
+  ],
+  duck: [
+    '........', '....Gk..', '...GGGk.', '..GgGG..',
+    '.wGGg...', 'wwwwg...', '.w..w...', '........',
+  ],
+  crocodile: [
+    '........', '........', '..GGGkk.', '.GzGzGGk',
+    'GGGGGGG.', '.k.k.k..', 'k.k.k...', '........',
+  ],
+  monkey: [
+    '........', '..mmmm..', '.mTmmTm.', 'mmTTTTm.',
+    '.mmmmmm.', '.m.mm.m.', '.k.k....', '........',
+  ],
+  goat: [
+    '........', '.k..k...', 'kN..Nk..', 'nNNNNN..',
+    '.NnNnN..', '.N.N.N..', '.k.k.k..', '........',
+  ],
+  elephant: [
+    '........', '.C....C.', 'CCc..CC.', 'CcCkCc..',
+    'cCccc...', 'cCCcCc..', 'cc..cc..', '........',
+  ],
+  lion: [
+    '........', '..oooo..', '.oyyyo..', 'oyykko..',
+    '.yyyy...', '.y.y....', '.k.k....', '........',
+  ],
+  zebra: [
+    '........', '........', '..kwk...', 'kwkwkw..',
+    'wkwkw...', '.wkwk...', '.k.k....', '........',
+  ],
+  polar_bear: [
+    '........', '..ffff..', '.ffkff..', 'fffkfff.',
+    '.ffffff.', '.f.fff..', '.k.k....', '........',
+  ],
+  kangaroo: [
+    '........', '..n.....', '.nnn....', 'nNnnk...',
+    '.nnn....', '.n.n....', '.k..k...', '........',
+  ],
+  owl: [
+    '........', '.oo.oo..', 'oEoEoo..', 'oooooo..',
+    '.oooo...', '..oo....', '.k..k...', '........',
+  ],
+  bee: [
+    '........', '........', '..y.....', '.yIy....',
+    'yIyIy...', '.III....', '........', '........',
+  ],
+  frog: [
+    '........', '........', '.v.v....', 'vVvVv...',
+    '.vvv....', 'v.v.v...', '.v...v..', '........',
+  ],
+  whale: [
+    '........', '........', '..bb....', '.bBbbk..',
+    'bBBBbb..', '.bbbb...', '..k.....', '........',
+  ],
+  alien: [
+    '........', '..vvv...', '.vEvEv..', '.vvvvv..',
+    '..vAv...', '.v.v.v..', '..v.v...', '........',
+  ],
+  ufo: [
+    '........', '...cc...', '..cccc..', '.mllllm.',
+    'mmmmmmm.', '.m.m.m..', '........', '........',
+  ],
+  // —— 营造页分类图标（build_*）——
+  build_all: [
+    '........', '..kkkk..', '.kNNNNk.', 'kNnNNnNk',
+    'kNNNNNNk', '.kNNNNk.', '.k.k.k..', '........',
+  ],
+  build_erase: [
+    '........', '..r..r..', '...rr...', '.rrrrrr.',
+    'rrrrrrr.', '.rrrrrr.', '..r..r..', '........',
+  ],
+  build_homes: [
+    '........', '...rr...', '..rrrr..', '.rrrrrr.',
+    '.nNNNNn.', '.nNkNNn.', '.nNnNNn.', '........',
+  ],
+  build_shops: [
+    '........', '.rrrrrr.', 'rRrRrRr.', '........',
+    '.nNkNn..', '.nNkNn..', '.nNNNn..', '........',
+  ],
+  build_civic: [
+    '........', '...nn...', '..nNNn..', '...NN...',
+    '..nNNn..', '..nNNn..', '.nNNNNn.', '........',
+  ],
+  build_faith: [
+    '........', '...w....', '...w....', '..www...',
+    '...w....', '..www...', '..wwwww.', '........',
+  ],
+  build_towers: [
+    '........', '...k....', '..knk...', '..knk...',
+    '..kNk...', '..kNk...', '.kNNNk..', '........',
+  ],
+  build_farm: [
+    '........', '........', '.g..g...', 'gGgGgGg.',
+    '.g..g...', 'yGyGyGy.', '.y..y...', '........',
+  ],
+  build_industry: [
+    '........', '...m....', '...mmm..', '..mmmmm.',
+    '.MMMMMM.', '.MMkMMM.', '.MMMMMM.', '........',
+  ],
+  build_landmarks: [
+    '........', '...ss...', '..ssss..', '.sssSss.',
+    'sssSsss.', '.sSsSss.', 'sssssss.', '........',
+  ],
+  build_modern: [
+    '........', '...bb...', '..bBBb..', '...bb...',
+    '...bb...', '..bBBb..', '.bbBBbb.', '........',
+  ],
+  build_props: [
+    '........', '........', '...y....', '...y....',
+    '..yyy...', '...y....', '...y....', '........',
+  ],
   // —— 沼泽 / 洪水 / 神之手指 ——
   swamp: [
     'ZZ..gg..', '.ZZgG...', 'ggZZGg..', '.zZZzg..',
@@ -552,7 +671,7 @@ export const ICONS: Record<string, string[]> = {
 Object.assign(ICONS, buildItemIcons());
 
 // ---------- tools ----------
-export type ToolTab = 'creatures' | 'animals' | 'terrain' | 'disasters' | 'powers' | 'items';
+export type ToolTab = 'creatures' | 'animals' | 'terrain' | 'disasters' | 'powers' | 'items' | 'builds';
 
 /**
  * 工具可调参数（放置参数系统）：每个元素可根据自身属性声明多项参数。
@@ -638,6 +757,24 @@ export const TOOLS: ToolDef[] = [
   // —— 时代深化（v0.76）：马与鹰 —— 骏马草原成群（骑兵种源）/ 鹰高空盘旋（空中生态）——
   { id: 'horse', label: '马', desc: '草原群居的骏足：驯马科技后成为文明骑兵的坐骑', tab: 'animals', icon: 'horse' },
   { id: 'eagle', label: '鹰', desc: '高空盘旋的猛禽：俯冲捕食兔/鸡/鱼', tab: 'animals', icon: 'eagle' },
+  // —— Apollo 动物全库（THB pixel-fauna 十七新元素；外星人/飞碟归入智慧生物页作灾厄）——
+  { id: 'cow', label: '牛', desc: '白色花斑的大型家畜：温顺合群，狮群最爱的重量级猎物', tab: 'animals', icon: 'cow' },
+  { id: 'cat', label: '猫', desc: '敏捷的小猎手：捕食兔/鸡/鸭/蛙', tab: 'animals', icon: 'cat' },
+  { id: 'duck', label: '鸭', desc: '水畔成群的家禽：绿首白身嘎嘎嘎', tab: 'animals', icon: 'duck' },
+  { id: 'crocodile', label: '鳄', desc: '水岸伏击者：静伏如浮木，突袭咬合猎物拖入水中', tab: 'animals', icon: 'crocodile' },
+  { id: 'monkey', label: '猴', desc: '森林灵长：成群嬉闹，捡食果子的机灵鬼', tab: 'animals', icon: 'monkey' },
+  { id: 'goat', label: '山羊', desc: '攀山走崖的顽强食草兽', tab: 'animals', icon: 'goat' },
+  { id: 'elephant', label: '象', desc: '厚皮长鼻的巨兽：从不主动伤人，被激怒时无兽可挡', tab: 'animals', icon: 'elephant' },
+  { id: 'lion', label: '狮', desc: '草原之王：鬃毛如冕，狩猎斑马与牛', tab: 'animals', icon: 'lion' },
+  { id: 'zebra', label: '斑马', desc: '黑白条纹的草原飞毛腿：狮群最钟爱的猎物', tab: 'animals', icon: 'zebra' },
+  { id: 'polar_bear', label: '北极熊', desc: '雪原霸主：白毛巨掌，猎食企鹅与闯入雪原的小兽', tab: 'animals', icon: 'polar_bear' },
+  { id: 'kangaroo', label: '袋鼠', desc: '草原跳跃健将：强健的后腿与育儿袋', tab: 'animals', icon: 'kangaroo' },
+  { id: 'owl', label: '猫头鹰', desc: '夜行猛禽：悄然俯冲捕获兔与蛙', tab: 'animals', icon: 'owl' },
+  { id: 'bee', label: '蜜蜂', desc: '花间授粉的微型飞匠：蜂群过处农田丰收', tab: 'animals', icon: 'bee' },
+  { id: 'frog', label: '蛙', desc: '湿地鸣客：雨后合唱响彻沼泽', tab: 'animals', icon: 'frog' },
+  { id: 'whale', label: '鲸', desc: '海洋巨灵：温和地巡游深海，喷出水柱是海员的路标', tab: 'animals', icon: 'whale' },
+  { id: 'alien', label: '外星人', desc: '星际来客：绿色小怪敌视一切文明', tab: 'creatures', icon: 'alien', single: true },
+  { id: 'ufo', label: '飞碟', desc: '不明飞行物：盘旋天际的金属碟影，光束所及皆为实验品', tab: 'creatures', icon: 'ufo', single: true },
   // terrain
   { id: 'raise', label: '陆地', desc: '抬升地形：水→沙滩→草地', tab: 'terrain', icon: 'raise', brush: true },
   { id: 'water', label: '海洋', desc: '淹没大地，单位会溺水', tab: 'terrain', icon: 'water', brush: true },
@@ -790,6 +927,36 @@ for (const t of TOOLS) {
   }
 }
 
+// —— 营造页（#96）：Apollo 全图鉴自动生成（~180 件：build_<Kind>）；分类 chips ——
+export type BuildCat = 'all' | ApolloCat | 'erase';
+export const BUILD_CATS: { id: BuildCat; label: string; icon: string }[] = [
+  { id: 'all', label: '全部', icon: 'build_all' },
+  ...APOLLO_CATS.map((c) => ({ id: c.id as BuildCat, label: c.label, icon: `build_${c.id}` })),
+  { id: 'erase', label: '拆除', icon: 'build_erase' },
+];
+const BUILD_DESC: Record<ApolloCat, string> = {
+  homes: '民居宅邸', shops: '商铺食肆', civic: '市政公器', faith: '信仰圣所', towers: '塔楼城防',
+  farm: '农庄田园', industry: '工业坊炉', landmarks: '大地地标', modern: '现代科技', props: '街饰小景',
+};
+TOOLS.push(
+  { id: 'build_erase', label: '拆除营造', desc: '拆除范围内的营造建筑（不含文明建筑）', tab: 'builds', icon: 'build_erase', brush: true },
+  ...APOLLO_KINDS.map((k) => ({
+    id: `build_${k.kind}`,
+    label: k.name,
+    desc: `营造 · ${k.name}（${BUILD_DESC[k.cat]}）—— The Human Box 同款手绘像素建筑`,
+    tab: 'builds' as ToolTab,
+    icon: `build_${k.cat}`,
+    single: true,
+    params: [{ key: 'count' as const, label: '数量', min: 1, max: 8, step: 1, def: 1 }],
+  })),
+);
+
+/** 营造工具 id → Apollo 分类（Toolbar 分类筛选用） */
+export const APOLLO_CAT_OF_TOOL: Record<string, string> = {};
+for (const k of APOLLO_KINDS) APOLLO_CAT_OF_TOOL[`build_${k.kind}`] = k.cat;
+/** 营造图鉴规模 */
+export const APOLLO_BUILD_COUNT = APOLLO_KINDS.length;
+
 export const TOOL_BY_ID: Record<string, ToolDef> = Object.fromEntries(TOOLS.map((t) => [t.id, t]));
 
 export const RACE_TOOL: Record<string, number> = {
@@ -801,6 +968,9 @@ export const RACE_TOOL: Record<string, number> = {
   kraken: R.KRAKEN, sandworm: R.SANDWORM, basilisk: R.BASILISK, angel: R.ANGEL, phoenix: R.PHOENIX, ent: R.ENT, lich: R.LICH, hydra: R.HYDRA,
   chicken: R.CHICKEN, pig: R.PIG, rabbit: R.RABBIT, fox: R.FOX,
   fish: R.FISH, crab: R.CRAB, turtle: R.TURTLE, shark: R.SHARK, horse: R.HORSE, eagle: R.EAGLE,
+  cow: R.COW, cat: R.CAT, duck: R.DUCK, crocodile: R.CROCODILE, monkey: R.MONKEY, goat: R.GOAT,
+  elephant: R.ELEPHANT, lion: R.LION, zebra: R.ZEBRA, polar_bear: R.POLAR_BEAR, kangaroo: R.KANGAROO,
+  owl: R.OWL, bee: R.BEE, frog: R.FROG, whale: R.WHALE, alien: R.ALIEN, ufo: R.UFO,
 };
 
 // —— 生物工具：统一挂「数量」参数（巨型异兽上限 8，普通生物上限 20）——
@@ -842,6 +1012,7 @@ export const TAB_META: { id: ToolTab; label: string }[] = [
   { id: 'disasters', label: '天灾' },
   { id: 'powers', label: '神力' },
   { id: 'items', label: '宝物' },
+  { id: 'builds', label: '营造' },
 ];
 
 // race dot colors for the stats bar (keyed by race key)
@@ -854,4 +1025,8 @@ export const RACE_DOT: Record<string, string> = {
   kraken: '#d556c0', sandworm: '#c4ad74', basilisk: '#5a7a2c',
   chicken: '#f2ead8', pig: '#e8b4b8', rabbit: '#e6e2d8', fox: '#e07b39',
   fish: '#5ba8e0', crab: '#cf3f2e', turtle: '#4f9e3a', shark: '#575757',
+  cow: '#f2ead8', cat: '#c98d5a', duck: '#4d9fd6', crocodile: '#5a7a2c', monkey: '#8d8d8d',
+  goat: '#e3cf96', elephant: '#b57742', lion: '#ffd93d', zebra: '#f2ead8', polar_bear: '#f7f9fb',
+  kangaroo: '#c4ad74', owl: '#b57742', bee: '#ffd93d', frog: '#64c95d', whale: '#4d9fd6',
+  alien: '#64c95d', ufo: '#8d8d8d',
 };

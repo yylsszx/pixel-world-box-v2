@@ -13,7 +13,7 @@ import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/
 import type { LucideIcon } from 'lucide-react';
 import {
   BookOpen, Hand, Sparkles, Eye, FastForward, Save, Keyboard, Crown, Swords, PawPrint, Dna, Network,
-  Mountain, Flame, Gem, BrainCircuit, LayoutGrid, ChevronRight, Zap, FlaskConical, Layers, Smartphone,
+  Mountain, Flame, Gem, BrainCircuit, LayoutGrid, ChevronRight, Zap, FlaskConical, Layers, Smartphone, Landmark,
 } from 'lucide-react';
 
 // ---------------- 入门：核心玩法（新玩家） ----------------
@@ -227,6 +227,20 @@ const SYSTEMS: Section[] = [
       '装备机制：减伤（叠至上限 60%）、暴击（2.2 倍伤害）、吸血、反伤、再生；弓/杖赋予持有者远程攻击。拾取宝物的生物会变强：选中单位可查看其七槽装备（稀有度染色）；地面宝物有悬浮呼吸与微光提示。',
       '战利品与巨怪宝藏：阵亡者的武器会掉落在大地上（战场成为武器库，胜者拾取再武装）；巨怪（龙/克拉肯/沙虫等）倒下的地方散落着宝藏。',
       '传说宝物现世会记入世界纪事；拾取史诗/传说装备也有播报——见证你世界里的神兵传奇。',
+    ],
+  },
+  {
+    id: 'build',
+    label: '营造图鉴',
+    desc: '手绘像素 · 180 建筑 · 时代演化',
+    icon: Landmark,
+    tone: 'text-orange-300',
+    items: [
+      '「营造」标签页是 180 件手绘像素建筑的全图鉴（The Human Box 同款美术）：民居/商铺/市政/信仰/塔楼/农庄/工业/地标/现代/街饰十大类——从水井、集市摊位到清真寺、宝塔、大教堂、机场、太空港应有尽有。',
+      '选中任意建筑点地图即落地（可调数量散布）；「拆除」橡皮擦可移除范围内的营造建筑。工具按钮上的缩略图就是它的真实模样。',
+      '文明也会自动点缀街饰：村落落成新建筑时，井边长椅、集市摊位、灯柱喷泉会随时代自然生长——活着的村庄。',
+      '时代演化：哥特拱券后的住宅升为庄园，蒸汽机后变公寓楼，流水装配后摩天楼拔地而起——王国的天际线随科技成长，人口容量同步抬升。',
+      '动物全库补齐：牛/猫/鸭/鳄/猴/山羊/象/狮/斑马/北极熊/袋鼠/猫头鹰/蜜蜂/蛙/鯨十七种新邻居已迁入世界（外星人与飞碟在「智慧生物」页等你召唤）。',
     ],
   },
   {

@@ -1,5 +1,5 @@
 // ============ WorldBox Replica — Simulation Engine ============
-import type { Army, ArmyState, Building, CasusKind, Civ, CivBrain, CivDirectiveKind, Cyclone, Directive, DirectiveKind, Effect, EmergentWeapon, FxPrefs, Gene, GroundItem, ItemDef, ItemKind, BloodDecal, CorpseDecal, OverlayMode, RaceDef, RaceId, SaveData, SaveDataV1, SaveDataV2, SoundKind, SpeciesEco, StatsSnapshot, ToastMsg, TriggerCond, TriggerDef, TriggerRow, Unit, WarInfo, WeaponDefense, WeaponDoctrine, WorldEvent, WorldEventKind, WorldLaws, WorldWarState, Alliance, Family } from './types';
+import type { Army, ArmyState, Building, CasusKind, Civ, CivBrain, CivDirectiveKind, Cyclone, Directive, DirectiveKind, DecorBuilding, Effect, EmergentWeapon, FxPrefs, Gene, GroundItem, ItemDef, ItemKind, BloodDecal, CorpseDecal, OverlayMode, RaceDef, RaceId, SaveData, SaveDataV1, SaveDataV2, SoundKind, SpeciesEco, StatsSnapshot, ToastMsg, TriggerCond, TriggerDef, TriggerRow, Unit, WarInfo, WeaponDefense, WeaponDoctrine, WorldEvent, WorldEventKind, WorldLaws, WorldWarState, Alliance, Family } from './types';
 import { T, R, RACES, TRAITS, CIV_RACES, DEFAULT_LAWS, ITEM_DEFS, describeCond, JOBS, JOB_KEY, BUILDING_DEFS, BUILD_KINDS, CAPTURABLE, SLOT_FIELD, SLOT_ORDER, RARITY_META, BEST_BY_SLOT, CASUS_META, RACE_REL_BASE, ALLIANCE_COLORS, WONDERS } from './types';
 import { EVO_KIND_META, applyEmTechMods, describeVis, inventIdea, inventTech, inventTrait, invalidateVisCache, mutateVis, tupleToVis, visFromGene, visToTuple } from './emergence';
 import type { EmModKey, EmTech, EvoKind, EvoNode, IdeaDef, VisGenome } from './emergence';
@@ -10,7 +10,11 @@ import {
   WATER_TIER_RGB, DEEP_TIER_RGB, SOFT_TERRAIN,
 } from './constants';
 import { generateWorld, type WorldGenParams } from './worldgen';
+import { APOLLO_KINDS } from './art/apollo/registry';
 import { mulberry32, hash2 } from './noise';
+
+/** 合法 Apollo 营造 kind 集（读档校验用） */
+const APOLLO_DECOR_KINDS = new Set<string>(APOLLO_KINDS.map((k) => k.kind));
 import { civName, unitName, roman, armyNameByJobs, battleFieldName } from './names';
 import { TECHS, TECH_BY_KEY, GOV_DEFS, modsOfTechs, NEUTRAL_MODS, TECH_CATS } from './tech';
 import type { TechMods } from './tech';
@@ -557,6 +561,9 @@ export class GameEngine {
    *  min(自身 repro, 倍率 × 繁殖基准数 civSlowestRepro()) —— 倍率 1 时野生生物至多以
    *  最慢文明生物的速度繁殖，0 = 野生生物不繁殖；文明种族不受影响。随存档保存。 */
   wildReproScale = 1;
+  /** Apollo 营造装饰（#96：god 手放 + 文明点缀；随档持久化） */
+  decors: DecorBuilding[] = [];
+  decorSeq = 1;
   /** 矿脉枯竭速率档位（0 永不枯竭 / 1 正常 1.2%每600tick / 2 快速 ×2；世界参数，随存档走，旧档缺省 1） */
   oreDepletion = 1;
   /** 地面物品（待拾取的宝物） */
@@ -989,6 +996,8 @@ export class GameEngine {
     this.lastDeclareAt.clear();
     this.civs = [];
     this.buildings = [];
+    this.decors = [];
+    this.decorSeq = 1;
     this.bIdx.clear();
     this.effects = [];
     this.rel.clear();
@@ -1932,6 +1941,101 @@ export class GameEngine {
     // 深度打磨：建筑落成即连路（村庄脉络自然生长；首都/首栋为路网根节点）——城墙不铺路；
     // 海上建筑（海带田/石油平台）不连陆路——海上的脉络交给渔船与航线
     if (kind !== BUILD_KINDS.WALL && kind !== BUILD_KINDS.KELP && kind !== BUILD_KINDS.RIG) this.connectRoad(i, civId);
+    // Apollo 街饰点缀（#96）：村庄落成新建筑时按语境概率摆一件街饰（井/摊/灯/泉……
+    // 纯视觉的「活着的村庄」，不入经济不入战斗；上限随城市规模、全局硬帽保护
+    this.maybeDecorate(civId, i, kind);
+  }
+
+  // ---------------- Apollo 营造装饰（god 手放 + 文明点缀） ----------------
+
+  /** 营造装饰上限（god + civ 共用；防长线世界无限膨胀） */
+  static readonly MAX_DECORS = 700;
+
+  /** 神明手放一件 Apollo 建筑（营造工具）。落地校验：陆地上、不与建筑/装饰同格。 */
+  placeDecor(kind: string, wx: number, wy: number): boolean {
+    if (typeof kind !== 'string' || !kind) return false;
+    const x = Math.max(0, Math.min(W - 1, Math.floor(wx)));
+    const y = Math.max(0, Math.min(H - 1, Math.floor(wy)));
+    const i = idx(x, y);
+    if (!isLand(this.terrain[i])) return false; // 水上不落地（栈桥/码头类贴地件同理）
+    if (this.building[i] > 0) return false; // 已有建筑
+    if (this.decors.some((d) => d.x === x && d.y === y)) return false; // 同格已有装饰
+    if (this.decors.length >= GameEngine.MAX_DECORS) return false;
+    const variant = (this.decorSeq * 2654435761 >>> 3) & 7;
+    this.decors.push({ id: this.decorSeq++, kind, x, y, variant, src: 'god', civ: -1 });
+    this.onSound?.('place');
+    return true;
+  }
+
+  /** 移除范围内装饰（营造橡皮擦）：返回移除件数。 */
+  removeDecorNear(wx: number, wy: number, r: number): number {
+    let n = 0;
+    for (let k = this.decors.length - 1; k >= 0; k--) {
+      const d = this.decors[k];
+      if (Math.hypot(d.x + 0.5 - wx, d.y + 0.5 - wy) <= r + 0.5) {
+        this.decors.splice(k, 1);
+        n++;
+      }
+    }
+    if (n > 0) this.onSound?.('place');
+    return n;
+  }
+
+  /** 文明街饰点缀：建筑落成时按建筑类型 ×时代从 Apollo 街饰池抽一件摆在邻格。
+   *  概率 18%，每国上限 6 + houses/3（小村 1-2 件、大城 10+ 件）；道路格不摆（灯柱立路心很怪）。 */
+  maybeDecorate(civId: number, i: number, kind: number) {
+    const civ = this.civs[civId];
+    if (!civ || !civ.alive) return;
+    if (kind === BUILD_KINDS.WALL || kind === BUILD_KINDS.RAM || kind === BUILD_KINDS.CATAPULT) return; // 临时工事不点缀
+    const cap = 6 + Math.floor(civ.houses / 3);
+    let own = 0;
+    for (const d of this.decors) if (d.src === 'civ' && d.civ === civId) own++;
+    if (own >= cap) return;
+    if (this.decors.length >= GameEngine.MAX_DECORS) return;
+    if (this.rng() > 0.18) return;
+    // 街饰池：按建筑类型分池 + 时代升级（工业后亮电灯/广告牌）
+    const era = (civ.techs ?? []).length >= 8 ? 2 : (civ.techs ?? []).length >= 3 ? 1 : 0;
+    let pool: string[];
+    if (kind === BUILD_KINDS.MARKET) {
+      pool = era >= 1
+        ? ['MarketStall', 'FoodCart', 'Kiosk', 'FoodTruck', 'Signpost', 'BillBoard']
+        : ['MarketStall', 'FoodCart', 'Signpost', 'Cart'];
+    } else if (kind === BUILD_KINDS.TEMPLE) {
+      pool = ['Shrine', 'GraveStone', 'Bench', 'Shrine'];
+    } else if (kind === BUILD_KINDS.CAPITAL) {
+      pool = era >= 2
+        ? ['FlagPole', 'Fountain2', 'StreetLight', 'Statue', 'Lamppost']
+        : era >= 1
+          ? ['FlagPole', 'Fountain', 'Lamppost', 'Statue']
+          : ['FlagPole', 'Well', 'Bench'];
+    } else if (kind === BUILD_KINDS.PORT) {
+      pool = ['Cart', 'Signpost', 'Crane', 'Bench'];
+    } else if (kind === BUILD_KINDS.LIBRARY) {
+      pool = ['Bench', 'Lamppost', 'Signpost', 'Statue'];
+    } else {
+      // 住宅：并边小景（井/长椅/灯/摊/鸽舍/报亭）
+      pool = era >= 2
+        ? ['Well', 'Bench', 'StreetLight', 'Lamppost', 'Dovecote', 'BusStop']
+        : era >= 1
+          ? ['Well', 'Bench', 'Lamppost', 'Signpost', 'Dovecote']
+          : ['Well', 'Well', 'Bench', 'Cart'];
+    }
+    const pick = pool[Math.floor(this.rng() * pool.length)];
+    // 邻格搜索：1-2 格内找空地（无建筑/无装饰/无路/陆地），8 次随机方向
+    const bx = i % W, by = (i / W) | 0;
+    for (let t = 0; t < 8; t++) {
+      const ang = this.rng() * Math.PI * 2;
+      const dist = 1 + Math.floor(this.rng() * 2);
+      const xx = Math.round(bx + Math.cos(ang) * dist);
+      const yy = Math.round(by + Math.sin(ang) * dist);
+      if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+      const j = idx(xx, yy);
+      if (!isLand(this.terrain[j])) continue;
+      if (this.building[j] > 0 || this.road[j] > 0) continue;
+      if (this.decors.some((d) => d.x === xx && d.y === yy)) continue;
+      this.decors.push({ id: this.decorSeq++, kind: pick, x: xx, y: yy, variant: (this.decorSeq * 40503 >>> 3) & 7, src: 'civ', civ: civId });
+      return;
+    }
   }
 
   /** 城墙圈（城防体系）：有 fortification 科技的王国环绕首都修一圈城墙（半径 3-5 格按城市规模）。
@@ -2725,6 +2829,16 @@ export class GameEngine {
     if (a.race === R.SNAKE && (this.isHerbivoreRace(b.race) || b.race === R.SCORPION)) return true;
     // 鲨鱼：捕食鱼群（isHerbivoreRace 含鱼）与落水的游泳单位（陆行种族在水里就是猎物）
     if (a.race === R.SHARK && (b.race === R.FISH || (!rb.aquatic && !rb.flying && isWater(this.terrain[idx(Math.floor(b.x), Math.floor(b.y))])))) return true;
+    // 北极熊与熊同权：饥饿时也会袭击文明生物（雪原霸主的威慑）
+    if (ra.predator && a.race === R.POLAR_BEAR && rb.isCiv) return true;
+    // 鳄：水域伏击者——猎物链食草层 + 涉水的文明生物都是它的菜单
+    if (a.race === R.CROCODILE && (this.isHerbivoreRace(b.race) || (!rb.aquatic && !rb.flying && isWater(this.terrain[idx(Math.floor(b.x), Math.floor(b.y))])))) return true;
+    // 猫：只猎小型猎物（兔/鸡/鸭/蛙/鼠兔类），不碰牛象等大块头
+    if (a.race === R.CAT && (b.race === R.RABBIT || b.race === R.CHICKEN || b.race === R.DUCK || b.race === R.FROG || b.race === R.FISH)) return true;
+    // 猫头鹰：夜行猛禽菜单（兔/蛙/鸭/鸡）
+    if (a.race === R.OWL && (b.race === R.RABBIT || b.race === R.FROG || b.race === R.DUCK || b.race === R.CHICKEN)) return true;
+    // 鹰菜单扩容：Apollo 小型猎物入谱（鸭/蛙）
+    if (a.race === R.EAGLE && (b.race === R.DUCK || b.race === R.FROG)) return true;
     if (a.civ >= 0 && b.civ >= 0 && a.civ !== b.civ) return this.atWar(a.civ, b.civ);
     return false;
   }
@@ -2735,6 +2849,8 @@ export class GameEngine {
     if (race === R.SHEEP || race === R.DEER || race === R.PENGUIN || race === R.CAMEL) return true;
     // 八新动物：鸡/猪/兔（陆）与鱼（水）均为猎物链底层（狐猎兔鸡、鲨猎鱼）
     if (race === R.CHICKEN || race === R.PIG || race === R.RABBIT || race === R.FISH) return true;
+    // Apollo 全库食草层：牛/鸭/猴/山羊/象/斑马/袋鼠/蛙（狮狼鹰鳄的猎物链全面扩容）
+    if (race === R.COW || race === R.DUCK || race === R.MONKEY || race === R.GOAT || race === R.ELEPHANT || race === R.ZEBRA || race === R.KANGAROO || race === R.FROG) return true;
     const d = this.dynRaces.get(race);
     if (!d) return false;
     if (d.eco === 'herb') return true;
@@ -2764,6 +2880,22 @@ export class GameEngine {
     // 20+ 后食物摊薄、集体饿毙归零（吸收态），只能靠迁徙反复重播。16 头 × 0.5 food/tick = 8
     // food/tick，预算 10 杀/轮（250 food）可持续供给 —— 舰队稳定在预算可养活的规模内。
     if (race === R.SHARK) return 16;
+    // Apollo 全库种群上限（食草系随体型调降：象鯨稀少；猎手中等；蜂群飞虫密集）
+    if (race === R.COW) return 110;
+    if (race === R.CAT) return 60;
+    if (race === R.DUCK) return 130;
+    if (race === R.CROCODILE) return 40;
+    if (race === R.MONKEY) return 120;
+    if (race === R.GOAT) return 120;
+    if (race === R.ELEPHANT) return 36;
+    if (race === R.LION) return 44;
+    if (race === R.ZEBRA) return 140;
+    if (race === R.POLAR_BEAR) return 30;
+    if (race === R.KANGAROO) return 110;
+    if (race === R.OWL) return 50;
+    if (race === R.BEE) return 200;
+    if (race === R.FROG) return 160;
+    if (race === R.WHALE) return 14;
     const d = this.dynRaces.get(race);
     if (!d) return 40;
     if (d.cap) return d.cap;
@@ -2789,6 +2921,8 @@ export class GameEngine {
     if (race === R.WOLF || race === R.SNOWWOLF || race === R.BEAR || race === R.SCORPION || race === R.SNAKE) return true;
     // 八新动物：狐（陆猎手）与鲨（海猎手）参与捕食压力
     if (race === R.FOX || race === R.SHARK) return true;
+    // Apollo 全库猎手：狮/北极熊/鳄（陆海雪三栖猎食压力全开）+ 猫/猫头鹰（小型夜猎手）
+    if (race === R.LION || race === R.POLAR_BEAR || race === R.CROCODILE || race === R.CAT || race === R.OWL) return true;
     const d = this.dynRaces.get(race);
     if (!d) return false;
     if (d.eco === 'pred') return true;
@@ -15277,7 +15411,9 @@ export class GameEngine {
     this.emergentForgeTick();
   }
 
-  /** 房屋阶位：石匠/城防/哥特科技逐阶升迁（茅屋→石屋→堡垒宅→哥特庄园） */
+  /** 房屋阶位：石匠/城防/哥特/蒸汽/流水线逐阶升迁（茅屋→石屋→堡垒宅→哥特庄园→公寓楼→摩天楼）
+   *  #96 时代深化：高阶（3+）住宅渲染切 Apollo 全库宅邸（Manor/Apartment/Skyscraper）；
+   *  容量同步抬升（4→9/人）——摩天楼时代的人口密度名副其实 */
   houseTierOf(civ: Civ | undefined): number {
     if (!civ || !civ.alive) return 0;
     const t = civ.techs ?? [];
@@ -15285,6 +15421,8 @@ export class GameEngine {
     if (t.includes('masonry')) tier = 1;
     if (t.includes('fortification')) tier = 2;
     if (t.includes('gothic')) tier = 3;
+    if (t.includes('steam')) tier = 4;
+    if (t.includes('assembly')) tier = 5;
     return tier;
   }
 
@@ -15327,6 +15465,7 @@ export class GameEngine {
   buildTierName(kind: number, civ: Civ | undefined): string {
     const t = this.buildTierOf(kind, civ);
     const names: Record<number, string[]> = {
+      [BUILD_KINDS.HOUSE]: ['茅草屋', '石砌宅', '堡垒宅', '哥特庄园', '公寓楼', '摩天楼'],
       [BUILD_KINDS.FARM]: ['田垄', '水渠田', '温室田'],
       [BUILD_KINDS.MARKET]: ['篷帐集市', '商栈', '交易所'],
       [BUILD_KINDS.PORT]: ['木码头', '石砌港', '蒸汽港'],
@@ -16150,6 +16289,22 @@ export class GameEngine {
       { race: R.CRAB, n: [2, 3], habitat: (t) => t === T.SAND },
       { race: R.TURTLE, n: [2, 3], habitat: isW },
       { race: R.SHARK, n: [1, 2], habitat: isW },
+      // Apollo 全库奠基者（灭绝 rebound 同权；外星人/飞碟为神明专属不入自然名单）
+      { race: R.COW, n: [2, 4], habitat: (t) => t === T.GRASS },
+      { race: R.DUCK, n: [2, 4], habitat: (t) => t === T.GRASS || t === T.SAND },
+      { race: R.MONKEY, n: [3, 5], habitat: (t) => t === T.FOREST },
+      { race: R.GOAT, n: [2, 4], habitat: (t) => t === T.GRASS },
+      { race: R.ELEPHANT, n: [1, 2], habitat: (t) => t === T.GRASS },
+      { race: R.ZEBRA, n: [3, 5], habitat: (t) => t === T.GRASS },
+      { race: R.KANGAROO, n: [2, 4], habitat: (t) => t === T.GRASS },
+      { race: R.BEE, n: [4, 7], habitat: (t) => t === T.GRASS || t === T.FOREST },
+      { race: R.FROG, n: [3, 5], habitat: (t) => t === T.SWAMP || t === T.GRASS },
+      { race: R.CAT, n: [1, 2], habitat: (t) => t === T.GRASS || t === T.FOREST },
+      { race: R.LION, n: [1, 3], habitat: (t) => t === T.GRASS },
+      { race: R.POLAR_BEAR, n: [1, 2], habitat: (t) => t === T.SNOW },
+      { race: R.CROCODILE, n: [1, 2], habitat: isW },
+      { race: R.OWL, n: [1, 2], habitat: (t) => t === T.FOREST },
+      { race: R.WHALE, n: [1, 2], habitat: (t) => t === T.DEEP },
     ];
     // 灭绝名单：wildCount ≤ 2 的候选（O(1) 分种族计数）—— 残喘 limbo 与真灭绝同列：
     // 1-2 只苟延个体无法自持（繁衍门榳 + 找偶无望），狼群卡两只两百年不生不灭就是生态摆设；
@@ -16671,6 +16826,29 @@ export class GameEngine {
         this.dropScattered(count, wx, wy, (px, py) => this.dropItem(creUid as ItemKind, px, py));
         this.onSound?.('place');
       }
+      return;
+    }
+    // 营造工具（build_<Kind>）：Apollo 图鉴降临（首件精确落位；count>1 散布）
+    if (toolId.startsWith('build_')) {
+      const kind = toolId.slice(6);
+      let placed = 0;
+      for (let k = 0; k < count; k++) {
+        let px = wx, py = wy;
+        if (k > 0) {
+          const ang = this.rng() * Math.PI * 2;
+          const dist = 0.8 + this.rng() * Math.max(2, r);
+          px = wx + Math.cos(ang) * dist;
+          py = wy + Math.sin(ang) * dist;
+        }
+        if (this.placeDecor(kind, px, py)) placed++;
+      }
+      if (placed === 0) this.toast('此处无法落地（水面/已占用）', 'info', true);
+      return;
+    }
+    // 营造橡皮擦：移除范围内装饰
+    if (toolId === 'build_erase') {
+      const n = this.removeDecorNear(wx, wy, Math.max(1, r));
+      if (n === 0) this.toast('范围内没有营造建筑', 'info', true);
       return;
     }
     if (RACE_TOOL[toolId] !== undefined) {
@@ -18798,6 +18976,8 @@ export class GameEngine {
       road: rleEncode(this.road),
       laws: { ...this.laws },
       wildReproScale: this.wildReproScale,
+      decors: this.decors.map((d) => ({ ...d })),
+      decorSeq: this.decorSeq,
       oreDepletion: this.oreDepletion, // #87：矿脉枯竭速率世界参数（0/1/2 档）
       oreOut: [...this.oreOut],
       items: this.items.map((it) => [it.id, it.kind, it.x, it.y] as [number, string, number, number]),
@@ -19078,6 +19258,16 @@ export class GameEngine {
     // 恢复世界法则与地面物品（可选字段：旧存档回退默认法则/空物品）
     this.laws = { ...DEFAULT_LAWS, ...(data.laws ?? {}) };
     this.wildReproScale = Math.max(0, Math.min(1, data.wildReproScale ?? 1)); // 旧档缺省 1（钳到 0-1）
+    // Apollo 营造装饰恢复（旧档缺省 = 空；未知 kind 剔除防跨版本脏档）
+    const savedDecors = (data as SaveDataV2).decors;
+    if (Array.isArray(savedDecors)) {
+      const valid = savedDecors.filter((d) => d && typeof d.kind === 'string' && APOLLO_DECOR_KINDS.has(d.kind) && Number.isFinite(d.x) && Number.isFinite(d.y));
+      this.decors = valid.map((d) => ({ ...d, variant: ((d.variant | 0) + 8) & 7, civ: d.civ ?? -1, src: d.src === 'civ' ? 'civ' : 'god' }));
+      if (valid.length !== savedDecors.length) console.warn(`[applySave] 剔除 ${savedDecors.length - valid.length} 件未知营造装饰`);
+    } else {
+      this.decors = [];
+    }
+    this.decorSeq = Math.max(1, (data as SaveDataV2).decorSeq ?? (this.decors.reduce((m, d) => Math.max(m, d.id), 0) + 1));
     this.oreDepletion = Math.max(0, Math.min(2, Math.round(data.oreDepletion ?? 1))); // 旧档缺省 1（0 永不枯竭 / 2 快速）
     this.items = (data.items ?? []).map((row) => ({ id: row[0], kind: row[1] as ItemKind, x: row[2], y: row[3] }));
     this.itemSeq = data.itemSeq ?? (this.items.reduce((m, it) => Math.max(m, it.id), 0) + 1);

@@ -6,12 +6,13 @@
 // - 纪事面板开 → sm:pr-[280px]（右下纪事宽264+隙16）
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useGameStore, getEngine } from '@/store/gameStore';
-import { TAB_META, TOOLS, TOOL_BY_ID, RACE_TOOL, ITEM_TOOL } from '@/lib/game/constants';
+import { TAB_META, TOOLS, TOOL_BY_ID, RACE_TOOL, ITEM_TOOL, BUILD_CATS, APOLLO_BUILD_COUNT, APOLLO_CAT_OF_TOOL } from '@/lib/game/constants';
 import type { ToolTab, ToolParam, ToolDef } from '@/lib/game/constants';
 import { ITEM_COUNT, RARITY_META } from '@/lib/game/items';
 import { ITEM_DEFS, RACES } from '@/lib/game/types';
 import { creationTools, subscribeCreations, listCreations, removeCreation, patchCreation, parseCreationTool, CRE_TINTS, type CreationEntry, type SpeciesCreation } from '@/lib/game/creations';
 import { PixelIcon } from './PixelIcon';
+import { ApolloIcon } from './ApolloIcon';
 import { HScroll } from './HScroll';
 import { Slider } from '@/components/ui/slider';
 import { Button } from '@/components/ui/button';
@@ -25,6 +26,7 @@ const tabIcons: Record<ToolTab, string> = {
   disasters: 'fire',
   powers: 'heal',
   items: 'chest',
+  builds: 'build_all',
 };
 
 type ItemCat = 'chest' | 'all' | 'wep' | 'arm' | 'hlm' | 'shd' | 'bts' | 'rng' | 'amu';
@@ -372,7 +374,7 @@ export function ParamPanel({ toolId, creTools }: { toolId: string; creTools: Too
 }
 
 export function Toolbar() {
-  const { tool, tab, brush, itemCat, viewMode, setTool, setTab, setBrush, setItemCat, toggleViewMode } = useGameStore();
+  const { tool, tab, brush, itemCat, buildCat, viewMode, setTool, setTab, setBrush, setItemCat, setBuildCat, toggleViewMode } = useGameStore();
   const showNote = useGameStore((s) => s.showNote);
   // 让位带感知：世界罗盘/纪事开关决定栈级左右 padding（工具坞永不遮挡左下罗盘/右下纪事）
   const showMinimap = useGameStore((s) => s.showMinimap);
@@ -381,6 +383,12 @@ export function Toolbar() {
   const creations = useSyncExternalStore(subscribeCreations, listCreations);
   const creTools = useMemo(() => creationTools(), [creations]);
   let tools = TOOLS.filter((t) => t.tab === tab);
+  // 营造页：按分类筛选（~180 件 Apollo 建筑 + 拆除橡皮擦）
+  if (tab === 'builds' && buildCat === 'erase') {
+    tools = TOOLS.filter((t) => t.tab === 'builds' && t.id === 'build_erase');
+  } else if (tab === 'builds' && buildCat !== 'all') {
+    tools = TOOLS.filter((t) => t.tab === 'builds' && t.id.startsWith(`build_`) && t.id !== 'build_erase' && APOLLO_CAT_OF_TOOL[t.id] === buildCat);
+  }
   // 造物工具注入：pinned 物种 → 生物页/动物页；pinned 神物 → 宝物页「全部」分类
   if (tab === 'creatures' || tab === 'animals') {
     tools = [...tools, ...creTools.filter((t) => t.tab === tab)];
@@ -405,6 +413,7 @@ export function Toolbar() {
     );
   const showBrush = tool !== 'select' && (TOOL_BY_ID[tool]?.brush || tool === 'plague' || tool === 'river' || tool === 'oasis');
   const isItems = tab === 'items';
+  const isBuilds = tab === 'builds';
   // 物品按钮：按稀有度染色边框
   const rarityBorder = (id: string): string => {
     if (!id.startsWith('item_')) return '';
@@ -581,6 +590,31 @@ export function Toolbar() {
                   <span className="su-vline !my-1" aria-hidden />
                 </>
               )}
+              {isBuilds && (
+                <>
+                  {BUILD_CATS.map((c) => {
+                    const active = buildCat === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setBuildCat(c.id)}
+                        aria-pressed={active}
+                        className={`mb-0.5 flex h-9 shrink-0 items-center gap-1 rounded-[10px] border px-1.5 text-[10px] font-semibold tracking-wide transition-colors ${
+                          active
+                            ? 'border-[#c8964a] bg-[rgba(217,163,90,0.16)] text-[#e6ba6c]'
+                            : 'border-[rgba(214,178,120,0.16)] bg-[rgba(50,42,31,0.55)] text-[#8f836a] hover:border-[rgba(214,178,120,0.36)] hover:text-[#f1e8d6]'
+                        }`}
+                      >
+                        <PixelIcon icon={c.icon} size={14} />
+                        {c.label}
+                      </button>
+                    );
+                  })}
+                  <span className="mb-2 shrink-0 font-mono text-[10px] text-[#75694f]">{APOLLO_BUILD_COUNT} 件</span>
+                  <span className="su-vline !my-1" aria-hidden />
+                </>
+              )}
               {tools.map((t) => {
                 const active = tool === t.id;
                 const rb = rarityBorder(t.id);
@@ -609,6 +643,9 @@ export function Toolbar() {
                           style={!active && (rb || creTint) ? { borderColor: rb || creTint || undefined } : undefined}
                         >
                           <PixelIcon icon={creEntry ? creIcon(creEntry) : t.icon} size={22} />
+                          {isBuilds && t.id.startsWith('build_') && t.id !== 'build_erase' && (
+                            <ApolloIcon kind={t.id.slice(6)} size={26} />
+                          )}
                           {creTint && <span className="absolute left-1 top-1 h-1.5 w-1.5 rounded-full" style={{ backgroundColor: creTint }} aria-hidden />}
                           <span
                             className="max-w-[46px] truncate text-[8.5px] font-bold uppercase tracking-wide"

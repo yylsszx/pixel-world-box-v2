@@ -1,8 +1,9 @@
 // ============ WorldBox Replica — Rendering pipeline ============
-import type { Army, Building, Effect, Unit } from './types';
+import type { Army, Building, DecorBuilding, Effect, Unit } from './types';
 import { T, R, RACES } from './types';
 import { drawArtUnit, drawArtShadow, isArtUnit } from './art/draw';
 import { drawArtBuilding } from './art/structures';
+import { drawApolloDecor } from './art/apollo-draw';
 import { drawArtTree, drawFarTreesArt, treeAt, type ForestCtx } from './art/vegetation';
 import { drawDragon, drawFire, drawPerson, drawSheep, drawTornado, drawWolf, drawBear, drawDeer, drawPenguin, drawCamel, drawScorpion, drawSnake, drawSnowWolf, drawBoat, drawSkeleton, drawDemon, drawAngel, drawPhoenix, drawEnt, drawLich, drawHydra, drawMage, drawItem, drawTroll, drawOgre, drawWhiteWalker, drawVampire, drawKraken, drawSandworm, drawBasilisk, drawCaravan, drawEmergentCreature, drawEmergentMonster, drawPersonFine, drawQuadFine, drawChicken, drawPig, drawRabbit, drawFox, drawFish, drawCrab, drawTurtle, drawShark, drawHorse, drawEagle, drawPlane } from './sprites';
 import { visCacheFor } from './emergence';
@@ -972,6 +973,7 @@ let lastWcClear: { x0: number; y0: number; x1: number; y1: number } | null = nul
 // ============ v0.94 深度排序基础设施（建筑/树/单位统一 y 序 —— 根除重叠错序） ============
 /** 帧级复用集合/数组（免每帧分配；length=0 / clear() 复位） */
 const visBldScratch: Building[] = [];
+const visDecorScratch: DecorBuilding[] = [];
 const visUnitScratch: Unit[] = [];
 const farTreeScratch: number[] = [];
 const nearTreeScratch: number[] = [];
@@ -998,12 +1000,12 @@ function stampNearTrees(engine: GameEngine, x: number, y: number, r: number) {
     }
   }
 }
-type DepthItem = { y: number; u?: Unit; b?: Building; ti?: number };
+type DepthItem = { y: number; u?: Unit; b?: Building; ti?: number; d?: DecorBuilding };
 const depthPool: DepthItem[] = [];
 const depthList: DepthItem[] = [];
-function depthItem(y: number, u?: Unit, b?: Building, ti?: number): DepthItem {
+function depthItem(y: number, u?: Unit, b?: Building, ti?: number, d?: DecorBuilding): DepthItem {
   const it = depthPool[depthList.length] ?? (depthPool[depthList.length] = { y: 0 });
-  it.y = y; it.u = u; it.b = b; it.ti = ti;
+  it.y = y; it.u = u; it.b = b; it.ti = ti; it.d = d;
   depthList.push(it); // ← 池项入列（漏写 push = 整个排序 pass 空转）
   return it;
 }
@@ -1744,6 +1746,13 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   // v0.97：森林上下文一次构建（seed + 气候场 → 林相噪声/物种/抖动全部确定性）
   const forestCtx: ForestCtx = { seed: engine.seed, temp: engine.tempMap, moist: engine.moistMap };
   depthList.length = 0;
+  const visD = visDecorScratch;
+  visD.length = 0;
+  for (const d of engine.decors) {
+    if (d.x < x0 - 3 || d.x > x1 + 3 || d.y < y0 - 3 || d.y > y1 + 4) continue;
+    visD.push(d);
+  }
+  for (let k = 0; k < visD.length; k++) depthItem(visD[k].y + 0.9, undefined, undefined, undefined, visD[k]);
   for (let k = 0; k < visB.length; k++) depthItem(visB[k].y + 0.9, undefined, visB[k], undefined);
   for (let k = 0; k < visU.length; k++) depthItem(visU[k].ry ?? visU[k].y, visU[k], undefined, undefined);
   for (let k = 0; k < nearTreeScratch.length; k++) depthItem(((nearTreeScratch[k] / 256) | 0) + 0.85, undefined, undefined, nearTreeScratch[k]);
@@ -1754,6 +1763,9 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
       if (it.u !== undefined) {
         wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（×2 精灵坐标系）
         drawUnitSprite(engine, it.u, wc);
+      } else if (it.d !== undefined) {
+        wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（apollo 装饰内部包 0.25 → 8px/格）
+        drawApolloDecor(wc, engine, it.d);
       } else if (it.b !== undefined) {
         wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 建筑在内部包 0.25 → 8px/格）
         const b = it.b;
@@ -2549,7 +2561,7 @@ function drawUnitBody(engine: GameEngine, u: Unit, def: (typeof RACES)[number], 
   const tier = _lodTier;
 
   // —— P2：水生精灵水面门控（离水不画 —— 防御性：正常情况下引擎保证栖息地） ——
-  if (def.sprite === 'fish' || def.sprite === 'turtle' || def.sprite === 'shark') {
+  if (def.sprite === 'fish' || def.sprite === 'turtle' || def.sprite === 'shark' || def.sprite === 'whale' || def.sprite === 'crocodile') {
     if (!onWaterTile(engine, u, false)) return;
   } else if (def.sprite === 'crab' && !onWaterTile(engine, u, true)) {
     return;

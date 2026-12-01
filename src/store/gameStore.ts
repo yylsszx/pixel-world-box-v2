@@ -490,6 +490,9 @@ interface GameStore {
   /** 宝物工具分类筛选（items 标签页内：全部/武器/护甲/…） */
   itemCat: 'all' | 'chest' | 'wep' | 'arm' | 'hlm' | 'shd' | 'bts' | 'rng' | 'amu';
   setItemCat: (c: 'all' | 'chest' | 'wep' | 'arm' | 'hlm' | 'shd' | 'bts' | 'rng' | 'amu') => void;
+  /** 营造工具分类筛选（builds 标签页内：全部/民居/商铺/…/拆除） */
+  buildCat: 'all' | 'homes' | 'shops' | 'civic' | 'faith' | 'towers' | 'farm' | 'industry' | 'landmarks' | 'modern' | 'props' | 'erase';
+  setBuildCat: (c: 'all' | 'homes' | 'shops' | 'civic' | 'faith' | 'towers' | 'farm' | 'industry' | 'landmarks' | 'modern' | 'props' | 'erase') => void;
   // ---------------- 42-c 门面体验（标题屏 boot 流程 + 新手引导） ----------------
   /** 启动阶段：'title' = 标题主菜单（背后世界持续运行），'game' = 进入游戏 HUD */
   boot: 'title' | 'game';
@@ -821,6 +824,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   devMode: false,
   showDev: false,
   itemCat: 'chest',
+  buildCat: 'all',
   picking: null,
   // ---------------- 42-c 门面体验 ----------------
   boot: 'title',
@@ -1602,6 +1606,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
   setItemCat: (c) => {
     set({ itemCat: c });
+  },
+  setBuildCat: (c) => {
+    set({ buildCat: c });
   },
 
   // ---------------- 42-c 门面体验：标题屏 boot 流程 ----------------

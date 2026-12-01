@@ -91,6 +91,41 @@ export const R = {
   EAGLE: 42,
   /** 巡逻机：航空引擎科技后文明升空的侦察双翼机（绕首都巡航，不参战） */
   PLANE: 43,
+  // —— Apollo 动物全库补齐（ID 44-60：THB pixel-fauna 十七新元素——牛猫鸭鳄猴/山羊象狮斑马/北极熊袋鼠猫头鹰/蜜蜂青蛙鯨/外星人飞碟）——
+  /** 牛：温顺的大型家畜，草原与村边的白色花斑兽 */
+  COW: 44,
+  /** 猫：敏捷的小猎手，捕食兔与鼠 */
+  CAT: 45,
+  /** 鸭：水畔成群的家禽，嘎嘎嘎 */
+  DUCK: 46,
+  /** 鳄：水岸伏击者，静伏如浮木，突袭咬合 */
+  CROCODILE: 47,
+  /** 猴：森林里的机灵灵长，成群荡摔嬉闹 */
+  MONKEY: 48,
+  /** 山羊：攀山走崖的顽强食草兽 */
+  GOAT: 49,
+  /** 象：厚皮长鼻的巨兽，象群所至百兽让路 */
+  ELEPHANT: 50,
+  /** 狮：草原之王，狮群协同狩猎 */
+  LION: 51,
+  /** 斑马：黑白条纹的草原飞毛腿 */
+  ZEBRA: 52,
+  /** 北极熊：雪原霸主，猎食企鹅与海豹 */
+  POLAR_BEAR: 53,
+  /** 袋鼠：草原跳跃健将，育儿袋里揣着幼崽 */
+  KANGAROO: 54,
+  /** 猫头鹰：夜行猛禽，悄然俯冲捕获兔与鼠 */
+  OWL: 55,
+  /** 蜜蜂：花间授粉的微型飞匠，为农田带来丰收 */
+  BEE: 56,
+  /** 蛙：湿地鸣客，雨后合唱响彻沼泽 */
+  FROG: 57,
+  /** 鲸：海洋巨灵，温和地巡游深海 */
+  WHALE: 58,
+  /** 外星人：星际来客，意图不明的绿色小怪 */
+  ALIEN: 59,
+  /** 飞碟：不明飞行物，盘旋于天际的金属碟影 */
+  UFO: 60,
 } as const;
 export type RaceId = (typeof R)[keyof typeof R];
 
@@ -132,7 +167,8 @@ export interface RaceDef {
   speed: number; // tiles per tick
   maxAge: number; // in game years
   repro: number; // reproduction chance per update
-  sprite: 'person' | 'sheep' | 'wolf' | 'bear' | 'dragon' | 'deer' | 'penguin' | 'camel' | 'scorpion' | 'snake' | 'snowwolf' | 'skeleton' | 'demon' | 'mage' | 'troll' | 'ogre' | 'whitewalker' | 'vampire' | 'kraken' | 'sandworm' | 'basilisk' | 'angel' | 'phoenix' | 'ent' | 'lich' | 'hydra' | 'chicken' | 'pig' | 'rabbit' | 'fox' | 'fish' | 'crab' | 'turtle' | 'shark' | 'horse' | 'eagle' | 'plane';
+  sprite: 'person' | 'sheep' | 'wolf' | 'bear' | 'dragon' | 'deer' | 'penguin' | 'camel' | 'scorpion' | 'snake' | 'snowwolf' | 'skeleton' | 'demon' | 'mage' | 'troll' | 'ogre' | 'whitewalker' | 'vampire' | 'kraken' | 'sandworm' | 'basilisk' | 'angel' | 'phoenix' | 'ent' | 'lich' | 'hydra' | 'chicken' | 'pig' | 'rabbit' | 'fox' | 'fish' | 'crab' | 'turtle' | 'shark' | 'horse' | 'eagle' | 'plane'
+    | 'cow' | 'cat' | 'duck' | 'crocodile' | 'monkey' | 'goat' | 'elephant' | 'lion' | 'zebra' | 'polar_bear' | 'kangaroo' | 'owl' | 'bee' | 'frog' | 'whale' | 'alien' | 'ufo';
   /** 可驯服（马）：驯马科技后可被文明征为坐骑（骑兵） */
   tamable?: boolean;
   /** 空中悬停高度（鹰/巡逻机：渲染抬升 + 地面阴影，飞行者专属） */
@@ -214,6 +250,24 @@ export const RACES: Record<number, RaceDef> = {
   [R.HORSE]: { key: 'horse', name: '马', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, tamable: true, hp: 42, dmg: 4, speed: 0.145, maxAge: 30, repro: 0.004, sprite: 'horse', archetype: '草原骏足：群居奔行，驯马之术后成为文明的坐骑' },
   [R.EAGLE]: { key: 'eagle', name: '鹰', isCiv: false, hostile: false, flying: true, predator: true, undead: false, lavaImmune: false, soar: true, hp: 26, dmg: 7, speed: 0.13, maxAge: 28, repro: 0.003, sprite: 'eagle', archetype: '高空猛禽：盘旋搜索，俯冲捕食兔/鸡/鱼' },
   [R.PLANE]: { key: 'plane', name: '巡逻机', isCiv: false, hostile: false, flying: true, predator: false, undead: false, lavaImmune: false, soar: true, hp: 55, dmg: 0, speed: 0.16, maxAge: 9999, repro: 0, sprite: 'plane', archetype: '双翼侦察机：绕首都巡航，为文明提供侦察预警' },
+  // —— Apollo 动物全库（THB pixel-fauna 1:1 移植；生态位与 stats 对标既有同型物种）——
+  [R.COW]: { key: 'cow', name: '牛', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 30, dmg: 2, speed: 0.035, maxAge: 24, repro: 0.003, sprite: 'cow', archetype: '白色花斑的大型家畜：温顺合群，草原最常见的重量级食草兽' },
+  [R.CAT]: { key: 'cat', name: '猫', isCiv: false, hostile: false, flying: false, predator: true, undead: false, lavaImmune: false, hp: 16, dmg: 3, speed: 0.118, maxAge: 16, repro: 0.002, sprite: 'cat', archetype: '敏捷的小猎手：昼伏夜出，捕食兔与一切毛茸茸的小兽' },
+  [R.DUCK]: { key: 'duck', name: '鸭', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 12, dmg: 1, speed: 0.055, maxAge: 14, repro: 0.004, sprite: 'duck', archetype: '水畔成群的家禽：绿首白身，嘎嘎声里觅食虫草' },
+  [R.CROCODILE]: { key: 'crocodile', name: '鳄', isCiv: false, hostile: false, flying: false, predator: true, undead: false, lavaImmune: false, aquatic: true, reach: 1.2, hp: 62, dmg: 15, speed: 0.045, maxAge: 50, repro: 0.0018, sprite: 'crocodile', archetype: '水岸伏击者：静伏如浮木，突袭咬合猎物拖入水中' },
+  [R.MONKEY]: { key: 'monkey', name: '猴', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 18, dmg: 2, speed: 0.108, maxAge: 26, repro: 0.004, sprite: 'monkey', archetype: '森林灵长：成群嬉闹，捡食果子的机灵鬼' },
+  [R.GOAT]: { key: 'goat', name: '山羊', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 22, dmg: 2, speed: 0.058, maxAge: 20, repro: 0.0035, sprite: 'goat', archetype: '攀山走崖的顽强食草兽：哪里有草哪里就有它' },
+  [R.ELEPHANT]: { key: 'elephant', name: '象', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 170, dmg: 16, speed: 0.04, maxAge: 60, repro: 0.0008, sprite: 'elephant', archetype: '厚皮长鼻的巨兽：从不主动伤人，但被激怒时无兽可挡' },
+  [R.LION]: { key: 'lion', name: '狮', isCiv: false, hostile: false, flying: false, predator: true, undead: false, lavaImmune: false, hp: 82, dmg: 20, speed: 0.1, maxAge: 30, repro: 0.0015, sprite: 'lion', archetype: '草原之王：鬃毛如冕，狮群协同狩猎斑马与牛' },
+  [R.ZEBRA]: { key: 'zebra', name: '斑马', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 26, dmg: 2, speed: 0.115, maxAge: 22, repro: 0.003, sprite: 'zebra', archetype: '黑白条纹的草原飞毛腿：狮群最钟爱的猎物' },
+  [R.POLAR_BEAR]: { key: 'polar_bear', name: '北极熊', isCiv: false, hostile: false, flying: false, predator: true, undead: false, lavaImmune: false, hp: 115, dmg: 22, speed: 0.055, maxAge: 45, repro: 0.0012, sprite: 'polar_bear', archetype: '雪原霸主：白毛巨掌，猎食企鹅与一切闯入雪原的小兽' },
+  [R.KANGAROO]: { key: 'kangaroo', name: '袋鼠', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 32, dmg: 4, speed: 0.128, maxAge: 24, repro: 0.003, sprite: 'kangaroo', archetype: '草原跳跃健将：强健的后腿与育儿袋是它的名片' },
+  [R.OWL]: { key: 'owl', name: '猫头鹰', isCiv: false, hostile: false, flying: true, predator: true, undead: false, lavaImmune: false, hp: 15, dmg: 4, speed: 0.09, maxAge: 18, repro: 0.002, sprite: 'owl', archetype: '夜行猛禽：悄然无声的俯冲，兔与蛙的梦魘' },
+  [R.BEE]: { key: 'bee', name: '蜜蜂', isCiv: false, hostile: false, flying: true, predator: false, undead: false, lavaImmune: false, hp: 5, dmg: 1, speed: 0.138, maxAge: 8, repro: 0.006, sprite: 'bee', archetype: '花间授粉的微型飞匠：蜂群过处，农田欣欣向荣' },
+  [R.FROG]: { key: 'frog', name: '蛙', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 9, dmg: 1, speed: 0.072, maxAge: 10, repro: 0.005, sprite: 'frog', archetype: '湿地鸣客：雨后合唱响彻沼泽，蛇与猫头鹰的点心' },
+  [R.WHALE]: { key: 'whale', name: '鲸', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, aquatic: true, reach: 1.5, hp: 420, dmg: 8, speed: 0.045, maxAge: 120, repro: 0.0004, sprite: 'whale', archetype: '海洋巨灵：温和地巡游深海，喷出的水柱是海员的路标' },
+  [R.ALIEN]: { key: 'alien', name: '外星人', isCiv: false, hostile: true, flying: false, predator: false, undead: false, lavaImmune: false, hp: 72, dmg: 12, speed: 0.08, maxAge: 9999, repro: 0, sprite: 'alien', archetype: '星际来客：绿色小身躯里藏着对这颗星球的好奇与野心' },
+  [R.UFO]: { key: 'ufo', name: '飞碟', isCiv: false, hostile: true, flying: true, predator: false, undead: false, lavaImmune: false, hp: 130, dmg: 8, speed: 0.12, maxAge: 9999, repro: 0, sprite: 'ufo', archetype: '不明飞行物：天际盘旋的金属碟影，光束所及皆为实验品' },
 };
 
 // ---------------- 种族系统 v2：种族关系（Race Relations） ----------------
@@ -905,6 +959,22 @@ export interface Building {
   x: number;
   y: number;
   kind: BuildKind;
+  civ: number;
+}
+
+/** 营造装饰建筑（Apollo 图鉴：神明手放 + 文明点缀；纯视觉不入战斗/经济） */
+export interface DecorBuilding {
+  id: number;
+  /** Apollo 建筑名（'Well' / 'Pagoda' …，见 art/apollo/registry） */
+  kind: string;
+  /** 脚印中心格（tile 坐标） */
+  x: number;
+  y: number;
+  /** 0-7 变体（确定性外观轮换） */
+  variant: number;
+  /** 来源：god = 神明手放（可撤）/ civ = 文明点缀（随国生灭） */
+  src: 'god' | 'civ';
+  /** src=civ 时的所属文明（灭国时回收）；god = -1 */
   civ: number;
 }
 
@@ -1944,6 +2014,9 @@ export interface SaveDataV2 {
   /** RLE 压缩的数组：值-次数对交替，Uint16Array 的 base64 */
   terrain: string;
   variant: string;
+  /** 营造装饰建筑（Apollo 图鉴；旧档缺省 = 空） */
+  decors?: DecorBuilding[];
+  decorSeq?: number;
   /** Int16Array owner 按字节视图 RLE */
   owner: string;
   building: string;

@@ -233,6 +233,22 @@ export function generateWorld(seed: number, params?: WorldGenParams): WorldGenRe
   trySpawn(R.CRAB, 10, [2, 4], T.SAND, 2);  // 蟹：限邻水沙滩（2 格内有水）
   trySpawn(R.TURTLE, 9, [2, 4], T.DEEP);    // 龟：海洋游荡
   trySpawn(R.SHARK, 6, [1, 2], T.DEEP);     // 鲨鱼：深海独行猎手
+  // —— Apollo 动物全库（THB pixel-fauna 十七新元素的开局播种；外星人/飞碟为神明专属不播）——
+  trySpawn(R.COW, 8, [2, 4], T.GRASS);        // 牛：草原花斑家畜
+  trySpawn(R.DUCK, 7, [2, 4], T.SAND, 2);     // 鸭：邻水沙滩的水畔家禽
+  trySpawn(R.MONKEY, 7, [3, 5], T.FOREST);    // 猴：森林灵长
+  trySpawn(R.GOAT, 7, [2, 4], T.MOUNTAIN, 3); // 山羊：山麓食草兽（邻山容差 3 格）
+  trySpawn(R.ELEPHANT, 4, [1, 2], T.GRASS);   // 象：草原巨兽（稀少）
+  trySpawn(R.ZEBRA, 7, [3, 5], T.GRASS);      // 斑马：草原条纹群
+  trySpawn(R.KANGAROO, 6, [2, 4], T.GRASS);   // 袋鼠：草原跳兽
+  trySpawn(R.BEE, 6, [4, 7], T.GRASS);        // 蜜蜂：花间蜂群
+  trySpawn(R.FROG, 6, [3, 5], T.SWAMP);       // 蛙：沼泽鸣客
+  trySpawn(R.CAT, 5, [1, 2], T.FOREST);       // 猫：林缘小猎手
+  trySpawn(R.LION, 5, [1, 3], T.GRASS);       // 狮：草原狮群
+  trySpawn(R.POLAR_BEAR, 4, [1, 2], T.SNOW);  // 北极熊：雪原霸主
+  trySpawn(R.CROCODILE, 5, [1, 2], T.WATER);  // 鳄：水岸伏击者
+  trySpawn(R.OWL, 5, [1, 2], T.FOREST);       // 猫头鹰：夜行猛禽
+  trySpawn(R.WHALE, 4, [1, 2], T.DEEP);       // 鲸：深海巨灵（稀少）
   // 鲨鱼锚定鱼群：远洋独行猎手的猎场 = 鱼群巡游处 —— 随机深水的鲨鱼追不上 24 格外的鱼群
   // （Task 96 实测：距猎物 6 格饿毙），开局落位必须跟着鱼群走，否则整代猎手饿毙在猎场路上
   {
