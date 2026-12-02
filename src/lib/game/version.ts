@@ -1,7 +1,7 @@
 // ============ 版本与更新日志（设置中心「关于」节 + 标题屏版本徽章共用） ============
 
 /** 当前游戏版本（预览版阶段：主版本.轮次-preview） */
-export const GAME_VERSION = 'v1.3.2';
+export const GAME_VERSION = 'v1.4.0';
 
 /** 更新日志条目：版本号 + 日期 + 玩家视角要点（新条目在最前） */
 export interface ChangelogEntry {
@@ -11,6 +11,17 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    ver: 'v1.4.0',
+    date: '2026-12-02',
+    items: [
+      '【军事：航母联队防空伞】战舰进入支援阵位，为本国近岸陆军军团提供区域防空；联队 CAP 覆盖伞域拦截、锋线上空驻巡与护航例外',
+      '【军事：多军团战线协同】军团会根据战线承诺改道驰援会战，终局自动回落，避免无序拥挤',
+      '【性能：对账表化】p2tab 采用 wild/spb 双脏标与 12 处写点收口，富世界 3000 tick 漂移审计通过',
+      '【性能：打包收尾】pack_end 稀疏清零与建筑索引指纹增量，未变化建筑表跳过重复填充',
+      '【工程：诊断与测试】新增跨路径首裂定位；TypeScript、ESLint、文明皮层 15/15、Worker 契约 16/16 通过',
+    ],
+  },
   {
     ver: 'v1.3.2',
     date: '2026-12-02',
