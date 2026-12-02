@@ -486,7 +486,7 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    3 // v0.99：新增物理/大气内核段与导出（旧段偏移不变，Stage-1 scan ABI 不变）
+    4 // v1.3：cell 列改核内现算（pack_end 从 x/y 构建 counting 网格；JS pack2 停灌 cell——两侧必须同版本成对更新）
 }
 
 #[no_mangle]
@@ -938,6 +938,9 @@ pub extern "C" fn wb_pack_end(n: u32) {
     st.live_len = n as u32;
     let cells = st.cells as usize;
     let cs = st.offs[OFF_CELL_START as usize] as usize;
+    // v1.3（Phase 1 镜像税首刀）：cell 不再由 JS 逐单位灌包——核内从 x/y 现算
+    // （calc_cell 与 JS pack2 旧代码 trunc+clamp 逐字一致，位等不破坏；JS 侧热循环省 1 写 + 分支链）
+    let (bwi, bhi) = (st.bw as i32, st.bh as i32);
     unsafe {
         for i in 0..=cells {
             let p = st.arena.as_mut_ptr().add(cs + i * 4) as *mut u32;
@@ -945,7 +948,7 @@ pub extern "C" fn wb_pack_end(n: u32) {
         }
     }
     for s in 0..n {
-        let c = u32_at(OFF_UCELL, s) as usize;
+        let c = units::calc_cell(f64_at(OFF_UX, s), f64_at(OFF_UY, s), bwi, bhi) as usize;
         if c >= cells {
             continue;
         }
@@ -976,7 +979,7 @@ pub extern "C" fn wb_pack_end(n: u32) {
     }
     let ci = st.offs[OFF_CELL_ITEMS as usize] as usize;
     for s in 0..n {
-        let c = u32_at(OFF_UCELL, s) as usize;
+        let c = units::calc_cell(f64_at(OFF_UX, s), f64_at(OFF_UY, s), bwi, bhi) as usize;
         if c >= cells {
             continue;
         }

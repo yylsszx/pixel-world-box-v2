@@ -641,7 +641,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 3) throw new Error('wbcore v3 mismatch'); // v0.99：物理/大气内核 ABI
+        if (ex.wb_version() !== 4) throw new Error('wbcore v4 mismatch'); // v1.3：cell 列核内现算（旧 wasm 读已停灌的 cell 列会拿脏数据——必须成对更新）
         this.ex = ex;
         this.ready = true;
       } catch (e) {
@@ -1192,11 +1192,8 @@ class WbBatch {
       this.vUrad[i] = u.trait === 'giant' ? 0.62
         : mh !== undefined && mh >= 300 ? 0.62
         : this.raceRad[rRace];
-      // cell
-      let cx = (u.x / 4) | 0; let cy = (u.y / 4) | 0;
-      if (cx > maxX) cx = maxX; else if (cx < 0) cx = 0;
-      if (cy > maxY) cy = maxY; else if (cy < 0) cy = 0;
-      this.vUcell[i] = cy * bw + cx;
+      // v1.3：cell 列停灌——wb_pack_end 已在核内从 x/y 现算（calc_cell 位精确），
+      // 热循环省去每单位的除法/分支链/typed-array 写（1200 单位/tick ≈ 0.03-0.05ms）
     }
     } // WP_HOT 结束
     this.stats.p2hot = this.stats.p2hot * 0.9 + (performance.now() - tHot0) * 0.1;
@@ -1219,9 +1216,11 @@ class WbBatch {
         // Task 50：虚拟船 —— ①商队单位：cvn 列错位遗产，Rust 读不到真值，伪装 boat=1 → BAIL_BOAT → JS 全逻辑接力（位等）；
         // ②克拉肯（race 25）：Rust 倾覆分支写 12B 变体海难 EVT（与 48B 读取方错位 36 字节 → 动作流灾难性错位）——
         //   虚拟船化后克拉肯全部走 JS 参考路径，12B 写入路径彻底不可达。
+        // v1.3：军用载具（战机/战舰/航母/轰炸机）——空海军全 JS 通道（与 engine.isBoatLike 谓词逐字同步）。
         // 根因链：OFF_UCVN 列 TS i32/步长4 vs Rust f64/步长8 —— u_caravan0 读乱位垃圾 → CVMKT[垃圾] 越界读 → 每帧 WASM OOB。
         // 休眠 cvn 列（恒 0）后 u_caravan0 恒≤0/NaN→0，Rust 商队逻辑全部休眠，永不越界。
-        const vb = (!u.boat && ((u.caravan ?? 0) > 0 || RACES[u.race]?.sprite === 'kraken' || RACES[u.race]?.sprite === 'plane')) ? 1 : 0;
+        const spR = RACES[u.race]?.sprite;
+        const vb = (!u.boat && ((u.caravan ?? 0) > 0 || spR === 'kraken' || spR === 'plane' || spR === 'warship' || spR === 'carrier' || spR === 'bomber')) ? 1 : 0;
         R.boat[i] = (u.boat || vb) ? 1 : 0; R.btl[i] = u.boatTTL ?? 0; R.cvn[i] = 0;
         this.virtBoat[i] = vb;
         R.army[i] = u.army ?? -1;

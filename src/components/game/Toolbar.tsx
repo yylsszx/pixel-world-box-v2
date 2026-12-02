@@ -27,6 +27,7 @@ const tabIcons: Record<ToolTab, string> = {
   powers: 'heal',
   items: 'chest',
   builds: 'build_all',
+  military: 'warship',
 };
 
 type ItemCat = 'chest' | 'all' | 'wep' | 'arm' | 'hlm' | 'shd' | 'bts' | 'rng' | 'amu';

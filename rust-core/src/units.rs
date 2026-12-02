@@ -749,7 +749,7 @@ fn arena_append() -> usize {
 
 // cell 计算（与 TS rebuildBuckets 同式）
 #[inline(always)]
-fn calc_cell(x: f64, y: f64, bw: i32, bh: i32) -> u32 {
+pub(crate) fn calc_cell(x: f64, y: f64, bw: i32, bh: i32) -> u32 {
     let cx = js_min(bw as f64 - 1.0, js_max(0.0, (x / 4.0).floor())) as i32;
     let cy = js_min(bh as f64 - 1.0, js_max(0.0, (y / 4.0).floor())) as i32;
     (cy * bw + cx) as u32

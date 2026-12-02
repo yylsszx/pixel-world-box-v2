@@ -33,6 +33,8 @@ import {
 import {
   CANOE_A, CANOE_B, CANOE_PAL, SAILBOAT_A, SAILBOAT_B, SAILBOAT_PAL, STEAMER_A, STEAMER_B, STEAMER_PAL,
   CARAVAN_A, CARAVAN_B, CARAVAN_PAL, PLANE_A, PLANE_B, PLANE_PAL,
+  WARSHIP_A, WARSHIP_B, WARSHIP_PAL, CARRIER_A, CARRIER_B, CARRIER_PAL,
+  BOMBER_A, BOMBER_B, BOMBER_PAL,
 } from './vehicles'
 import {
   paintHelmetArt, paintShieldArt, paintArmorArt, paintCapeArt, paintWeaponArt, paintStandardArmsArt,
@@ -132,6 +134,7 @@ export function isArtUnit(def: { sprite: string } | undefined, u?: Unit): boolea
   if (u && (u.boat || (u.caravan ?? 0) > 0)) return true
   if (def.sprite === 'person') return true
   if (def.sprite === 'plane') return true
+  if (def.sprite === 'warship' || def.sprite === 'carrier' || def.sprite === 'bomber') return true
   if (PERSON_RACE_LOOKUP.has(def.sprite)) return true
   return SPRITES[def.sprite] !== undefined
 }
@@ -217,6 +220,10 @@ export function drawArtUnit(engine: GameEngine, u: Unit, def: (typeof RACES)[num
       drawArtPerson(engine, u, def, wc, tier, armLv, fc)
     } else if (sprite === 'plane') {
       drawPlaneArt(engine, u, wc, fc)
+    } else if (sprite === 'warship' || sprite === 'carrier') {
+      drawShipArt(engine, u, wc, fc, sprite === 'carrier')
+    } else if (sprite === 'bomber') {
+      drawBomberArt(engine, u, wc, fc)
     } else {
       drawGridUnit(engine, u, def, wc, fc)
     }
@@ -658,6 +665,63 @@ function drawPlaneArt(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2D,
   if (civ && civ.alive) {
     wc.fillStyle = civ.colorHex
     wc.fillRect(artX - (mirror ? -3 : 3), artY - bob + 3, 2, 2)
+  }
+}
+
+// —— 战舰/航母（v1.3 空海军：钢灰舰体在海面起伏，炮口烟与舰艏浪随帧而动） ——
+function drawShipArt(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2D, fc: number, carrier: boolean): void {
+  const rx = u.rx ?? u.x
+  const ry = u.ry ?? u.y
+  const artX = rx * 8
+  const artFeet = ry * 8 + 7
+  const key = carrier ? 'carrier' : 'warship'
+  const frames = carrier ? [CARRIER_A, CARRIER_B] : [WARSHIP_A, WARSHIP_B]
+  const pal = carrier ? CARRIER_PAL : WARSHIP_PAL
+  const g = frames[(fc >> 3) & 1]
+  const mirror = !!u.flip
+  const cv = bakedSprite(key, g, pal, true, mirror, false)
+  if (!cv) return
+  const bob = Math.sin(fc / 10 + u.id) * 1.2
+  wc.drawImage(cv, artX - (cv.width >> 1), artFeet - cv.height + 2 - bob)
+  // 舰艏浪花（航行中才起浪）
+  if (u.lx !== undefined && (u.lx !== u.x || u.ly !== u.y)) {
+    wc.fillStyle = 'rgba(235,242,246,0.75)'
+    const wx = artX + (mirror ? (cv.width >> 1) - 1 : -(cv.width >> 1) + 1)
+    wc.fillRect(wx, artFeet - 1 - bob, 2, 1)
+    wc.fillRect(wx + (mirror ? 2 : -2), artFeet - bob, 1, 1)
+  }
+  // 舰艏旗（王国色）
+  const civ = u.civ >= 0 ? engine.civs[u.civ] : null
+  if (civ && civ.alive) {
+    wc.fillStyle = civ.colorHex
+    wc.fillRect(artX + (mirror ? -9 : 7), artFeet - cv.height - 2 - bob, 2, 3)
+  }
+  // 主炮炮口焰（shellCd 刚回落时的一瞬）
+  if ((u.shellCd ?? 0) > 18) {
+    wc.fillStyle = '#ffd93d'
+    wc.fillRect(artX - 1, artFeet - cv.height + 2 - bob, 2, 2)
+  }
+}
+
+// —— 轰炸机（v1.3：比重战斗机大一圈的双引擎重机，飞得更高） ——
+function drawBomberArt(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2D, fc: number): void {
+  const rx = u.rx ?? u.x
+  const ry = u.ry ?? u.y
+  const artX = rx * 8
+  const artY = ry * 8 - 14
+  const g = ((fc >> 2) & 1) === 0 ? BOMBER_A : BOMBER_B
+  const mirror = !!u.flip
+  const cv = bakedSprite('bomber', g, BOMBER_PAL, true, mirror, false)
+  if (!cv) return
+  const bob = Math.sin(fc / 15 + u.id) * 1.4
+  wc.drawImage(cv, artX - (cv.width >> 1), artY - bob)
+  // 地面投影（高空的暗影）
+  wc.fillStyle = 'rgba(12,9,6,0.14)'
+  wc.fillRect(artX - 4, ry * 8 + 6, 8, 2)
+  const civ = u.civ >= 0 ? engine.civs[u.civ] : null
+  if (civ && civ.alive) {
+    wc.fillStyle = civ.colorHex
+    wc.fillRect(artX - (mirror ? -3 : 3), artY - bob + 4, 2, 2)
   }
 }
 

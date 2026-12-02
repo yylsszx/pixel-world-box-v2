@@ -118,3 +118,66 @@ export const PLANE_B: Grid = [
   '........bb......',
 ]
 export const PLANE_PAL: GridPalette = { ...SHARED_PAL, b: '#c09473', w: '#ebede9', y: '#e8c170' }
+
+// —— 战舰（v1.3：钢灰舰体 + 前后双炮塔 + 桅杆雷达 + 舰艏旗；2 帧 = 炮口烟/浪涌） ——
+export const WARSHIP_A: Grid = [
+  '.........m............',
+  '.........m............',
+  '....k....mm....k......',
+  '...kkk..mmmm..kkk.....',
+  '.gggggggggggggggggggg.',
+  'gggggggggggggggggggggg',
+  '.bbbbbbbbbbbbbbbbbbbb.',
+  '..tttttttttttttttttt..',
+]
+export const WARSHIP_B: Grid = [
+  '......w..m............',
+  '.........m............',
+  '....k....mm....k......',
+  '...kkk..mmmm..kkk.....',
+  '.gggggggggggggggggggg.',
+  'gggggggggggggggggggggg',
+  '.bbbbbbbbbbbbbbbbbbbb.',
+  '..tttttttttttttttttt..',
+]
+export const WARSHIP_PAL: GridPalette = { ...SHARED_PAL, m: '#9aa8b0', g: '#6e7f87', b: '#4a5a63', t: '#33404a', k: '#2f3a42', w: '#c7cfcc' }
+
+// —— 航空母舰（v1.3：宽平甲板 + 舰岛 + 甲板中线；2 帧 = 甲板灯闪） ——
+export const CARRIER_A: Grid = [
+  '...................ii.',
+  '...ssssssyyyysssssssi.',
+  '.sssssssssssssssssssi.',
+  'ggggggggggggggggggggg.',
+  '.bbbbbbbbbbbbbbbbbbb..',
+  '..ttttttttttttttttt...',
+]
+export const CARRIER_B: Grid = [
+  '...................ii.',
+  '...ssssssyyyysssssssi.',
+  '.sssssssssssssssssssi.',
+  'ggggggggggggggggggggg.',
+  '.bbbbbbbbbbbbbbbbbbb..',
+  '..ttttttttttttttttt...',
+]
+export const CARRIER_PAL: GridPalette = { ...SHARED_PAL, s: '#7c8a92', i: '#9aa8b0', g: '#5d6f78', b: '#46565f', t: '#313e47', y: '#e8c170' }
+
+// —— 轰炸机（v1.3：双引擎重型机；比战斗机大一号；2 帧 = 螺旋桨位错） ——
+export const BOMBER_A: Grid = [
+  '.............ww.....',
+  '......gggggggggggg..',
+  '..y..gnggg.w.ggng...',
+  '..yy.gnnggggggnng...',
+  '......gggggggggg....',
+  '.......ggggggg......',
+  '........gggg........',
+]
+export const BOMBER_B: Grid = [
+  '.ww..................',
+  '......gggggggggggg..',
+  '..y..gnggg.w.ggng...',
+  '..yy.gnnggggggnng...',
+  '......gggggggggg....',
+  '.......ggggggg......',
+  '........gggg........',
+]
+export const BOMBER_PAL: GridPalette = { ...SHARED_PAL, g: '#7d8a6e', n: '#5a6650', w: '#ebede9', y: '#e8c170' }

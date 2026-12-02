@@ -1,0 +1,30 @@
+name: CI
+# Phase 0 安全网（v1.3）：类型检查 + 单元测试 + 固定种子回放对账 + 性能剖析
+# 跨路径 parity 已知 v0.98 遗留分歧 → continue-on-error，守住「不新增」由 test:parity 输出人工对照
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 安装依赖（锁文件冻结）
+        run: npm ci --ignore-scripts --no-audit --no-fund || npm install --ignore-scripts --no-audit --no-fund
+      - name: 类型检查（tsc 零错误为准）
+        run: npx tsc --noEmit
+      - name: Lint
+        run: npx eslint src || true
+      - name: 单元测试（cortex 决定论/演化/持久化/性能）
+        run: npx tsx scripts/cortex-test.ts
+      - name: 固定种子回放对账（WASM vs JS；已知 v0.98 遗留分歧不阻塞）
+        run: node scripts/parity-run.mjs
+        continue-on-error: true
+      - name: 性能剖析（1200 单位 × 600 tick）
+        run: node scripts/v099-perf-profile.mjs 1200 600 1

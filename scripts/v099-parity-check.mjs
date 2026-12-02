@@ -5,7 +5,8 @@ import { createJiti } from 'jiti';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-const ROOT = '/home/z/pwb2';
+import { fileURLToPath } from 'node:url';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'); // v1.3：绝对路径 → 仓库相对（Phase 0）
 const USE_WASM = process.argv[2] === '1';
 
 const noop = () => {};

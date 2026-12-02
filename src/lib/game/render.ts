@@ -2465,6 +2465,10 @@ function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
  *  高度对齐（v0.94）：h 上调至与全精灵档目测一致（狼/熊/鹿等四足全精灵 3-4px 高）——
  *  跨 5.6 档时体型不再缩水一圈 */
 const ANIMAL_LOD: Record<string, [string, string, number, number]> = {
+  // —— v1.3 空海军载具（DOT 档色块：钢灰舰影/橄榄轰炸机）——
+  warship: ['#9aa8b0', '#4a5a63', 5, 3],
+  carrier: ['#7c8a92', '#46565f', 6, 3],
+  bomber: ['#7d8a6e', '#5a6650', 5, 3],
   sheep: ['#d4dde4', '#575757', 3, 3],
   wolf: ['#7a746b', '#3a342c', 4, 3],
   snowwolf: ['#d4dde4', '#9aa8b4', 4, 3],

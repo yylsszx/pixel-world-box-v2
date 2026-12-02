@@ -126,6 +126,13 @@ export const R = {
   ALIEN: 59,
   /** 飞碟：不明飞行物，盘旋于天际的金属碟影 */
   UFO: 60,
+  // —— 钢铁兵种（v1.3 空海军体系：战舰/航母/轰炸机——有实质攻击作用的载具兵种）——
+  /** 战舰：海军主力——制海权争夺、护航、猎杀、岸轰支援 */
+  WARSHIP: 61,
+  /** 航空母舰：移动机场——搭载战斗机中队，把制空权推到敌国海岸 */
+  CARRIER: 62,
+  /** 轰炸机：战略空军——对敌建筑与集群目标实施轰炸 */
+  BOMBER: 63,
 } as const;
 export type RaceId = (typeof R)[keyof typeof R];
 
@@ -167,7 +174,7 @@ export interface RaceDef {
   speed: number; // tiles per tick
   maxAge: number; // in game years
   repro: number; // reproduction chance per update
-  sprite: 'person' | 'sheep' | 'wolf' | 'bear' | 'dragon' | 'deer' | 'penguin' | 'camel' | 'scorpion' | 'snake' | 'snowwolf' | 'skeleton' | 'demon' | 'mage' | 'troll' | 'ogre' | 'whitewalker' | 'vampire' | 'kraken' | 'sandworm' | 'basilisk' | 'angel' | 'phoenix' | 'ent' | 'lich' | 'hydra' | 'chicken' | 'pig' | 'rabbit' | 'fox' | 'fish' | 'crab' | 'turtle' | 'shark' | 'horse' | 'eagle' | 'plane'
+  sprite: 'person' | 'sheep' | 'wolf' | 'bear' | 'dragon' | 'deer' | 'penguin' | 'camel' | 'scorpion' | 'snake' | 'snowwolf' | 'skeleton' | 'demon' | 'mage' | 'troll' | 'ogre' | 'whitewalker' | 'vampire' | 'kraken' | 'sandworm' | 'basilisk' | 'angel' | 'phoenix' | 'ent' | 'lich' | 'hydra' | 'chicken' | 'pig' | 'rabbit' | 'fox' | 'fish' | 'crab' | 'turtle' | 'shark' | 'horse' | 'eagle' | 'plane' | 'warship' | 'carrier' | 'bomber'
     | 'cow' | 'cat' | 'duck' | 'crocodile' | 'monkey' | 'goat' | 'elephant' | 'lion' | 'zebra' | 'polar_bear' | 'kangaroo' | 'owl' | 'bee' | 'frog' | 'whale' | 'alien' | 'ufo';
   /** 可驯服（马）：驯马科技后可被文明征为坐骑（骑兵） */
   tamable?: boolean;
@@ -249,7 +256,10 @@ export const RACES: Record<number, RaceDef> = {
   // —— 时代深化三单位（马/鹰/巡逻机）——
   [R.HORSE]: { key: 'horse', name: '马', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, tamable: true, hp: 42, dmg: 4, speed: 0.145, maxAge: 30, repro: 0.004, sprite: 'horse', archetype: '草原骏足：群居奔行，驯马之术后成为文明的坐骑' },
   [R.EAGLE]: { key: 'eagle', name: '鹰', isCiv: false, hostile: false, flying: true, predator: true, undead: false, lavaImmune: false, soar: true, hp: 26, dmg: 7, speed: 0.13, maxAge: 28, repro: 0.003, sprite: 'eagle', archetype: '高空猛禽：盘旋搜索，俯冲捕食兔/鸡/鱼' },
-  [R.PLANE]: { key: 'plane', name: '巡逻机', isCiv: false, hostile: false, flying: true, predator: false, undead: false, lavaImmune: false, soar: true, hp: 55, dmg: 0, speed: 0.16, maxAge: 9999, repro: 0, sprite: 'plane', archetype: '双翼侦察机：绕首都巡航，为文明提供侦察预警' },
+  [R.PLANE]: { key: 'plane', name: '战斗机', isCiv: false, hostile: false, flying: true, predator: false, undead: false, lavaImmune: false, soar: true, hp: 55, dmg: 12, speed: 0.16, maxAge: 9999, repro: 0, sprite: 'plane', archetype: '多用途战机：和平时期绕首都巡航侦察；战争时期拦截敌机、扫射地面、轰炸敌境' },
+  [R.WARSHIP]: { key: 'warship', name: '战舰', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, aquatic: true, hp: 320, dmg: 30, speed: 0.05, maxAge: 9999, repro: 0, sprite: 'warship', archetype: '海军主力舰：制海权争夺、商路护航、猎杀敌舰、对岸炮火支援' },
+  [R.CARRIER]: { key: 'carrier', name: '航空母舰', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, aquatic: true, hp: 520, dmg: 6, speed: 0.032, maxAge: 9999, repro: 0, sprite: 'carrier', archetype: '移动海上机场：搭载战斗机中队前出作战，自身防空火力密集' },
+  [R.BOMBER]: { key: 'bomber', name: '轰炸机', isCiv: false, hostile: false, flying: true, predator: false, undead: false, lavaImmune: false, soar: true, hp: 90, dmg: 0, speed: 0.1, maxAge: 9999, repro: 0, sprite: 'bomber', archetype: '双引擎重型轰炸机：装炸弹对敌建筑与集群实施战略轰炸，需战斗机护航' },
   // —— Apollo 动物全库（THB pixel-fauna 1:1 移植；生态位与 stats 对标既有同型物种）——
   [R.COW]: { key: 'cow', name: '牛', isCiv: false, hostile: false, flying: false, predator: false, undead: false, lavaImmune: false, hp: 30, dmg: 2, speed: 0.035, maxAge: 24, repro: 0.003, sprite: 'cow', archetype: '白色花斑的大型家畜：温顺合群，草原最常见的重量级食草兽' },
   [R.CAT]: { key: 'cat', name: '猫', isCiv: false, hostile: false, flying: false, predator: true, undead: false, lavaImmune: false, hp: 16, dmg: 3, speed: 0.118, maxAge: 16, repro: 0.002, sprite: 'cat', archetype: '敏捷的小猎手：昼伏夜出，捕食兔与一切毛茸茸的小兽' },
@@ -516,6 +526,21 @@ export interface Unit {
   beachTy?: number;
   /** 水生猎游粘性目标（猎手扑杀/导向共用：目标鱼 id，存活且 ≤40 格则粘住不换 — 不入档） */
   beachTargetId?: number;
+  // ---------------- 空海军体系（v1.3：战机/轰炸机/战舰/航母的作战状态 — 全部瞬态不入档） ----------------
+  /** 空军弹药（战机扫射/轰炸机投弹次数；0 = 返航重装——回基地/母舰上空盘旋补给） */
+  ammo?: number;
+  /** 空战/扫射攻击冷却（tick） */
+  airCd?: number;
+  /** 载机归属：母舰单位 id（undefined = 陆基，以首都为基地；航母放飞后在此重装） */
+  homeCarrier?: number;
+  /** 舰炮/岸轰冷却（tick；战舰主炮射速节流） */
+  shellCd?: number;
+  /** 战舰任务态：0 巡逻 / 1 护航 / 2 猎杀敌舰 / 3 岸轰支援 / 4 封锁敌港 */
+  shipState?: number;
+  /** 战舰粘性目标（单位 id：猎杀/护航对象缓存，避免逐 tick 重扫） */
+  shipTargetId?: number;
+  /** 扫射俯冲动画计时（tick；>0 俯冲姿态） */
+  diveT?: number;
   /** 出生时的科技伤害乘数快照（科技回溯重算基准：completeTech 按新旧差重算；不入档，读档时按当前科技初始化） */
   tDmg?: number;
   /** 出生时的科技生命乘数快照（同 tDmg） */
@@ -722,7 +747,7 @@ export interface Civ {
 }
 
 /** 外脑谕令白名单（/api/civ-brain 第三通道）：每项对应一个有限时效（10 年）的轻量引擎效果 */
-export type CivDirectiveKind = 'focus-research' | 'focus-growth' | 'seek-peace' | 'prepare-war' | 'expand-sea';
+export type CivDirectiveKind = 'focus-research' | 'focus-growth' | 'seek-peace' | 'prepare-war' | 'expand-sea' | 'naval-build' | 'air-build';
 
 /** 文明中枢人格六维（civ-brain）：war 好战 / build 筑城 / farm 重农 / trade 通商 / sea 向海 / faith 虔信
  *  来源双通道：种族底色缺省（engine.defaultBrainOf）+ 外脑年度决策（/api/civ-brain personaPatch）

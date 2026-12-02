@@ -21,7 +21,7 @@ import {
 import { PixelIcon } from './PixelIcon';
 import { ApolloIcon } from './ApolloIcon';
 import { ParamPanel } from './Toolbar';
-import { Sparkles, Eye, Sprout, PawPrint, Mountain, Zap, Gem, Landmark, ChevronUp } from 'lucide-react';
+import { Sparkles, Eye, Sprout, PawPrint, Mountain, Zap, Gem, Landmark, ChevronUp, Ship } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
 /** 图腾 → lucide 图标映射：分类不用文字，图腾语义一眼可辨
@@ -34,6 +34,7 @@ const TOTEM_ICONS: Record<ToolTab, LucideIcon> = {
   powers: Sparkles,
   items: Gem,
   builds: Landmark,
+  military: Ship,
 };
 
 /** 印记上滑唤出阈值（px）：起点 y − 当前 y 超过它才算手势，过滤滚动误触 */

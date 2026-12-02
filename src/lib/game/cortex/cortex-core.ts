@@ -12,6 +12,7 @@
 import {
   CX_ARCH_VERSION,
   CX_IN,
+  CX_NDIR,
   CX_O_W3,
   CX_OUT,
   CX_PARAMS,
@@ -41,8 +42,10 @@ export const CX_FIT_DRIFT = 0.08;
  *  k=0.8 ≈ P(Z>0.8) ≈ 21% 基线接受率——与 1/5 法则同频：真有改进空间时接受率升破 20%
  *  → σ 放大探索；接近最优时跌破 20% → σ 收缩；噪声永远打不穿裕量门（防漂移） */
 export const CX_MARGIN_K = 0.8;
-/** 停滞多少代触发 σ 脉冲 / 革新（革新 = 人格重置回本能，隐层认知保留） */
+/** 停滞多少代触发 σ 脉冲 / 精英回滚 / 革新（革新 = 人格重置回本能，隐层认知保留） */
 export const CX_STAG_PULSE = 24;
+/** v2 精英记忆回滚门槛：长期无进展 → 回滚到历史最优权重再探索（演化只进不退） */
+export const CX_STAG_ELITE = 36;
 export const CX_STAG_REVOLT = 72;
 /** value 头诚实惩罚系数（奖励中扣除） */
 export const CX_VALUE_PENALTY = 0.08;
@@ -150,6 +153,9 @@ interface CxInst {
   gen: number;
   /** 父代基线适应度（锚点；比较基准） */
   fitEMA: number;
+  /** v2 精英记忆：历史最优权重与共适应度（停滞期回滚目标——演化只进不退） */
+  bestW: Float32Array | null;
+  bestFit: number;
   /** 噪声带宽估计（|fit−基线| 的 EMA；接受裕量门用） */
   spread: number;
   /** 候选世代内累计奖励 / 累计观察窗数 */
@@ -252,6 +258,8 @@ export class CortexHost {
       sigma: CX_SIGMA0,
       gen: 0,
       fitEMA: 0,
+      bestW: null,
+      bestFit: -Infinity,
       spread: 0.05,
       candReward: 0,
       candWindows: 0,
@@ -348,10 +356,10 @@ export class CortexHost {
         // 精英透视不改写执政账本（lastValue/lastPersona 保留候选的真实状态）
         continue;
       }
-      inst.lastValue = Math.tanh(out[12]);
+      inst.lastValue = Math.tanh(out[14]);
       for (let j = 0; j < 6; j++) inst.lastPersona[j] = out[j];
-      inst.lastDirective = argmax6(out);
-      inst.lastDirP = softmaxP6(out, inst.lastDirective);
+      inst.lastDirective = argmaxDir(out);
+      inst.lastDirP = softmaxPDir(out, inst.lastDirective);
       inst.dormant = false;
       inst.lastSeenSeq = seq;
     }
@@ -393,6 +401,11 @@ export class CortexHost {
         inst.stagnation = 0;
         inst.succWindow++;
         inst.fitEMA = fit * CX_FIT_JUMP + inst.fitEMA * (1 - CX_FIT_JUMP); // 锚点上跳：新父代成绩即新基准
+        // v2 精英记忆：历史最优同步（演化只进不退的锚）
+        if (inst.fitEMA > inst.bestFit) {
+          inst.bestFit = inst.fitEMA;
+          inst.bestW = inst.parent.slice();
+        }
         note = 'adopt';
       } else {
         // 缓慢下探（环境退化跟随）：不追逐单个坏候选，只认系统性下滑
@@ -414,6 +427,13 @@ export class CortexHost {
       // 停滞逃逸 → σ 脉冲
       if (inst.stagnation > 0 && inst.stagnation % CX_STAG_PULSE === 0) {
         inst.sigma = clamp(inst.sigma * 2.2, CX_SIGMA_MIN, CX_SIGMA_MAX);
+        note = 'pulse';
+      }
+      // v2 精英记忆回滚：长期僵滞且手握历史最优 → 回滚最优权重再探索（不丢全部积累）
+      if (inst.stagnation > 0 && inst.stagnation % CX_STAG_ELITE === 0 && inst.bestW && inst.bestFit > inst.fitEMA + 0.05) {
+        inst.parent = inst.bestW.slice();
+        inst.fitEMA = inst.bestFit;
+        inst.sigma = clamp(inst.sigma * 1.6, CX_SIGMA_MIN, CX_SIGMA_MAX);
         note = 'pulse';
       }
       // 文明革新：长期僵死 → 人格重置回种族本能，隐层认知保留（世代账本保留）
@@ -546,18 +566,18 @@ export class CortexHost {
 function sig(z: number): number {
   return z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z));
 }
-function argmax6(out: ArrayLike<number>): number {
+function argmaxDir(out: ArrayLike<number>): number {
   let best = 0;
-  for (let i = 1; i < 6; i++) if (out[6 + i] > out[6 + best]) best = i;
+  for (let i = 1; i < CX_NDIR; i++) if (out[6 + i] > out[6 + best]) best = i;
   return best;
 }
-/** 谕令 softmax 概率（取第 k 项） */
-function softmaxP6(out: ArrayLike<number>, k: number): number {
+/** 谕令 softmax 概率（取第 k 项；谕令头 = 输出 6..6+CX_NDIR-1） */
+function softmaxPDir(out: ArrayLike<number>, k: number): number {
   let m = -Infinity;
-  for (let i = 0; i < 6; i++) if (out[6 + i] > m) m = out[6 + i];
+  for (let i = 0; i < CX_NDIR; i++) if (out[6 + i] > m) m = out[6 + i];
   let z = 0;
   let e = 0;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < CX_NDIR; i++) {
     const v = Math.exp(out[6 + i] - m);
     z += v;
     if (i === k) e = v;

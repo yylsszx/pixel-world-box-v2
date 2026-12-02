@@ -603,6 +603,19 @@ export const ICONS: Record<string, string[]> = {
     '........', '...cc...', '..cccc..', '.mllllm.',
     'mmmmmmm.', '.m.m.m..', '........', '........',
   ],
+  // —— 军备页（v1.3 空海军：战舰/航母/轰炸机 8x8 图标）——
+  warship: [
+    '........', '...k....', '..kmk...', '.ggggggg.',
+    'gggggggg', '.bbbbbb.', '..tttt..', '........',
+  ],
+  carrier: [
+    '......i.', '..ssyyss.', '.ssssssss', 'gggggggg.',
+    '.bbbbbb.', '..tttt..', '........', '........',
+  ],
+  bomber: [
+    '........', '.ggggggg.', 'yngg.gny.', '.ggggggg.',
+    '..gggg..', '...gg...', '........', '........',
+  ],
   // —— 营造页分类图标（build_*）——
   build_all: [
     '........', '..kkkk..', '.kNNNNk.', 'kNnNNnNk',
@@ -671,7 +684,7 @@ export const ICONS: Record<string, string[]> = {
 Object.assign(ICONS, buildItemIcons());
 
 // ---------- tools ----------
-export type ToolTab = 'creatures' | 'animals' | 'terrain' | 'disasters' | 'powers' | 'items' | 'builds';
+export type ToolTab = 'creatures' | 'animals' | 'terrain' | 'disasters' | 'powers' | 'items' | 'builds' | 'military';
 
 /**
  * 工具可调参数（放置参数系统）：每个元素可根据自身属性声明多项参数。
@@ -775,6 +788,10 @@ export const TOOLS: ToolDef[] = [
   { id: 'whale', label: '鲸', desc: '海洋巨灵：温和地巡游深海，喷出水柱是海员的路标', tab: 'animals', icon: 'whale' },
   { id: 'alien', label: '外星人', desc: '星际来客：绿色小怪敌视一切文明', tab: 'creatures', icon: 'alien', single: true },
   { id: 'ufo', label: '飞碟', desc: '不明飞行物：盘旋天际的金属碟影，光束所及皆为实验品', tab: 'creatures', icon: 'ufo', single: true },
+  // —— 军备页（v1.3 空海军：钢铁兵种召唤）——
+  { id: 'warship', label: '战舰', desc: '海军主力舰：炮术齐射、猎杀敌舰、岸轰支援——无主战舰在召喚点水域待命', tab: 'military', icon: 'warship', single: true, params: [{ key: 'count', label: '数量', min: 1, max: 6, step: 1, def: 1 }] },
+  { id: 'carrier', label: '航空母舰', desc: '移动海上机场：自动放飞战斗机联队、密集防空火力网', tab: 'military', icon: 'carrier', single: true, params: [{ key: 'count', label: '数量', min: 1, max: 3, step: 1, def: 1 }] },
+  { id: 'bomber', label: '轰炸机', desc: '双引擎重型轰炸机：对建筑与集群目标实施战略轰炸', tab: 'military', icon: 'bomber', single: true, params: [{ key: 'count', label: '数量', min: 1, max: 5, step: 1, def: 1 }] },
   // terrain
   { id: 'raise', label: '陆地', desc: '抬升地形：水→沙滩→草地', tab: 'terrain', icon: 'raise', brush: true },
   { id: 'water', label: '海洋', desc: '淹没大地，单位会溺水', tab: 'terrain', icon: 'water', brush: true },
@@ -971,6 +988,7 @@ export const RACE_TOOL: Record<string, number> = {
   cow: R.COW, cat: R.CAT, duck: R.DUCK, crocodile: R.CROCODILE, monkey: R.MONKEY, goat: R.GOAT,
   elephant: R.ELEPHANT, lion: R.LION, zebra: R.ZEBRA, polar_bear: R.POLAR_BEAR, kangaroo: R.KANGAROO,
   owl: R.OWL, bee: R.BEE, frog: R.FROG, whale: R.WHALE, alien: R.ALIEN, ufo: R.UFO,
+  warship: R.WARSHIP, carrier: R.CARRIER, bomber: R.BOMBER,
 };
 
 // —— 生物工具：统一挂「数量」参数（巨型异兽上限 8，普通生物上限 20）——
@@ -1013,6 +1031,7 @@ export const TAB_META: { id: ToolTab; label: string }[] = [
   { id: 'powers', label: '神力' },
   { id: 'items', label: '宝物' },
   { id: 'builds', label: '营造' },
+  { id: 'military', label: '军备' },
 ];
 
 // race dot colors for the stats bar (keyed by race key)
@@ -1029,4 +1048,5 @@ export const RACE_DOT: Record<string, string> = {
   goat: '#e3cf96', elephant: '#b57742', lion: '#ffd93d', zebra: '#f2ead8', polar_bear: '#f7f9fb',
   kangaroo: '#c4ad74', owl: '#b57742', bee: '#ffd93d', frog: '#64c95d', whale: '#4d9fd6',
   alien: '#64c95d', ufo: '#8d8d8d',
+  warship: '#9aa8b0', carrier: '#7c8a92', bomber: '#7d8a6e',
 };

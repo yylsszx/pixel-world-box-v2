@@ -63,15 +63,25 @@ function bodyRadius(def: (typeof RACES)[number] | undefined, u: Unit): number {
   return 0.38;
 }
 
-/** 【v0.99 A1】船型单位（镜像预通道谓词）：真船 + 虚拟船（商队/克拉肯/巡逻机 ——
+/** 【v0.99 A1】船型单位（镜像预通道谓词）：真船 + 虚拟船（商队/克拉肯/军用载具 ——
  *  wbspatial.pack2 以 boat=1 伪装迫使批内核让位 JS 全逻辑，两侧谓词必须逐字一致，
- *  否则虚拟船在预通道漏接 → 永停 tick） */
+ *  否则虚拟船在预通道漏接 → 永停 tick）
+ *  v1.3：战舰/航母/轰炸机加入（与 wbspatial vb 列同步——空海军全 JS 通道，零 Rust 镜像成本） */
 function isBoatLike(u: Unit): boolean {
   if (u.boat) return true;
   if ((u.caravan ?? 0) > 0) return true;
   const sp = RACES[u.race]?.sprite;
-  return sp === 'kraken' || sp === 'plane';
+  return sp === 'kraken' || sp === 'plane' || sp === 'warship' || sp === 'carrier' || sp === 'bomber';
 }
+
+/** 军用载具种族（JS 全逻辑 + 生态豁免；与 isBoatLike/wbspatial vb 列同步维护） */
+function isMilVehicle(u: Unit): boolean {
+  const sp = RACES[u.race]?.sprite;
+  return sp === 'plane' || sp === 'warship' || sp === 'carrier' || sp === 'bomber';
+}
+
+/** 空敌列表空哨兵（无战争国的 foesOf 返回——避免每 tick 新建数组） */
+const EMPTY_FOES: number[] = [];
 
 /** TriggerDef → TriggerRow 紧凑存档行 */
 function triggerToRow(t: TriggerDef): TriggerRow {
@@ -1243,6 +1253,7 @@ export class GameEngine {
 
   /** 家族 LRU：超 240 时清除已绝嗣且无战功的最老 20 家（名门史官只记两百家） */
   pruneFamilies() {
+    this.ensureBuckets(); // v1.3 懒重建：家族并扫是桶消费者
     if (this.families.size <= 240) return;
     const dead = [...this.families.values()].filter((f) => f.members <= 0 && f.kills < 10).sort((a, b) => a.id - b.id);
     for (let i = 0; i < 20 && i < dead.length; i++) this.families.delete(dead[i].id);
@@ -1405,7 +1416,7 @@ export class GameEngine {
     if (def.isCiv && this.units.length >= MAX_UNITS) return null;
     // 预算三轨：文明 MAX_UNITS / 陆生野生 MAX_WILDLIFE / 纯水生 MAX_WILDLIFE_AQUATIC ——
     // 水生独立配额后海洋可繁衍至自身承载（此前全球预算被羊群饱和占用，鱼被封顶 ~40、鲨鱼复兴无门）
-    if (!def.isCiv) {
+    if (!def.isCiv && !GameEngine.MIL_RACES.has(race)) {
       if (def.aquatic) { if (this.wildAliveAquatic() >= MAX_WILDLIFE_AQUATIC) return null; }
       else if (this.wildAliveLand() + (def.predator || def.hostile ? 0 : PREDATOR_RESERVE) >= MAX_WILDLIFE) return null; // 陆生分账+猎手保留配额：食草系在 840 止步给猎手留生态位，猎手/敌性直面硬帽（猎物 plateau 锁死猎手的死结）；含僵尸（防刷屏无上限）
     }
@@ -1491,7 +1502,7 @@ export class GameEngine {
     WBB.touchRow(this.units.length - 1); // Stage 3+：新行 meta 列行级增量灌入
     this.unitById.set(u.id, u);
     if (civ >= 0 && this.civs[civ]) this.civs[civ].pop++;
-    if (!def.isCiv) this.bumpWild(race, 1); // 野生动物分种族计数（O(1) 预算检查）
+    if (!def.isCiv && !GameEngine.MIL_RACES.has(race)) this.bumpWild(race, 1); // 野生动物分种族计数（O(1) 预算检查；军用载具不入生态账本）
     // —— 家族谱系：繁殖路径继承血脉（fgn+1 代代相传）；白手起家者 6% 开宗立姓 ——
     if (opts?.fam !== undefined) {
       u.fam = opts.fam;
@@ -2575,43 +2586,598 @@ export class GameEngine {
       const tm = this.techModsOf(civ.id);
       if (tm.bomber <= 0) continue; // flight 科技（bomber 等级是其签名）
       if (civ.capital < 0) continue;
-      const want = Math.min(2, 1 + Math.floor((civ.pop - 40) / 100));
-      if (civ.pop < 30) continue;
+      const foes = this.foesOf(civ.id);
+      const dirAir = this.activeCivDirective(civ.id) === 'air-build' ? 1 : 0;
+      // —— 战机保有量（v1.3 战时扩编；航母联队不计入本国编制——那是母舰的甲板）——
       let have = 0;
-      for (const u of this.units) {
-        if (!u.dead && u.race === R.PLANE && u.civ === civ.id) have++;
+      let bombers = 0;
+      for (const u of this._milAir) {
+        if (u.dead || u.civ !== civ.id || u.homeCarrier != null) continue;
+        if (u.race === R.BOMBER) bombers++;
+        else have++;
       }
-      if (have >= want) continue;
-      const cap = this.civs[civ.id].capital;
-      const cx = cap % W + 4, cy = ((cap / W) | 0) + 4;
-      const u = this.spawnUnit(R.PLANE, Math.min(W - 2, cx), Math.min(H - 2, cy), { civ: civ.id, silent: true });
-      if (u && have === 0) {
-        this.addEvent('flight', `「${civ.name}」的双翼巡逻机首航——从此这片领空有了守望者`, { colorHex: civ.colorHex, x: u.x, y: u.y });
+      if (civ.pop < 30) continue;
+      const want = Math.min(foes.length > 0 ? 6 : 3, 1 + Math.floor(civ.pop / (foes.length > 0 ? 80 : 120))) + dirAir;
+      if (have < want && this.units.length < MAX_UNITS + 40) {
+        const cap = this.civs[civ.id].capital;
+        const cx = cap % W + 4, cy = ((cap / W) | 0) + 4;
+        const u = this.spawnUnit(R.PLANE, Math.min(W - 2, cx), Math.min(H - 2, cy), { civ: civ.id, silent: true });
+        if (u) {
+          u.ammo = 8;
+          if (have === 0) {
+            this.addEvent('flight', `「${civ.name}」的战斗机中队首航——从此这片领空有了守望者`, { colorHex: civ.colorHex, x: u.x, y: u.y });
+          }
+        }
+      }
+      // —— 轰炸机生产线（v1.3）：航空科技 + 人口 60；战时最多 3 架、和平 1 架威慑性存在 ——
+      const bwant = civ.pop >= 60 ? (foes.length > 0 ? Math.min(3, 1 + Math.floor((civ.pop - 60) / 100)) : 1) : 0;
+      if (bombers < bwant && this.units.length < MAX_UNITS + 40 && (civ.gold ?? 0) >= 25 && this.rng() < 0.4) {
+        const cap = this.civs[civ.id].capital;
+        const cx = cap % W + 5, cy = ((cap / W) | 0) - 3;
+        const u = this.spawnUnit(R.BOMBER, Math.max(2, Math.min(W - 2, cx)), Math.max(2, Math.min(H - 2, cy)), { civ: civ.id, silent: true });
+        if (u) {
+          u.ammo = 3;
+          civ.gold = Math.max(0, (civ.gold ?? 0) - 25);
+          if (bombers === 0) {
+            this.addEvent('flight', `「${civ.name}」的重型轰炸机入列——敌人的后方从此不再安全`, { colorHex: civ.colorHex, x: u.x, y: u.y });
+          }
+        }
       }
     }
   }
 
-  /** 巡逻机巡航（updateUnit 专属分支）：绕首都圆周盘旋——纯空中单位，不索敌不老化不接战 */
-  patrolPlaneTick(u: Unit) {
+  // （v1.3 起巡逻机巡航并入 planeTick 的和平分支——patrolPlaneTick 已退役）
+
+  // ================== 空海军体系（v1.3：战机/轰炸机/战舰/航母——有实质攻击作用的钢铁兵种） ==================
+  // 通道设计：四兵种全部「虚拟船化」（wbspatial vb 列 + isBoatLike 同谓词）→ 批内核零成本让位 JS 全逻辑；
+  // 预通道每 tick 全速更新（不受 parity 减半），重扫描节流（目标缓存 + 4 tick 军册刷新）。
+
+  /** 军用载具种族集（野生动物预算/计数全豁免——钢铁不是生态） */
+  static readonly MIL_RACES = new Set<number>([R.PLANE, R.WARSHIP, R.CARRIER, R.BOMBER]);
+  /** 空中军用载具（战机/轰炸机——空战与扫射的目标面） */
+  static readonly MIL_AIR = new Set<number>([R.PLANE, R.BOMBER]);
+  /** 海上军用载具（战舰/航母——制海权的目标面） */
+  static readonly MIL_SEA = new Set<number>([R.WARSHIP, R.CARRIER]);
+  /** 军册（4 tick 刷新一次的活载具清单——空战索敌/猎杀扫描 O(军) 而非 O(全体)） */
+  private _milAir: Unit[] = [];
+  private _milSea: Unit[] = [];
+  private _milWildCleaned = false;
+
+  /** 军册刷新（tick 内 %4===1 调用）：活着的军用载具分空/海两册；顺手清一次历史幽灵野生计数 */
+  refreshMilLists() {
+    if (!this._milWildCleaned) {
+      // v1.3 迁移：旧版本巡逻机曾计入 wildCount（+1/-1 对称但语义错位）——军用载具退出生态账本
+      this.wildCount.delete(R.PLANE);
+      this.wildCount.delete(R.WARSHIP);
+      this.wildCount.delete(R.CARRIER);
+      this.wildCount.delete(R.BOMBER);
+      this._milWildCleaned = true;
+    }
+    const air: Unit[] = [];
+    const sea: Unit[] = [];
+    for (const u of this.units) {
+      if (u.dead) continue;
+      if (GameEngine.MIL_AIR.has(u.race)) air.push(u);
+      else if (GameEngine.MIL_SEA.has(u.race)) sea.push(u);
+    }
+    this._milAir = air;
+    this._milSea = sea;
+  }
+
+  /** 文明敌对缓存（每 tick 一次由 warData 重建：civId → 敌国 id 列表；无战争国不入表） */
+  private _foeCacheTick = -1;
+  private _foeCache = new Map<number, number[]>();
+  foesOf(civId: number): number[] {
+    if (this._foeCacheTick !== this.tickCount) {
+      this._foeCacheTick = this.tickCount;
+      this._foeCache.clear();
+      for (const w of this.warData.values()) {
+        let a = this._foeCache.get(w.a);
+        if (!a) { a = []; this._foeCache.set(w.a, a); }
+        a.push(w.b);
+        let b = this._foeCache.get(w.b);
+        if (!b) { b = []; this._foeCache.set(w.b, b); }
+        b.push(w.a);
+      }
+    }
+    return this._foeCache.get(civId) ?? EMPTY_FOES;
+  }
+
+  /** 载具基地坐标（战机/轰炸机返航点：母舰优先，否则首都；无基地 = null → 自毁） */
+  private milBase(u: Unit): { x: number; y: number } | null {
+    if (u.homeCarrier != null) {
+      const c = this.unitById.get(u.homeCarrier);
+      if (c && !c.dead && c.race === R.CARRIER) return { x: c.x, y: c.y };
+    }
     const civ = this.civs[u.civ];
-    if (!civ?.alive || civ.capital < 0) {
-      // 亡国巡逻机：油尽坠海（自毁）
+    if (!civ?.alive || civ.capital < 0) return null;
+    return { x: civ.capital % W + 0.5, y: ((civ.capital / W) | 0) + 0.5 };
+  }
+
+  /** 空中杀伤结算（机炮/高炮通用）：击落军用载具记入飞行员战果 */
+  private airDamage(att: Unit | null, tgt: Unit, dmg: number) {
+    tgt.hp -= dmg;
+    tgt.hurt = 22;
+    if (tgt.hp <= 0 && !tgt.dead) {
+      tgt.dead = true;
+      if (att) att.kills++;
+      WB.syncDead(tgt);
+      this.wwCountKill(tgt);
+    }
+  }
+
+  /** 载具主入口（updateUnit 专属分支：每 tick 全速；重逻辑内部节流） */
+  warVehicleTick(u: Unit) {
+    // 亡国载具：油尽自沉/坠海（钢铁忠于覆灭的旗）
+    const civ = u.civ >= 0 ? this.civs[u.civ] : null;
+    if (u.civ >= 0 && (!civ || !civ.alive || civ.capital < 0)) {
       u.dead = true;
       WB.syncDead(u);
       this.fx('smoke', u.x, u.y, 40, { r: 1 });
       return;
     }
-    const cx = civ.capital % W;
-    const cy = (civ.capital / W) | 0;
-    // 圆周巡航：角度随时间推进（半径 6-9 缓变 + 缓慢相位漂移）
+    if (u.cd > 0) u.cd -= 2;
+    if ((u.airCd ?? 0) > 0) u.airCd = (u.airCd ?? 0) - 2;
+    if ((u.shellCd ?? 0) > 0) u.shellCd = (u.shellCd ?? 0) - 2;
+    if ((u.diveT ?? 0) > 0) u.diveT = (u.diveT ?? 0) - 2;
+    if (u.race === R.PLANE) this.planeTick(u);
+    else if (u.race === R.BOMBER) this.bomberTick(u);
+    else if (u.race === R.WARSHIP) this.shipTick(u);
+    else if (u.race === R.CARRIER) this.carrierTick(u);
+  }
+
+  /** 战机（R.PLANE）：拦截 > 护航 > 扫射 > 巡逻；弹药耗尽返航重装 */
+  private planeTick(u: Unit) {
+    const foes = u.civ >= 0 ? this.foesOf(u.civ) : EMPTY_FOES;
+    const atWar = foes.length > 0;
+    // —— 弹尽返航：回基地上空盘旋重装 ——
+    if ((u.ammo ?? 0) <= 0) {
+      const base = this.milBase(u);
+      if (!base) { u.dead = true; WB.syncDead(u); return; }
+      const d = Math.hypot(base.x - u.x, base.y - u.y);
+      if (d < 5) {
+        u.ammo = 8; // 重装完毕（满弹出击）
+        if (this.rng() < 0.2) this.fx('spawn', u.x, u.y, 16);
+        return;
+      }
+      u.tx = base.x; u.ty = base.y;
+      u.flip = u.tx < u.x;
+      this.moveUnit(u, 1.15); // 归心似箭
+      return;
+    }
+    // —— 空战拦截：最近的敌军飞机（45 格感知，10 tick 重扫缓存）——
+    let airTgt: Unit | null = null;
+    if (atWar && this.tickCount % 10 === (u.id % 10)) {
+      let best = Infinity;
+      for (const o of this._milAir) {
+        if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+        const d2 = (o.x - u.x) ** 2 + (o.y - u.y) ** 2;
+        if (d2 < best && d2 < 45 * 45) { best = d2; airTgt = o; }
+      }
+      if (airTgt) u.shipTargetId = airTgt.id;
+      else u.shipTargetId = undefined;
+    } else if (u.shipTargetId != null) {
+      const t = this.unitById.get(u.shipTargetId);
+      if (t && !t.dead && t.civ >= 0 && foes.includes(t.civ)) airTgt = t;
+      else u.shipTargetId = undefined;
+    }
+    if (airTgt) {
+      const d = Math.hypot(airTgt.x - u.x, airTgt.y - u.y);
+      u.tx = airTgt.x; u.ty = airTgt.y;
+      if (d < 1.8 && u.cd <= 0) {
+        // —— 咬尾开火：机炮连射（对轰炸机 ×1.6 加成——大目标好打）——
+        u.cd = 9;
+        u.diveT = 8;
+        const mul = airTgt.race === R.BOMBER ? 1.6 : 1;
+        this.fx('bullet', airTgt.x, airTgt.y, 7, { x0: u.x, y0: u.y, src: u.civ, dmg: 0 });
+        this.airDamage(u, airTgt, (11 + this.rng() * 7) * mul);
+        this.fx('hit', airTgt.x, airTgt.y, 6);
+        if (this.fxPrefs.dmgNumbers && this.rng() < 0.5) this.fx('dmg', airTgt.x, airTgt.y, 24, { text: '-' + Math.round(12 * mul) });
+      }
+      u.flip = u.tx < u.x;
+      this.moveUnit(u, 1);
+      return;
+    }
+    // —— 护航：为最近的己方轰炸机伴飞（僚机 offset 编队）——
+    if (atWar) {
+      for (const b of this._milAir) {
+        if (b.dead || b.race !== R.BOMBER || b.civ !== u.civ) continue;
+        const d = Math.hypot(b.x - u.x, b.y - u.y);
+        if (d < 26) {
+          u.tx = b.x + ((u.id % 2) ? 2.5 : -2.5);
+          u.ty = b.y - 2;
+          u.flip = u.tx < u.x;
+          this.moveUnit(u, 1);
+          return;
+        }
+      }
+      // —— 对地扫射：最近的敌国地面部队（军册近查，2 tick 节流由 cd 承担）——
+      let gtgt: Unit | null = null;
+      let bestG = Infinity;
+      for (const o of this.units) {
+        if (o.dead || o.civ < 0 || !foes.includes(o.civ) || o.race === R.PLANE || o.race === R.BOMBER) continue;
+        const d2 = (o.x - u.x) ** 2 + (o.y - u.y) ** 2;
+        if (d2 < bestG && d2 < 30 * 30) { bestG = d2; gtgt = o; }
+      }
+      if (gtgt) {
+        const d = Math.hypot(gtgt.x - u.x, gtgt.y - u.y);
+        u.tx = gtgt.x; u.ty = gtgt.y;
+        if (d < 2.6 && u.cd <= 0) {
+          // —— 俯冲扫射：弹幕撕裂地面（小范围杀伤，附带伤及附近敌军）——
+          u.cd = 14;
+          u.diveT = 10;
+          u.ammo = (u.ammo ?? 0) - 1;
+          this.fx('bullet', gtgt.x, gtgt.y, 8, { x0: u.x, y0: u.y - 2, src: u.civ, dmg: 0 });
+          this.airDamage(u, gtgt, 10 + this.rng() * 6);
+          this.fx('hit', gtgt.x, gtgt.y, 6);
+          // 溅射：目标 1.4 格内的其他敌军受半伤
+          for (const o of this.units) {
+            if (o === gtgt || o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+            if (Math.hypot(o.x - gtgt.x, o.y - gtgt.y) < 1.4) this.airDamage(u, o, 4 + this.rng() * 4);
+          }
+        }
+        u.flip = u.tx < u.x;
+        this.moveUnit(u, 1);
+        return;
+      }
+    }
+    // —— 和平/无目标：绕基地圆周巡航（侦察预警的日常）——
+    const base = this.milBase(u);
+    if (!base) { u.dead = true; WB.syncDead(u); return; }
     const R_PATROL = 7 + Math.sin(this.tickCount / 400 + u.id) * 2;
     const ang = (this.tickCount / 55) + (u.id % 7);
-    const tx = Math.max(1, Math.min(W - 2, cx + Math.cos(ang) * R_PATROL));
-    const ty = Math.max(1, Math.min(H - 2, cy + Math.sin(ang) * R_PATROL));
-    u.tx = tx;
-    u.ty = ty;
-    u.flip = tx < u.x;
+    u.tx = Math.max(1, Math.min(W - 2, base.x + Math.cos(ang) * R_PATROL));
+    u.ty = Math.max(1, Math.min(H - 2, base.y + Math.sin(ang) * R_PATROL));
+    u.flip = u.tx < u.x;
     this.moveUnit(u, 1);
+  }
+
+  /** 轰炸机（R.BOMBER）：战略轰炸——对敌建筑与集群投弹；弹尽返航 */
+  private bomberTick(u: Unit) {
+    const foes = u.civ >= 0 ? this.foesOf(u.civ) : EMPTY_FOES;
+    const atWar = foes.length > 0;
+    if ((u.ammo ?? 0) <= 0) {
+      const base = this.milBase(u);
+      if (!base) { u.dead = true; WB.syncDead(u); return; }
+      if (Math.hypot(base.x - u.x, base.y - u.y) < 5) { u.ammo = 3; return; }
+      u.tx = base.x; u.ty = base.y;
+      u.flip = u.tx < u.x;
+      this.moveUnit(u, 1);
+      return;
+    }
+    if (atWar) {
+      // —— 锁定战略目标（60 tick 重定：敌国空军画像目标——兵营/经济/王都）——
+      let tgt: { x: number; y: number } | null = u.shipTargetId != null ? null : null;
+      if (this.tickCount % 60 === (u.id % 60) || u.shipTargetId === -1) {
+        u.shipTargetId = -1; // -1 = 本轮重定标记
+        const civ = this.civs[u.civ];
+        let foe: Civ | null = null;
+        let bestD = Infinity;
+        for (const fid of foes) {
+          const f = this.civs[fid];
+          if (!f?.alive) continue;
+          const d = Math.hypot(this.civCenterX(f) - u.x, this.civCenterY(f) - u.y);
+          if (d < bestD) { bestD = d; foe = f; }
+        }
+        if (foe && civ) {
+          const st = this.strategicTargetOf(civ, foe, 'air');
+          if (st) {
+            tgt = { x: st.x, y: st.y };
+            u.tx = st.x; u.ty = st.y;
+            u.shipTargetId = Math.round(st.x) * 10000 + Math.round(st.y); // 坐标打包缓存
+          }
+        }
+      } else if (u.shipTargetId != null && u.shipTargetId > 0) {
+        tgt = { x: (u.shipTargetId / 10000) | 0, y: u.shipTargetId % 10000 };
+      }
+      if (tgt) {
+        const d = Math.hypot(tgt.x - u.x, tgt.y - u.y);
+        if (d < 1.8 && u.cd <= 0) {
+          // —— 投弹：抛落炸弹（shellBurst 全向杀伤——战争不区分平民与士兵）——
+          u.cd = 26;
+          u.ammo = (u.ammo ?? 0) - 1;
+          this.shellBurst(tgt.x, tgt.y, 1.8, 32, this.rng() < 0.35, u.civ);
+          this.onSound?.('boom');
+          if (this.rng() < 0.25) {
+            const civ2 = this.civs[u.civ];
+            if (civ2?.alive) this.addEvent('flight', `「${civ2.name}」的轰炸机编队投下炸弹——敌境腾起火光`, { colorHex: civ2.colorHex, x: tgt.x, y: tgt.y });
+          }
+        }
+        u.flip = u.tx < u.x;
+        this.moveUnit(u, 1);
+        return;
+      }
+    }
+    // 和平：绕基地高空巡航（威慑性存在）
+    const base = this.milBase(u);
+    if (!base) { u.dead = true; WB.syncDead(u); return; }
+    const R_PATROL = 10 + Math.sin(this.tickCount / 500 + u.id) * 3;
+    const ang = (this.tickCount / 70) + (u.id % 5);
+    u.tx = Math.max(1, Math.min(W - 2, base.x + Math.cos(ang) * R_PATROL));
+    u.ty = Math.max(1, Math.min(H - 2, base.y + Math.sin(ang) * R_PATROL));
+    u.flip = u.tx < u.x;
+    this.moveUnit(u, 0.8);
+  }
+
+  /** 水面步进（战舰专用 moveUnit 替身：不得登岸——贴岸轴滑，四面皆陆则卡住待重定向） */
+  private waterStep(u: Unit): boolean {
+    const dx = u.tx - u.x;
+    const dy = u.ty - u.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 0.6) return true;
+    const step = Math.min(u.speed * 2, d);
+    const nx = Math.max(0.5, Math.min(W - 0.5, u.x + (dx / d) * step));
+    const ny = Math.max(0.5, Math.min(H - 0.5, u.y + (dy / d) * step));
+    const fx1 = Math.min(W - 1, Math.max(0, Math.floor(nx)));
+    const fy1 = Math.min(H - 1, Math.max(0, Math.floor(ny)));
+    if (isWater(this.terrain[idx(fx1, fy1)])) { u.x = nx; u.y = ny; u.flip = dx < 0; return false; }
+    // 贴岸轴滑：先试 x 后试 y
+    const cxNow = Math.min(W - 1, Math.max(0, Math.floor(u.x)));
+    const cyNow = Math.min(H - 1, Math.max(0, Math.floor(u.y)));
+    if (fx1 !== cxNow || fy1 !== cyNow) {
+      if (fx1 !== cxNow && isWater(this.terrain[idx(fx1, cyNow)]) && Math.abs(dx) > 0.3) { u.x = nx; u.flip = dx < 0; return false; }
+      if (fy1 !== cyNow && isWater(this.terrain[idx(cxNow, fy1)]) && Math.abs(dy) > 0.3) { u.y = ny; return false; }
+    }
+    return true; // 受阻：调用方换航路点
+  }
+
+  /** 战舰（R.WARSHIP）：制海权——护航 > 猎杀敌舰 > 岸轰 > 巡逻 */
+  private shipTick(u: Unit) {
+    const foes = u.civ >= 0 ? this.foesOf(u.civ) : EMPTY_FOES;
+    const atWar = foes.length > 0;
+    let moved = false;
+    // —— 任务重估（30 tick）：护航（己方渡海舰队）> 猎杀（敌舰）> 岸轰（敌滨海建筑）> 巡逻 ——
+    if (this.tickCount % 30 === (u.id % 30)) {
+      u.shipState = 0;
+      u.shipTargetId = undefined;
+      if (atWar) {
+        // 护航：本国正在渡海的军团（army.naval）最近者
+        let escArmy: Army | null = null;
+        let bestE = Infinity;
+        for (const a of this.armies) {
+          if (a.civ !== u.civ || !a.naval) continue;
+          const d2 = (a.x - u.x) ** 2 + (a.y - u.y) ** 2;
+          if (d2 < bestE && d2 < 60 * 60) { bestE = d2; escArmy = a; }
+        }
+        if (escArmy) { u.shipState = 1; u.shipTargetId = escArmy.id; }
+        else {
+          // 猎杀：最近的敌军舰（战舰/航母）
+          let hunt: Unit | null = null;
+          let bestH = Infinity;
+          for (const o of this._milSea) {
+            if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+            const d2 = (o.x - u.x) ** 2 + (o.y - u.y) ** 2;
+            if (d2 < bestH && d2 < 70 * 70) { bestH = d2; hunt = o; }
+          }
+          if (hunt) { u.shipState = 2; u.shipTargetId = hunt.id; }
+          else {
+            // 岸轰：最近的敌国滨海建筑
+            let bomb: Building | null = null;
+            let bestB = Infinity;
+            for (const b of this.buildings) {
+              if (b.civ < 0 || !foes.includes(b.civ)) continue;
+              const d2 = (b.x - u.x) ** 2 + (b.y - u.y) ** 2;
+              if (d2 < bestB && d2 < 45 * 45) { bestB = d2; bomb = b; }
+            }
+            if (bomb) { u.shipState = 3; u.shipTargetId = bomb.i; }
+          }
+        }
+      }
+    }
+    const st = u.shipState ?? 0;
+    if (st === 1) {
+      // —— 护航：与渡海舰队保持 4 格随行 ——
+      const a = this.armies.find((x) => x.id === u.shipTargetId);
+      if (a && a.naval) {
+        u.tx = a.x; u.ty = a.y;
+        moved = !this.waterStep(u);
+      } else { u.shipState = 0; }
+    } else if (st === 2) {
+      // —— 猎杀：逼近至 6 格开炮 ——
+      const t = u.shipTargetId != null ? this.unitById.get(u.shipTargetId) : undefined;
+      if (t && !t.dead && GameEngine.MIL_SEA.has(t.race)) {
+        const d = Math.hypot(t.x - u.x, t.y - u.y);
+        if (d > 6) { u.tx = t.x; u.ty = t.y; moved = !this.waterStep(u); }
+        else if ((u.shellCd ?? 0) <= 0) {
+          // —— 舰炮齐射：视觉弹道 + 直接命中（海战的主旋律）——
+          u.shellCd = 22;
+          const dmg = 20 + this.rng() * 10;
+          this.fx('shell', t.x, t.y, Math.max(10, Math.min(26, d * 1.4)), { x0: u.x, y0: u.y, src: u.civ, dmg, r: 1.2 });
+          this.airDamage(u, t, dmg);
+          this.fx('hit', t.x, t.y, 8);
+          if (this.fxPrefs.dmgNumbers) this.fx('dmg', t.x, t.y, 24, { text: '-' + Math.round(dmg) });
+          if (t.dead) {
+            const me = this.civs[u.civ];
+            const tc = this.civs[t.civ];
+            if (me?.alive && tc) this.addEvent('naval', `「${me.name}」的战舰击沉了「${tc.name}」的${RACES[t.race].name}——海面上只剩漩涡与残骸`, { colorHex: me.colorHex, x: t.x, y: t.y });
+          }
+        }
+      } else { u.shipState = 0; }
+    } else if (st === 3) {
+      // —— 岸轰：距敌滨海建筑 7 格抛射（炮弹 fx 落地即 shellBurst——建筑与守军同遭轰击）——
+      const ti = u.shipTargetId;
+      if (ti != null && ti >= 0 && ti < W * H) {
+        const bx = ti % W + 0.5;
+        const by = ((ti / W) | 0) + 0.5;
+        const d = Math.hypot(bx - u.x, by - u.y);
+        if (d > 7) { u.tx = bx; u.ty = by; moved = !this.waterStep(u); }
+        else if ((u.shellCd ?? 0) <= 0) {
+          u.shellCd = 26;
+          this.fx('shell', bx, by, Math.max(12, Math.min(30, d * 1.5)), { x0: u.x, y0: u.y, src: u.civ, dmg: 22, r: 1.5 });
+          if (this.building[ti] > 0) this.attackBuilding(ti, 26, u.civ);
+          if (this.rng() < 0.3) this.onSound?.('boom');
+        }
+      } else { u.shipState = 0; }
+    }
+    if (st === 0 || (!moved && (u.shipState ?? 0) === 0)) {
+      // —— 巡逻：首都水域随机航路点漫游（到达或受阻即换点）——
+      const civ = this.civs[u.civ];
+      const d = Math.hypot(u.tx - u.x, u.ty - u.y);
+      if (d < 1.5 || this.waterStep(u)) {
+        const cx0 = civ && civ.capital >= 0 ? civ.capital % W : u.x;
+        const cy0 = civ && civ.capital >= 0 ? (civ.capital / W) | 0 : u.y;
+        const wpt = this.findWaterNear(cx0, cy0, 24);
+        if (wpt) { u.tx = wpt.x; u.ty = wpt.y; }
+      }
+    }
+    // —— 轻防空：近身上空敌机遭高炮扫射 ——
+    if (atWar && (u.cd ?? -1) <= 0 && this.tickCount % 12 === (u.id % 12)) {
+      for (const o of this._milAir) {
+        if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+        if (Math.hypot(o.x - u.x, o.y - u.y) < 3.5) {
+          this.fx('bullet', o.x, o.y, 6, { x0: u.x, y0: u.y, src: u.civ, dmg: 0 });
+          this.airDamage(u, o, 5 + this.rng() * 4);
+          break;
+        }
+      }
+    }
+  }
+
+  /** 航空母舰（R.CARRIER）：移动机场——放飞/回收战机 + 密集防空 + 战时前出 */
+  private carrierTick(u: Unit) {
+    const foes = u.civ >= 0 ? this.foesOf(u.civ) : EMPTY_FOES;
+    const atWar = foes.length > 0;
+    // —— 舰载机联队（40 tick 点检）：保有量 < 4 则从甲板放飞一架 ——
+    if (this.tickCount % 40 === (u.id % 40)) {
+      let wing = 0;
+      for (const p of this._milAir) {
+        if (!p.dead && p.homeCarrier === u.id) wing++;
+      }
+      if (wing < 4 && this.units.length < MAX_UNITS + 40) {
+        const p = this.spawnUnit(R.PLANE, u.x, u.y, { civ: u.civ, silent: true });
+        if (p) {
+          p.homeCarrier = u.id;
+          p.ammo = 8;
+          if (wing === 0) {
+            const civ = this.civs[u.civ];
+            if (civ?.alive) this.addEvent('naval', `「${civ.name}」的航空母舰放飞第一波舰载机——移动机场投入战场`, { colorHex: civ.colorHex, x: u.x, y: u.y });
+          }
+        }
+      }
+    }
+    // —— 航行：战时向最近敌舰前出（保持 12 格威慑圈）；和平绕首都水域漫游 ——
+    if (atWar) {
+      let hunt: Unit | null = null;
+      let best = Infinity;
+      if (this.tickCount % 30 === (u.id % 30)) {
+        for (const o of this._milSea) {
+          if (o.dead || o.civ < 0 || o.civ === u.civ) continue;
+          if (!foes.includes(o.civ)) continue;
+          const d2 = (o.x - u.x) ** 2 + (o.y - u.y) ** 2;
+          if (d2 < best) { best = d2; hunt = o; }
+        }
+        if (hunt) u.shipTargetId = hunt.id;
+      } else if (u.shipTargetId != null) {
+        const t = this.unitById.get(u.shipTargetId);
+        if (t && !t.dead) hunt = t;
+        else u.shipTargetId = undefined;
+      }
+      if (hunt) {
+        const d = Math.hypot(hunt.x - u.x, hunt.y - u.y);
+        if (d > 13) { u.tx = hunt.x; u.ty = hunt.y; this.waterStep(u); }
+      } else {
+        const d = Math.hypot(u.tx - u.x, u.ty - u.y);
+        if (d < 1.5 || this.waterStep(u)) {
+          const civ = this.civs[u.civ];
+          const cx0 = civ && civ.capital >= 0 ? civ.capital % W : u.x;
+          const cy0 = civ && civ.capital >= 0 ? (civ.capital / W) | 0 : u.y;
+          const wpt = this.findWaterNear(cx0, cy0, 20);
+          if (wpt) { u.tx = wpt.x; u.ty = wpt.y; }
+        }
+      }
+    } else {
+      const d = Math.hypot(u.tx - u.x, u.ty - u.y);
+      if (d < 1.5 || this.waterStep(u)) {
+        const civ = this.civs[u.civ];
+        const cx0 = civ && civ.capital >= 0 ? civ.capital % W : u.x;
+        const cy0 = civ && civ.capital >= 0 ? (civ.capital / W) | 0 : u.y;
+        const wpt = this.findWaterNear(cx0, cy0, 20);
+        if (wpt) { u.tx = wpt.x; u.ty = wpt.y; }
+      }
+    }
+    // —— 密集防空（10 tick 一轮）：3.5 格内敌机全部挨高炮 ——
+    if (atWar && this.tickCount % 10 === (u.id % 10)) {
+      let fired = false;
+      for (const o of this._milAir) {
+        if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+        if (Math.hypot(o.x - u.x, o.y - u.y) < 3.5) {
+          this.fx('bullet', o.x, o.y, 6, { x0: u.x, y0: u.y, src: u.civ, dmg: 0 });
+          this.airDamage(u, o, 8 + this.rng() * 5);
+          fired = true;
+        }
+      }
+      if (fired && this.rng() < 0.3) this.fx('spark', u.x, u.y - 1, 8);
+    }
+  }
+
+  /** 海军生产线（每 120 tick）：战舰（炮术+帆船）与航母（航空+轮船）按国力下水 */
+  civNavyTick() {
+    for (const civ of this.civs) {
+      if (!civ.alive || civ.pop < 25) continue;
+      const tm = this.techModsOf(civ.id);
+      const nv = this.navalTierOf(civ);
+      const foes = this.foesOf(civ.id);
+      const dirSea = this.activeCivDirective(civ.id) === 'naval-build' ? 1 : 0;
+      // 战舰配额：帆船+炮术起步；轮船扩编；战时 +2；制海令 +1
+      let cap = 0;
+      if (nv >= 1 && tm.arty > 0) cap = 3;
+      if (nv >= 2) cap = 5;
+      if (foes.length > 0) cap += 2;
+      cap += dirSea;
+      let ships = 0;
+      let carriers = 0;
+      for (const o of this._milSea) {
+        if (o.dead || o.civ !== civ.id) continue;
+        if (o.race === R.CARRIER) carriers++;
+        else ships++;
+      }
+      // —— 战舰下水（港口优先：龙骨铺在自家码头）——
+      if (cap > 0 && ships < cap && (civ.gold ?? 0) >= 40 && this.rng() < 0.6) {
+        let sx = -1;
+        let sy = -1;
+        for (const b of this.buildings) {
+          if (b.civ !== civ.id || b.kind !== BUILD_KINDS.PORT) continue;
+          const w = this.findWaterNear(b.x, b.y, 6);
+          if (w) { sx = w.x; sy = w.y; break; }
+        }
+        if (sx < 0 && civ.capital >= 0) {
+          const w = this.findWaterNear(civ.capital % W, (civ.capital / W) | 0, 14);
+          if (w) { sx = w.x; sy = w.y; }
+        }
+        if (sx >= 0) {
+          const u = this.spawnUnit(R.WARSHIP, sx, sy, { civ: civ.id, silent: true });
+          if (u) {
+            u.ammo = 1;
+            civ.gold = Math.max(0, (civ.gold ?? 0) - 40);
+            const wpt = this.findWaterNear(sx, sy, 18);
+            if (wpt) { u.tx = wpt.x; u.ty = wpt.y; }
+            if (ships === 0) this.addEvent('naval', `「${civ.name}」的第一艘战舰下水——龙骨铺就制海权的野心`, { colorHex: civ.colorHex, x: sx, y: sy });
+          }
+        }
+      }
+      // —— 航母下水（航空+轮船+人口 80；一国一舰，造价 120 金）——
+      if (nv >= 2 && tm.bomber > 0 && civ.pop >= 80 && carriers < 1 + dirSea && (civ.gold ?? 0) >= 120 && this.rng() < 0.2) {
+        let sx = -1;
+        let sy = -1;
+        for (const b of this.buildings) {
+          if (b.civ !== civ.id || b.kind !== BUILD_KINDS.PORT) continue;
+          const w = this.findWaterNear(b.x, b.y, 6);
+          if (w) { sx = w.x; sy = w.y; break; }
+        }
+        if (sx < 0 && civ.capital >= 0) {
+          const w = this.findWaterNear(civ.capital % W, (civ.capital / W) | 0, 14);
+          if (w) { sx = w.x; sy = w.y; }
+        }
+        if (sx >= 0) {
+          const u = this.spawnUnit(R.CARRIER, sx, sy, { civ: civ.id, silent: true });
+          if (u) {
+            civ.gold = Math.max(0, (civ.gold ?? 0) - 120);
+            this.addEvent('naval', `「${civ.name}」的航空母舰下水——一座移动的机场驶向深蓝`, { colorHex: civ.colorHex, x: sx, y: sy });
+            this.toast(`「${civ.name}」的航母下水了`, 'info');
+          }
+        }
+      }
+    }
   }
 
   // ==================== 深海与深井（v0.76 引擎级通道：批内核单位不经 updateUnit，机制必须在通道层） ====================
@@ -3289,8 +3855,12 @@ export class GameEngine {
     const tA = performance.now();
     this.fireTick();
     const tB = performance.now();
-    this.rebuildBuckets();
+    // 【v1.3 懒重建】批内核接管时桶按需重建（ensureBuckets）；扫描镜像模式保持每 tick 全量（WB.pack 依赖）
+    this._bucketsFresh = false;
+    if (!WBB.batchReady) this.rebuildBuckets();
     const tC = performance.now();
+    // —— 空海军军册（v1.3）：4 tick 一刷的活载具清单（空战索敌/猎杀扫描 O(军)）+ 敌对缓存 ——
+    if (this.tickCount % 4 === 1) this.refreshMilLists();
     this.unitsTick();
     const tD = performance.now();
     // —— 涌现社会内核：恐慌雪崩监测（每 60 tick ≈ 1.5 年采样：峰值统计 + 雪崩事件） ——
@@ -3347,7 +3917,9 @@ export class GameEngine {
     // —— 时代深化（v0.76）：奇观施工/竣工（每 30 tick）；攻城营械（每 60 tick）；巡逻机巡航维护（每 600 tick）——
     if (this.tickCount % 30 === 11) this.wonderTick();
     if (this.tickCount % 60 === 13) this.siegeTick();
-    if (this.tickCount % 600 === 17) this.civAirTick();
+    if (this.tickCount % 200 === 17) this.civAirTick();
+    // —— 海军生产线（v1.3）：战舰/航母按国力与科技下水 ——
+    if (this.tickCount % 120 === 43) this.civNavyTick();
     // —— 时代深化（v0.76）：矿难塌陷（每 600 tick）+ 渔船出海（每 400 tick）+ 珊瑚海域鱼群繁衍（每 240 tick）——
     if (this.tickCount % 600 === 29) this.mineCollapseTick();
     if (this.tickCount % 400 === 33) this.fishingBoatTick();
@@ -4141,6 +4713,17 @@ export class GameEngine {
     }
     // WASM 空间内核镜像打包（Task 45-a：SoA 镜像 + counting-sort 网格；扫描环位精确替代）
     if (WB.active() && !WBB.batchReady) WB.pack(this); // 批内核就绪后由 pack2 全量接管（Stage 1 扫描镜像停更）
+    this._bucketsFresh = true;
+  }
+
+  /** 【v1.3 Phase 1 镜像税首刀】桶懒重建：批内核接管时，无消费者的 tick 不再全量重排。
+   *
+   * 语义：tick 起点置脏；首位消费者（updateUnit/effectsTick/物理/低频 tick）进门即重建 →
+   * 消费时序与旧版逐字一致（重建发生在首个消费者之前，而非 tick 固定点），位等不破坏。
+   * 常态收益：和平无船无箭的世界（内核接管全部单位），桶重建完全跳过（实测 0.24-0.34ms/tick）。 */
+  private _bucketsFresh = true;
+  ensureBuckets() {
+    if (!this._bucketsFresh) this.rebuildBuckets();
   }
 
   /** unitsTick 内层剖析（EMA ms）：pack2=JS→WASM 镜像打包 batch=Rust 批处理 replay=动作回放 wb=写回+收尸+bail接力 js=JS 路径（fallback） */
@@ -4172,6 +4755,7 @@ export class GameEngine {
   /** 本 tick 软分离已由内核完成（physicsTick 据此跳过 JS 兜底段） */
   private _physKernelDone = false;
   physicsTick() {
+    this.ensureBuckets(); // v1.3 懒重建：软分离/击退是桶消费者
     const units = this.units;
     const n = units.length;
     if (n < 2) { this._physKernelDone = false; return; }
@@ -4265,6 +4849,7 @@ export class GameEngine {
 
   /** 最近敌对单位（3×3 桶查；无则 null）—— 击退方向的确定性近似 */
   private nearestFoe(u: Unit): Unit | null {
+    this.ensureBuckets(); // v1.3 懒重建
     const buckets = this.buckets;
     const bw = this.bw;
     const bh = this.bh;
@@ -4309,7 +4894,8 @@ export class GameEngine {
       this._wbBatch = true; // 预通道期间 Stage-1 扫描镜像可能滞后（批内核模式下停更）—— 与 bail 接力同口径
       for (let i = 0; i < this.units.length; i++) {
         const ub = this.units[i];
-        if (isBoatLike(ub) && ub.parity === parity && !ub.dead) {
+        // v1.3：军用载具每 tick 全速更新（战斗/航行需要全帧率；真船/商队维持 parity 减频）
+        if (isBoatLike(ub) && (isMilVehicle(ub) || ub.parity === parity) && !ub.dead) {
           this.updateUnit(ub);
           if ((ub.haste ?? 0) > 0 && !ub.dead) this.updateUnit(ub);
           if (wbOn) WB.syncAfterUpdate(ub);
@@ -4622,6 +5208,23 @@ export class GameEngine {
       // Task 38 在线采集：野生动物遭遇会话死亡结算（饿死 = 捕食者断粮；Map 空查 no-op）
       const rd0 = RACES[u.race]; // v0.97 防御：动态种窗口期 RACES[race] 可为 undefined
       collectUnitDead(u.id, (u.food ?? 70) <= 0 && !!rd0 && rd0.predator && !rd0.undead);
+      // —— 空海军坠毁/沉没（v1.3）：钢铁的死亡比血肉更响亮 ——
+      if (u.race === R.WARSHIP || u.race === R.CARRIER) {
+        this.fx('explosion', u.x, u.y, 30, { r: 2.4 });
+        this.fx('wreck', u.x, u.y, 460, { src: u.civ });
+        this.fx('smoke', u.x, u.y, 60, { r: 1.6 });
+        this.shake = Math.max(this.shake, 3);
+        this.onSound?.('boom');
+        if (u.race === R.CARRIER) {
+          const cv = u.civ >= 0 ? this.civs[u.civ] : null;
+          this.addEvent('naval', `一座航空母舰沉入了深海——${cv?.alive ? `「${cv.name}」的海空霸权随舰体一同倾覆` : '无主的钢铁巨舰从此长眠海底'}`, { x: u.x, y: u.y });
+          this.toast('一艘航空母舰沉没了', 'danger');
+        }
+      } else if (u.race === R.PLANE || u.race === R.BOMBER) {
+        this.fx('explosion', u.x, u.y, 22, { r: 1.3 });
+        this.fx('smoke', u.x, u.y, 46, { r: 1 });
+        this.onSound?.('boom');
+      }
       if (u.civ >= 0 && this.civs[u.civ]) this.civs[u.civ].pop--;
       // 家族送葬：族人倒下（僵尸转化不触发此处 —— 血脉延续到亡者军团，家族成员数不减）
       if (u.fam != null) {
@@ -4702,7 +5305,7 @@ export class GameEngine {
         }
       }
       this.unitById.delete(u.id);
-      if (!RACES[u.race].isCiv) this.bumpWild(u.race, -1); // 野生动物计数同步（O(1)）
+      if (!RACES[u.race].isCiv && !GameEngine.MIL_RACES.has(u.race)) this.bumpWild(u.race, -1); // 野生动物计数同步（O(1)；军用载具不入生态账本）
       const last = this.units.pop()!;
       if (i < this.units.length) { this.units[i] = last; WBB.touchRow(i); } // Stage 3+：移位行行级重灌（末尾 pop 无需）
     }
@@ -4710,6 +5313,7 @@ export class GameEngine {
 
   updateUnit(u: Unit) {
     const def = RACES[u.race];
+    this.ensureBuckets(); // v1.3 懒重建：首位消费者进门即重排（时序与旧版一致）
     if (u.hurt > 0) u.hurt--;
     // —— 神之手指：被抓起/掷飞/落地的眩晕单位暂停 AI（免疫地面伤害），由 beginGrab/moveGrab/endGrab 驱动 ——
     if ((u.grab ?? 0) > 0) { this.grabbedTick(u); return; }
@@ -4723,9 +5327,9 @@ export class GameEngine {
     // —— 时之奔流：时域充能自然耗尽（凝滞压倒奔流：stasis 门先返回期间本行不执行 —— 余韵在凝滞解除后续跑；
     //    置于船门之前：船单位同受充能且可自然耗尽，不滞留。双心跳下每次调用 -2 → 域内充电 6/tick 恒满，离域 ~3 心跳耗尽）——
     if (u.haste) u.haste -= 2;
-    // —— 巡逻机（时代深化）：绕首都圆周巡航的纯空中单位——不索敌不老化不接战（v0.76）——
-    if (u.race === R.PLANE) {
-      this.patrolPlaneTick(u);
+    // —— 空海军体系（v1.3）：战机/轰炸机/战舰/航母——JS 全逻辑通道（虚拟船镜像零成本让位）——
+    if (u.race === R.PLANE || u.race === R.WARSHIP || u.race === R.CARRIER || u.race === R.BOMBER) {
+      this.warVehicleTick(u);
       return;
     }
     // 殖民船：独立的航海逻辑（不参战/不覆水伤害）
@@ -5990,6 +6594,7 @@ export class GameEngine {
   // ---------------- 建筑运转：防御/经济/神殿/兵营 ----------------
   /** 箭塔/城堡：每 10 tick 自动射击射程内敌人（守城力量，让攻城付出代价） */
   defenseTick() {
+    this.ensureBuckets(); // v1.3 懒重建：箭塔索敌是桶消费者
     // —— 守土簿维护：兵临登记重建 + 破口名册过期清理 + 战位校验（每 10 tick；全瞬态不入档）——
     //    兵临判据与解围驰援同源：交战敌军团旗距王都 14 格内（团结御侮的同一份军情快报）
     this.civSiege.clear();
@@ -6109,6 +6714,7 @@ export class GameEngine {
 
   /** 神殿：每 120 tick 治疗光环（半径 4 内友军回复） */
   templeTick() {
+    this.ensureBuckets(); // v1.3 懒重建：神殿治疗波是桶消费者
     for (const b of this.buildings) {
       if (b.kind !== BUILD_KINDS.TEMPLE) continue;
       const civ = this.civs[b.civ];
@@ -6263,6 +6869,7 @@ export class GameEngine {
     }
     u.caravan = 0;
     u.job = 5;
+    WBB.touchMeta(); // v1.3 收口补漏：行商转客居直写 job 列（哨兵曾在长途贸易世界报此漂移）
   }
 
   /** 该国首座港口的 tile（无港口返回 null——海上贸易的门槛：建港才有跨洋商路） */
@@ -7081,6 +7688,7 @@ export class GameEngine {
 
   /** 兵营：每 200 tick 把附近的平民训练为战士（战时优先扩军，和平期低概率维持常备） */
   barracksTick() {
+    this.ensureBuckets(); // v1.3 懒重建：兵营征兵是桶消费者
     for (const b of this.buildings) {
       if (b.kind !== BUILD_KINDS.BARRACKS) continue;
       const civ = this.civs[b.civ];
@@ -7705,6 +8313,7 @@ export class GameEngine {
         if (docking) {
           u.caravan = 0;
           u.job = 5;
+          WBB.touchMeta(); // v1.3 收口补漏：靠岸转客居直写 job 列
           this.fx('spawn', u.x, u.y, 20);
         } else {
           this.caravanArrive(u, true); // 抵港卸货：入账+外交升温+行商转客居（海上货值更厚）
@@ -8026,6 +8635,8 @@ export class GameEngine {
     'seek-peace': { label: '偃武令', desc: '10 年内外交开战概率 -0.1', years: 10 },
     'prepare-war': { label: '备战令', desc: '10 年内战时集结加速 +15%', years: 10 },
     'expand-sea': { label: '航向令', desc: '10 年内殖民脉搏加快 ×0.85', years: 10 },
+    'naval-build': { label: '制海令', desc: '10 年内战舰配额 +1、可保有第二艘航母', years: 10 },
+    'air-build': { label: '空权令', desc: '10 年内战机中队扩编 +1', years: 10 },
   };
 
   /** 当前生效的谕令 kind（过期自动失效返回 null） */
@@ -12721,6 +13332,7 @@ export class GameEngine {
   }
 
   effectsTick() {
+    this.ensureBuckets(); // v1.3 懒重建：箭矢/炮弹结算是桶消费者
     for (let i = this.effects.length - 1; i >= 0; i--) {
       const e = this.effects[i];
       e.age++;
@@ -16718,10 +17330,14 @@ export class GameEngine {
     };
     if (!def.flying && bad(idx(Math.floor(wx), Math.floor(wy)))) {
       if (aquatic && !isWater(this.terrain[idx(Math.floor(wx), Math.floor(wy))])) {
-        // 水生巨怪：吸附到最近的水域
-        const w = this.findWaterNear(wx, wy, 9);
+        // 水生巨怪：吸附到最近的水域（v1.3：军舰吸附半径放宽到 18——舰队不必贴岸点击）
+        const isMilSea = GameEngine.MIL_SEA.has(race);
+        const w = this.findWaterNear(wx, wy, isMilSea ? 18 : 9);
         if (w) { px = w.x; py = w.y; }
-        else { if (!quiet) this.toast('克拉肯需要一片海洋来安身', 'danger', true); return false; }
+        else {
+          if (!quiet) this.toast(isMilSea ? `${def.name}需要一片海洋来安身` : '克拉肯需要一片海洋来安身', 'danger', true);
+          return false;
+        }
       } else if (sandswim) {
         let found = false;
         outerSand: for (let rr = 1; rr <= 7; rr++) {

@@ -13,7 +13,7 @@ export const dynamic = 'force-dynamic';
 
 const PERSONA_DIMS = ['war', 'build', 'farm', 'trade', 'sea', 'faith'] as const;
 /** 外脑谕令白名单（第三通道：有限时效的轻量引擎效果，引擎端 setCivDirective 二道闸同表拒收） */
-const DIRECTIVES = ['focus-research', 'focus-growth', 'seek-peace', 'prepare-war', 'expand-sea'] as const;
+const DIRECTIVES = ['focus-research', 'focus-growth', 'seek-peace', 'prepare-war', 'expand-sea', 'naval-build', 'air-build'] as const;
 type CivDirective = (typeof DIRECTIVES)[number];
 const TIMEOUT_MS = 15_000;
 
@@ -27,7 +27,7 @@ function buildMessages(civ: unknown, persona: unknown): AgentChatMessage[] {
     '规则：',
     '1. personaPatch 每维都是 0-1 数字（war 好战 / build 筑城 / farm 重农 / trade 通商 / sea 向海 / faith 虔信），只需给出想调整的维度，每维相对当前值变动幅度 ≤0.2。',
     '2. note：不超过 40 字的中文决策纪要（以该王国的口吻，如「粮仓将罄，举国恳田，暂休刀兵」）。',
-    '3. directive 可选：国策谕令，仅可取 focus-research（格物：知识 +10%/10 年）/ focus-growth（生聚：生育 +15%/10 年）/ seek-peace（偃武：开战概率 -0.1/10 年）/ prepare-war（备战：集结加速/10 年）/ expand-sea（航向：殖民加快/10 年）——效果轻量且会过期，非紧急不必每年颁布，无需则省略该字段。',
+    '3. directive 可选：国策谕令，仅可取 focus-research（格物：知识 +10%/10 年）/ focus-growth（生聚：生育 +15%/10 年）/ seek-peace（偃武：开战概率 -0.1/10 年）/ prepare-war（备战：集结加速/10 年）/ expand-sea（航向：殖民加快/10 年）/ naval-build（制海：战舰配额 +1、可保有两艘航母/10 年）/ air-build（空权：战机中队扩编 +1/10 年）——效果轻量且会过期，非紧急不必每年颁布，无需则省略该字段。',
     `4. 当前人格六维：${JSON.stringify(persona)}`,
     `5. 本年度国情速报：${JSON.stringify(civ)}`,
   ].join('\n');
