@@ -599,6 +599,13 @@ class WbBatch {
   }
   /** Stage 3 行级分层：meta 列（id/civ/race/装备/基因/名/血仇等稀疏变异列）脏标记 —— 变异收口方法 touchMeta() 触发，下 tick 重灌 */
   metaDirty = true;
+  /** v1.4 表化脏标：JS 侧 wildCount 写入置位（bumpWild/generate 清零/军册清理/存档恢复）——
+   *  pack2 SCAL 段据此门控重灌；Rust 侧 bump_wild 直写 arena 且 writeback 每拍反向同步 Map，
+   *  双向合一恒一致：未置位时 arena 即真相，跳过 2KB 清写 + Map 迭代 */
+  wildDirty = true;
+  /** v1.4 表化脏标：JS 侧 speciesBase 写入置位（种化登记/dynRaces 注册/存档恢复/新世界）——
+   *  16KB 基因表仅变异时重灌（种化是稀疏事件，绝大多数 tick 免灌） */
+  spbDirty = true;
   /** Stage 3+ 行级增量：仅重灌标记行（spawn 新行 / reap 移位行）—— 避免繁衍活跃期全表重灌 */
   private rowDirty: Uint8Array | null = null;
   private rowDirtyN = 0;
@@ -681,6 +688,8 @@ class WbBatch {
     this.traitsKeyCache = '';
     this.batchReady = false;
     this.metaDirty = true; // Stage 3：新世界全部行重灌
+    this.wildDirty = true; // v1.4：新 arena —— 两表必须重灌
+    this.spbDirty = true;
   }
 
   private ensureWorld(engine: GameEngine): boolean {
@@ -1151,22 +1160,30 @@ class WbBatch {
       }
       this.cI32(OFF_FXMINN, 1)[0] = k;
     }
-    // wildCount（先清零防幽灵计数 —— JS 侧 map 删除的种族不得残留镜像）
-    const wild = this.cI32(OFF_WILD, 512);
-    wild.fill(0);
-    for (const [r, v] of engine.wildCount) { if (r >= 0 && r < 512) wild[r] = v; }
+    // wildCount（v1.4 表化：脏标门控——JS 写点置位才重灌；Rust 侧 bump_wild 直写 arena 且
+    // writeback 每拍反向同步 Map，两向合一恒一致——未置位时 arena 即真相，免 2KB 清写 + Map 迭代。
+    // 先清零防幽灵计数：JS 侧 map 删除的种族不得残留镜像）
+    if (this.wildDirty) {
+      const wild = this.cI32(OFF_WILD, 512);
+      wild.fill(0);
+      for (const [r, v] of engine.wildCount) { if (r >= 0 && r < 512) wild[r] = v; }
+      this.wildDirty = false;
+    }
     this.cF64(OFF_GRASS, 1)[0] = engine.grassTiles;
     this.cF64(OFF_DAYPH, 1)[0] = engine.dayPhase();
     this.cF64(OFF_REPRM, 1)[0] = engine.nature.reproMul();
     const prey = this.cU16(OFF_PREY, 640);
     prey.set(engine.preyGrid);
-    // speciesBase
-    const spb = this.cF64(OFF_SPB, 512 * 4);
-    const spbh = this.cU8(OFF_SPBH, 512);
-    for (const [r, v] of engine.speciesBase) {
-      if (r < 0 || r >= 512) continue;
-      spb[r * 4] = v.gene.s; spb[r * 4 + 1] = v.gene.d; spb[r * 4 + 2] = v.gene.h; spb[r * 4 + 3] = v.gene.r;
-      spbh[r] = 1;
+    // speciesBase（v1.4 表化：脏标门控——种化是稀疏事件，绝大多数 tick 免 16KB 基因表重灌）
+    if (this.spbDirty) {
+      const spb = this.cF64(OFF_SPB, 512 * 4);
+      const spbh = this.cU8(OFF_SPBH, 512);
+      for (const [r, v] of engine.speciesBase) {
+        if (r < 0 || r >= 512) continue;
+        spb[r * 4] = v.gene.s; spb[r * 4 + 1] = v.gene.d; spb[r * 4 + 2] = v.gene.h; spb[r * 4 + 3] = v.gene.r;
+        spbh[r] = 1;
+      }
+      this.spbDirty = false;
     }
     // 计数器
     const cnt = this.cF64(OFF_CNT, 16);
@@ -1455,6 +1472,45 @@ class WbBatch {
   /** Stage 3：JS 侧稀疏列（meta）变异收口 —— 收口方法入口调用；下 tick pack2 重灌 meta 列 */
   touchMeta(): void {
     if (this.ready && !this.failed) this.metaDirty = true;
+  }
+
+  /** v1.4 表化：JS 侧 wildCount 变异收口（bumpWild/世界重生清零/军册生态清理/存档恢复）—— 下次 pack2 重灌 wild 表 */
+  markWild(): void {
+    if (this.ready && !this.failed) this.wildDirty = true;
+  }
+
+  /** v1.4 表化：JS 侧 speciesBase 变异收口（种化登记/dynRaces 注册/存档恢复/新世界）—— 下次 pack2 重灌 spb 基因表 */
+  markSpb(): void {
+    if (this.ready && !this.failed) this.spbDirty = true;
+  }
+
+  /** v1.4 表化审计：wild/spb 镜像对账——脏标未置位时 JS Map 必与 arena 一致（置位 = 在途漏斗窗口，
+   *  下 tick pack2 兑现自愈；未置位而不一致 = 漏写点真漂移）。返回 [wildBad, spbBad]；-1 = wasm 未激活 */
+  verifyTables(engine: GameEngine): [number, number] {
+    if (!this.active() || !this.batchReady) return [-1, -1];
+    let wildBad = 0;
+    let spbBad = 0;
+    if (!this.wildDirty) {
+      const wild = this.cI32(OFF_WILD, 512);
+      for (const [r, v] of engine.wildCount) {
+        if (r < 0 || r >= 512) continue;
+        if (wild[r] !== v) wildBad++;
+      }
+      // 反向：arena 非零而 Map 无此种族（幽灵计数——writeback 每拍反向同步，唯漏写点可致）
+      for (let r = 0; r < 512; r++) {
+        if (wild[r] !== 0 && !engine.wildCount.has(r)) wildBad++;
+      }
+    }
+    if (!this.spbDirty) {
+      const spb = this.cF64(OFF_SPB, 512 * 4);
+      const spbh = this.cU8(OFF_SPBH, 512);
+      for (const [r, v] of engine.speciesBase) {
+        if (r < 0 || r >= 512) continue;
+        if (spbh[r] !== 1 || spb[r * 4] !== v.gene.s || spb[r * 4 + 1] !== v.gene.d || spb[r * 4 + 2] !== v.gene.h || spb[r * 4 + 3] !== v.gene.r) spbBad++;
+      }
+    }
+    if (wildBad > 0 || spbBad > 0) console.warn(`[verifyTables] 真漂移 wild=${wildBad} spb=${spbBad}（脏标未置位而镜像不一致 = 漏写点）`);
+    return [wildBad, spbBad];
   }
 
   /** Stage 3+：行级增量 —— 仅重灌指定 slot 行（spawn 新行 / reap 移位行） */

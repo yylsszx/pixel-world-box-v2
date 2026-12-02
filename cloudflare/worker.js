@@ -575,7 +575,7 @@ function validateSlot(slot) {
 
 // ============ 入口 ============
 
-export default {
+const worker = {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -903,3 +903,5 @@ export default {
     return jsonBody(404, { error: `未知路径 ${path}` });
   },
 };
+
+export default worker;

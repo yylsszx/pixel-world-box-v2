@@ -535,12 +535,14 @@ export interface Unit {
   homeCarrier?: number;
   /** 舰炮/岸轰冷却（tick；战舰主炮射速节流） */
   shellCd?: number;
-  /** 战舰任务态：0 巡逻 / 1 护航 / 2 猎杀敌舰 / 3 岸轰支援 / 4 封锁敌港 */
+  /** 战舰/航母任务态：0 巡逻 / 1 护航 / 2 猎杀敌舰 / 3 岸轰 / 4 支援（战舰：近岸舰炮支援会战军团；航母：防空伞阵位——联队 CAP 掩护） */
   shipState?: number;
   /** 战舰粘性目标（单位 id：猎杀/护航对象缓存，避免逐 tick 重扫） */
   shipTargetId?: number;
   /** 扫射俯冲动画计时（tick；>0 俯冲姿态） */
   diveT?: number;
+  /** 防空伞阵位事件节流（航母专属：进入阵位时刻 tick；900 tick 内不重播——瞬态不入档） */
+  umbrellaT?: number;
   /** 出生时的科技伤害乘数快照（科技回溯重算基准：completeTech 按新旧差重算；不入档，读档时按当前科技初始化） */
   tDmg?: number;
   /** 出生时的科技生命乘数快照（同 tDmg） */
@@ -837,6 +839,8 @@ export interface Army {
   tactical?: boolean;
   /** 收到驰援次数（增援调度统计） */
   reinforced?: number;
+  /** v1.4 战线协同：正在驰援的友军团 id（march 态军团改道压向其会战锋线；undefined = 无驰援任务） */
+  reinforceId?: number;
   /** 补给线吃紧警示已播报（去重用） */
   supplyWarned?: boolean;
   /** 海战接战冷却（舰队交战/拦截的节流；瞬态） */

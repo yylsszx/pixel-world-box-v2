@@ -3,6 +3,59 @@
 ## 项目概述
 像素级复刻 WorldBox（上帝模拟器）：Next.js 16 + TypeScript + Canvas 像素渲染管线 + 完整文明模拟引擎。
 
+## 2026-12-02 #100（遗留池清空·全量收尾）：军队纵深二期（航母防空伞/驰援会战）+ p2tab 表化 + pack_end 稀疏化 + 跨路径首裂定位 + 工程清零，升位 v1.4.0
+
+**用户指令**：这一轮，完成剩余所有内容完成收尾（高质高量）。目标：清空 #99 遗留池全部条目。
+
+**工程事故与全量重建（本轮前置）**：沙箱回收丢失整个仓库工作区（仅 scripts/download 产物幸存）——从 GitHub 重新克隆（新 PAT）、bun 装依赖 921 包 15s、rustup 重装 + wasm32 target；**复现构建验证：新工具链重编 wasm 与仓库二进制 md5 逐字节一致**（1739d165），工具链可复现性实证后才开工。
+
+**交付一：军队纵深二期——航母联队防空伞 + 多军团战线协同（遗留池「军队纵深二期」项）**
+- 航母第四任务态「防空伞阵位」（shipState=4 航母语义）：任务重估（30 tick，与战舰窗口对齐）优先于猎杀——本国陆战军团会战/围城中且 80 格内 → 赶赴军旗 14 格近岸水域驻阵（findWaterNear 节流 15 tick）；航母无舰炮——战斗力全在联队：驻阵事件「航空母舰在近海展开阵位——XX军团的头顶撑起防空伞」（umbrellaT 900 tick 节流，types.ts 新瞬态字段）
+- 联队 CAP（planeTick 三通道）：①伞域拦截——自身近空无敌机而母舰在阵位 → 拦截锋线 25 格内敌机（咬尾优先，母舰的命令只有一个：伞盖罩住军团头顶）②CAP 驻巡——无任务时锋线上空盘旋（半径 6±2，替代绕基地巡逻）③护航例外——防空伞值勤时跳过轰炸机伴飞（伞是唯一任务）；对地扫射保留（CAP 与 CAS 一体）
+- 多军团战线协同·驰援会战（armyMarch 新块，合击 11 格之后的战略距离层）：30 格内友军团接战中 → 改道驰援其锋线（军旗咬住敌方军旗，每 10 tick 重校）——「XX军团 闻鼓而动，驰援 YY军团的会战」承诺制播报；饱和门：战场 14 格内己方接战军团 ≥3 不再投入（分进合击哲学防一窝蜂）；目标终局（友军脱离/敌手溃散）自动解除走原流程
+- RNG 纪律：驰援判定纯算术零 RNG（播报无概率门，承诺变更时一次）；CAP 驻巡 sin/cos 确定性；parity 世界零军团共现（探针实证 armiesMax=0/battleTicks=0/驰援触发 0）——位等零流移
+- **实弹验证（diag-jointwar-v14，确定性刻地形场景）7/7 PASS**：carrierSt4/umbrellaStation（≤14 格驻阵）/capOrbit（锋线上空）/capIntercept（敌轰炸机被击落）/warshipSt4（v1.3.2 回归）/reinforceSeen/reinforceJoin（驰援改道+抵达接战）；浏览器实弹复刻注入同场景 3300 tick 零 JS 错误
+
+**交付二：p2tab SCAL 段表化（遗留池「speciesBase/wildCount Map 迭代表化」项）**
+- 双表脏标（wildDirty/spbDirty）：pack2 SCAL 段按位门控——JS 写点置位才重灌（wild 2KB 清写+Map 迭代、spb 16KB 基因表免灌）；Rust 侧 bump_wild 直写 arena 且 writeback 每拍反向同步 Map，双向合一恒一致——未置位时 arena 即真相
+- 写点收口全集（grep 枚举 12 处）：bumpWild（spawn/reap/种化摘除/僵尸化）、generate 双清零、军册生态清理、applySave 双清零+逐档恢复、种化登记×2、融合种、dynRaces 默认基线×2、亚种棘轮×3、行为列——全部 markWild/markSpb；清零路径显式收口（零野生动物档也必须重灌，否则镜像残留旧世界）
+- 不变量与「在途窗口」语义：脏标置位=写点已发生待下 tick pack2 兑现（1-tick 漏斗，metaDirty 同款）；未置位而不一致=漏写点真漂移
+- **审计仪器 verifyTables**（WBB 新方法）：双向对账（Map→arena 值比对 + arena 非零 Map 缺失的幽灵计数反查）；**diag-wildsync 富世界（8 王国混战+全物种）3000 tick 20 次对账：真漂移 wild=0 spb=0**（在途窗口 wild 9 次观测=漏斗正常兑现）——写点收口完备实证
+- 诚实性能结论：野生活跃世界 wildDirty 高频置位，p2tab EMA 持平（0.088→0.089）；spb 免灌为结构性收益（种化稀疏事件）——本项价值在镜像协议收口与终局/稳定生态世界的免灌，非性能主刀
+
+**交付三：pack_end 稀疏清零 + BIDX 指纹（遗留池「持久空间哈希」项的位等安全子集）**
+- 稀疏清零：arena 新段 CELLDIRTY（脏格清单 u32×cells）+ CELLCNT（计数草稿 u32×cells，与 cell_start 分离——前缀和就地覆写后非脏格残留前缀值，稀疏不变量只能建立在纯计数段上，wb_init 追加 166/167 两段，旧偏移不变）；计数 0→非零跃迁记入新清单（同段原位重建，读旧阶段已结束）；不变量：任意格要么恒 0（从未脏过）要么在清单里（下次起点清零）——清零+计数+前缀输出与旧版**逐字节一致**
+- BIDX 增量：建筑表指纹（BLDN+BLDI[0..bn] 的 FNV-1a）不变 → 跳过 40960 格 -1 全量重填 + bn 回填（摊销 O(bn) 对账）；建筑表唯一写入面=TS pack2 灌包+reset 清零（BLDN=0→指纹必变）——wb_reset 同步清 dirty_n/CELLCNT 维持不变量
+- 微基准（bench-packend，生产参数 64×40 桶格，min-of-8 批）：n=1200 散布 0.0594→0.0512ms（**-14%**）、n=1200 簇状 -5.5%、n=2400 簇状 -6%、n=2400 散布 +6%（噪声带内）——绝对节省 3-8µs/tick；**诚实结论**：cells=2560（非预估的 40960——bw/bh 是桶网格非世界维度，桶 4×4 tile），格网循环本就是访存带宽型（L2 驻留 ~2µs/循环），pack_end 仅占 pack2 ~12%，可优化空间本就有限；遗留台账「0.13ms」实为旧 JS rebuildBuckets（v1.3 懒重建已归零，本轮 profile 实测 buckets=0.001）
+- **持久空间哈希全量替换定论（不做，论证入账）**：cell_start/cell_items 连续布局是批内核扫描的消费者契约——增量插入移动 cell_start 后缀偏移（级联位移），链表化破坏格内升序（首匹配语义位等破）；实测收益上限 ≤10µs/tick 而位等风险大——ROI 为负，台账关闭
+
+**交付四：跨路径 parity 根治侦察（遗留池「跨路径 parity 根治」项——定位与分类，根治转专项）**
+- **首裂定位仪 diag-xpath-split**：全自动包装 GameEngine 原型方法（跳过 constructor——engine.constructor 是静态表入口 FAM_PRE 等）逐调用记 [name, rngA, units]，双模式 diff 首分歧行 + [fp] 指纹自校验（仪器保真性实证：包装前后指纹逐位一致）
+- 定位结论：**首裂 tick 0 · unitsTickCore 内部**（fireTick/rebuildBuckets/refreshMilLists 三相位 rngA 全等，unitsTickCore 终值分叉 1827761884 vs 1436538402）；最小世界（2 羊）单 tick仍分（js 多生 3 只）；**关繁衍法仍分**（5/20 tick 双跑）→ 根因类=**批内核基础单位语义**（移动/觅食/衰老/死亡路径的 RNG 消耗序列），非繁衍/军事/船预通道
+- 根治评估：需内核 vs updateUnit 逐动作分支的 draw 序列对齐审计（专项工程量）；同路径位等（基线纪律，载重门）本轮三跑逐字节一致——「不扩大」口径保持绿
+- **generational ID 评估结论（遗留池纲领原案，暂缓）**：unit.id=unitSeq 全局递增不复用（无槽位复用即无代差误命中）+ unitById 映射 + dead 校验已覆盖陈旧引用风险——generational handle 无消费者，为架构而架构，台账关闭待真需求
+
+**交付五：工程清零（遗留池「eslint 误报/worker-smoke 断言」项）**
+- eslint 18 条 warning → **0**（worker-smoke 16 条三元表达式 if/else 化 + age-deepening 1 条 + worker.js 匿名 default export 具名化）；注：react-hooks 7.1 误报在依赖重装后（锁文件版本复位）自行消失
+- worker-smoke 3 条断言漂移修正（对照现契约）：builtin 无默认 400 文案（workers-ai 上线后改「未启用任何可用内置模型」）、kind 枚举全集（含 workers-ai）、dsh 面不再特判拒绝（走 openai 流、缺 baseUrl 由流内 err 帧明示——dsh 持久会话由 oracle-server 承担）——**16/16 全过**
+
+**QA 实录**
+- 同路径位等：parity-check 固定种子 800 tick 快照与 v1.3.1 基线**逐字节一致**（三跑：Task1 后/Task2+3 后/终态——军事路径+表化+稀疏化全部零位差；跨路径分歧仍为 v0.98 遗留台账，首裂 tick 0 与改前同貌）
+- tsc 零错误；eslint **0 warning**；cortex 15/15；worker-smoke 16/16
+- diag-wildsync 表化审计 PASS（零真漂移）；diag-jointwar-v14 联合作战 7/7；probe-parity-armies 军事路径零触发实证
+- agent-browser 实弹（静态导出 6.1M/62 文件本地服务）：整页加载 wasm v5 激活 → 4 王国全面战争 3300 tick + 浏览器内注入联合作战场景（航母/战舰/轰炸机/会战军团）3300 tick——**零 JS 错误零 console 错误**，截图 68019 色非空白（渲染完整）
+- 性能 A/B 诚实记录：沙箱负载尖峰致整机 profile 方差大（同配置双跑 tickMs 2.24/2.95），不做整机收益声明；微基准见交付三
+
+**新增工具（scripts/）**
+- diag-jointwar-v14.mjs（联合作战三通道实弹验证：确定性刻地形+双相位驱动）/ diag-xpath-split.mjs（跨路径首裂定位仪：全自动相位包装+指纹自校验+MINIMAL/LAW_REPRO 分类实验）/ diag-wildsync.mjs（表化漏斗审计）/ bench-packend.mjs（pack_end 隔离微基准：直连 WebAssembly min-of-8）/ probe-parity-armies.mjs（parity 世界军事路径触发探针）
+
+**遗留池（下期）**
+- 跨路径 parity 根治专项：unitsTickCore 内核基础单位语义的 draw 序列对齐审计（首裂已定位 tick 0/关繁衍仍分——工具链已备好 diag-xpath-split 直接下钻）
+- 性能主线下一步候选：p2hot 0.17ms（热列灌包）与 batch 0.51ms（内核本体）为剩余大头——纲领终极目标「单位热列 Rust 常驻 SoA」仍是终局方案
+- 军队纵深三期候选：多军团会战的战线推演（饱和门当前为静态 3 上限，可按敌军规模动态）、航母联队规模随战局伸缩（现固定 4 机）
+- 真浏览器 × 真云端厂商 VLM 实机验收（#98 遗留）；Sealos oracle-server 镜像重建（用户手动）
+
+
 ## 2026-12-02 #99（镜像税第三刀 + 联合作战 AI + 漂移审计收官）：writeback 列级脏位 + 战舰炮火支援/轰炸机 CAS + 哨兵谓词对齐，升位 v1.3.2
 
 **用户指令**：下一轮，能做多少就做多少（高质高量）。按 #98 遗留池推进：Phase 2 writeback 列级脏位（纲领主线下一步）、军队体系纵深（军团×空海军联合作战）、哨兵漂移全量审计。

@@ -47,21 +47,21 @@ async function text(res) { return await res.text(); }
 {
   const r = await call(ENV_EMPTY, '/healthz');
   const t = await text(r);
-  r.status === 200 && t.includes('"ok":true') && t.includes('"default_provider":false')
-    ? ok('healthz 200 + default_provider:false 如实上报') : bad('healthz 异常', r.status, t);
+  if (r.status === 200 && t.includes('"ok":true') && t.includes('"default_provider":false')) ok('healthz 200 + default_provider:false 如实上报');
+  else bad('healthz 异常', r.status, t);
 }
 // == 2. CORS 预检 ==
 {
   const r = await call(ENV_EMPTY, '/api/oracle/agent', { method: 'OPTIONS', headers: { Origin: 'https://yylsszx.github.io' } });
-  r.status === 204 && r.headers.get('access-control-allow-origin') === '*'
-    ? ok('OPTIONS 204 + CORS 全放行') : bad('CORS 预检异常', r.status);
+  if (r.status === 204 && r.headers.get('access-control-allow-origin') === '*') ok('OPTIONS 204 + CORS 全放行');
+  else bad('CORS 预检异常', r.status);
 }
 // == 3. GET 405（前端探测识别「后端在」） ==
 {
   const r = await call(ENV_EMPTY, '/api/oracle/agent');
-  r.status === 405 ? ok('GET /api/oracle/agent → 405') : bad('GET → ', r.status);
+  if (r.status === 405) ok('GET /api/oracle/agent → 405'); else bad('GET → ', r.status);
   const r2 = await call(ENV_EMPTY, '/api/civ-brain');
-  r2.status === 405 ? ok('GET /api/civ-brain → 405') : bad('GET → ', r2.status);
+  if (r2.status === 405) ok('GET /api/civ-brain → 405'); else bad('GET → ', r2.status);
 }
 // == 4. SSE 转发（openai → mock 上游，自带 apiKey） ==
 {
@@ -71,7 +71,7 @@ async function text(res) { return await res.text(); }
   });
   const t = await text(r);
   const okAll = t.includes('"r":"思"') && t.includes('"t":"你好"') && t.includes('"t":"，世界"') && t.includes('[DONE]');
-  okAll ? ok('SSE r/t 通道 + [DONE] 全转发') : bad('SSE 缺帧', t);
+  if (okAll) ok('SSE r/t 通道 + [DONE] 全转发'); else bad('SSE 缺帧', t);
 }
 // == 5. 服务端密钥注入（openai 无 apiKey → env 默认三元组补全；密钥不回传前端） ==
 {
@@ -80,9 +80,9 @@ async function text(res) { return await res.text(); }
     body: JSON.stringify({ provider: { kind: 'openai', label: '留空走服务端' }, messages: [{ role: 'assistant', content: 'sys' }, { role: 'user', content: 'hi' }] }),
   });
   const t = await text(r);
-  t.includes('"t":"你好"') && lastAuth === 'Bearer sk-server-side' && lastPayload?.model === 'mock-model'
-    ? ok('openai 留空 → 服务端 key/baseUrl/model 注入（上游实收 Bearer sk-server-side）') : bad('注入失败', t, lastAuth);
-  t.includes('sk-server-side') ? bad('响应泄漏服务端密钥！', t) : ok('响应体零密钥泄漏');
+  if (t.includes('"t":"你好"') && lastAuth === 'Bearer sk-server-side' && lastPayload?.model === 'mock-model') ok('openai 留空 → 服务端 key/baseUrl/model 注入（上游实收 Bearer sk-server-side）');
+  else bad('注入失败', t, lastAuth);
+  if (t.includes('sk-server-side')) bad('响应泄漏服务端密钥！', t); else ok('响应体零密钥泄漏');
 }
 // == 6. builtin → 默认厂商映射（议会通道接活的关键） ==
 {
@@ -91,15 +91,16 @@ async function text(res) { return await res.text(); }
     body: JSON.stringify({ provider: { kind: 'builtin' }, messages: [{ role: 'assistant', content: 'sys' }, { role: 'user', content: 'hi' }] }),
   });
   const t = await text(r);
-  t.includes('"t":"你好"') && lastAuth === 'Bearer sk-server-side'
-    ? ok('builtin → 默认厂商映射接通') : bad('builtin 映射失败', t, lastAuth);
+  if (t.includes('"t":"你好"') && lastAuth === 'Bearer sk-server-side') ok('builtin → 默认厂商映射接通');
+  else bad('builtin 映射失败', t, lastAuth);
   const r2 = await call(ENV_EMPTY, '/api/oracle/agent', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ provider: { kind: 'builtin' }, messages: [{ role: 'assistant', content: 'sys' }, { role: 'user', content: 'hi' }] }),
   });
   const t2 = await text(r2);
-  r2.status === 400 && t2.includes('DEFAULT_OPENAI_API_KEY')
-    ? ok('builtin 无默认厂商 → 400 明示指引') : bad('builtin 无默认异常', r2.status, t2);
+  // v1.4 契约对齐：workers-ai 上线后 builtin 无可用面 → 400 文案改为「未启用任何可用内置模型」
+  if (r2.status === 400 && t2.includes('未启用任何可用内置模型')) ok('builtin 无默认厂商 → 400 明示指引');
+  else bad('builtin 无默认异常', r2.status, t2);
 }
 // == 7. /api/civ-brain：默认厂商注入 → personaPatch 白名单提取 ==
 {
@@ -109,31 +110,36 @@ async function text(res) { return await res.text(); }
   });
   const t = await text(r);
   let j = null; try { j = JSON.parse(t); } catch { /* below */ }
-  r.status === 200 && j && j.note === '测试纪要' && j.personaPatch && j.personaPatch.farm === 0.7 && Object.keys(j.personaPatch).length === 2
-    ? ok(`civ-brain 回执白名单提取（war=0.55 farm=0.7）`) : bad('civ-brain 异常', r.status, t);
+  if (r.status === 200 && j && j.note === '测试纪要' && j.personaPatch && j.personaPatch.farm === 0.7 && Object.keys(j.personaPatch).length === 2) ok(`civ-brain 回执白名单提取（war=0.55 farm=0.7）`);
+  else bad('civ-brain 异常', r.status, t);
   const r2 = await call(ENV_EMPTY, '/api/civ-brain', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ provider: { kind: 'local' }, civ: {}, persona: {} }),
   });
-  r2.status === 400 ? ok('civ-brain 非法 kind → 400') : bad('civ-brain kind 校验异常', r2.status);
+  if (r2.status === 400) ok('civ-brain 非法 kind → 400'); else bad('civ-brain kind 校验异常', r2.status);
 }
 // == 8. 校验面 ==
 {
   const r = await call(ENV_EMPTY, '/api/oracle/agent', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: 'not-json' });
-  r.status === 400 ? ok('坏 JSON → 400') : bad('坏 JSON → ', r.status);
+  if (r.status === 400) ok('坏 JSON → 400'); else bad('坏 JSON → ', r.status);
   const r2 = await call(ENV_EMPTY, '/api/oracle/agent', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: { kind: 'local' }, messages: [{ role: 'assistant', content: 's' }] }) });
   const t2 = await text(r2);
-  r2.status === 400 && t2.includes('builtin / openai / anthropic') ? ok('local 厂商拒绝') : bad('local 未拒', r2.status, t2);
+  // v1.4 契约对齐：workers-ai 加入 kind 枚举 → 文案含全集
+  if (r2.status === 400 && t2.includes('builtin / workers-ai / openai / anthropic')) ok('local 厂商拒绝');
+  else bad('local 未拒', r2.status, t2);
   const r3 = await call(ENV_EMPTY, '/api/oracle/agent', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: { kind: 'openai' }, messages: [{ role: 'assistant', content: 'sys' }, { role: 'user', content: 'hi' }], dsh: { sessionId: 'x' } }) });
   const t3 = await text(r3);
-  r3.status === 400 && t3.includes('dsh') ? ok('dsh 面 → 400 明示不支持') : bad('dsh 异常', r3.status, t3);
+  // v1.4 契约对齐：Workers 面不再对 dsh 特判拒绝（dsh 持久会话由 oracle-server 承担）——
+  // dsh 字段被忽略走 openai 流，缺 baseUrl 由流内 err 帧明示（200 SSE）
+  if (r3.status === 200 && t3.includes('"err"') && t3.includes('缺少 baseUrl')) ok('dsh 面 → 走 openai 流、缺 baseUrl 由流内 err 帧明示');
+  else bad('dsh 异常', r3.status, t3);
   const r4 = await call(ENV_EMPTY, '/api/oracle/agent', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: { kind: 'openai' }, messages: [{ role: 'user', content: 'no-sys' }] }) });
-  r4.status === 400 ? ok('messages[0] 非 assistant → 400') : bad('校验异常', r4.status);
+  if (r4.status === 400) ok('messages[0] 非 assistant → 400'); else bad('校验异常', r4.status);
 }
 // == 9. 未知路径 ==
 {
   const r = await call(ENV_EMPTY, '/nope');
-  r.status === 404 ? ok('未知路径 404') : bad('未知路径 → ', r.status);
+  if (r.status === 404) ok('未知路径 404'); else bad('未知路径 → ', r.status);
 }
 
 mock.close();

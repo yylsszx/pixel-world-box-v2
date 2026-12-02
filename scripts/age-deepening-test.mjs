@@ -249,7 +249,7 @@ console.log('[8] 攻城营械（战争机械）');
   eng.fx('boulder', siege.x + 1, siege.y, 55, { x0: siege.x, y0: siege.y, dmg: 34 });
   ok(true, 'boulder 弹道 fx 正常生成');
   // 停战 → 自毁
-  eng.peaceAll ? eng.peaceAll() : null;
+  if (eng.peaceAll) eng.peaceAll();
   // 直接清战争状态：用 makePeace（存在则用）；否则跳过停战验证
   if (typeof eng.makePeace === 'function') {
     eng.makePeace(civA.id, civB.id);

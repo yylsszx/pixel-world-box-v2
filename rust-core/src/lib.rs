@@ -260,7 +260,7 @@ pub const OFF_TBHP: u32 = 149; // f64 × 16（BUILDING_DEFS hp/kind 索引）
 pub const OFF_GUNBM: u32 = 150; // u32 × 4（物品 gun 位图 128 位）
 pub const OFF_BEAMBM: u32 = 151; // u32 × 4（物品 beam 位图）
 
-pub const N_REGIONS: usize = 166; // v0.99：152+ 新增物理/大气内核段（末尾追加，旧偏移不变）
+pub const N_REGIONS: usize = 168; // v0.99：152+ 新增物理/大气内核段（末尾追加，旧偏移不变）；v1.4 +166/167 脏格清单+计数草稿
 
 // —— v0.99 A3 物理内核段 ——
 pub const OFF_USEP: u32 = 152; // u8 × MAX_UNITS（可分离标志，hot）
@@ -280,7 +280,12 @@ pub const OFF_PHYLIST: u32 = 164; // u32 × (MAX_PHY_LIST + 1)（软分离移动
 // v1.3.2 Phase 2：写回列级脏位表（u64/行 —— 位分配见下方 mark_col 位表；
 // 与 OFF_DIRTY 同生命周期：wb_pack_end 起点 清零，Rust 写入点经 set_*_at 拦截打位，TS writeback 按位门控拷贝）
 pub const OFF_COLMASK: u32 = 165;
-// 166 预留
+// v1.4 Phase 2 续：pack_end 稀疏清零的脏格清单（u32 × cells —— 本 tick 计数非零的格位清单；
+// 下次 pack_end 只清这些格的计数，替代全格网清零；前缀和仍全量（cell_start 每格必须有效））
+pub const OFF_CELLDIRTY: u32 = 166;
+// v1.4：计数草稿段（u32 × cells —— 与 cell_start 分离：cell_start 被前缀和全量覆写后非脏格残留前缀值，
+// 稀疏不变量只能建立在纯计数段上；前缀和每 tick 读 CELLCNT 全量写 cell_start，输出与旧版逐字节一致）
+pub const OFF_CELLCNT: u32 = 167;
 
 /** 大气格上限（AW×AH = 32×20 = 640；留裕量） */
 pub const MAX_ATM_CELLS: usize = 4096;
@@ -299,6 +304,11 @@ pub struct State {
     // 批处理瞬态
     pub live_len: u32, // 批内活长度（含 Rust 追加）
     pub pack_len: u32, // 本次 pack 时的 n（TS 数组长度）
+    // v1.4 pack_end 增量状态：脏格清单长度（上 tick 计数非零的格数）+ BIDX 建筑表指纹（BLDN+BLDI 的 FNV-1a；
+    // 指纹不变 → 建筑表未变 → 跳过全量重建；wb_init 重置为 0/false 强制首建）
+    pub dirty_n: u32,
+    pub bidx_fp: u64,
+    pub bidx_ok: bool,
 }
 
 static mut STATE: Option<State> = None;
@@ -922,6 +932,11 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     // v1.3.2 Phase 2：列脏位表（u64 × MAX_UNITS）
     align8!();
     place!(OFF_COLMASK, nu * 8);
+    // v1.4 Phase 2 续：脏格清单（u32 × cells —— 容量取全格数，永不溢出）+ 计数草稿（u32 × cells）
+    align8!();
+    place!(OFF_CELLDIRTY, cells * 4);
+    align8!();
+    place!(OFF_CELLCNT, cells * 4);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1
@@ -959,6 +974,9 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
         inited: true,
         live_len: 0,
         pack_len: 0,
+        dirty_n: 0,
+        bidx_fp: 0,
+        bidx_ok: false,
     };
     unsafe {
         let ptr = &raw mut STATE;
@@ -994,6 +1012,16 @@ pub extern "C" fn wb_reset() {
             p.write_unaligned(0);
         }
     }
+    // v1.4：计数草稿段同步全量清零（cell_start 已清；CELLCNT 若残留计数而脏格清单被清空 → 不变量破）
+    {
+        let cc0 = st.offs[OFF_CELLCNT as usize] as usize;
+        unsafe {
+            for i in 0..(st.cells as usize) {
+                let p = st.arena.as_mut_ptr().add(cc0 + i * 4) as *mut u32;
+                p.write_unaligned(0);
+            }
+        }
+    }
     // Stage 2：批处理相关区域清零（脏表/动作/家族/建筑等由 pack 重建）
     set_i32_at(OFF_ACTN, 0, 0);
     set_i32_at(OFF_DLISTN, 0, 0);
@@ -1003,6 +1031,8 @@ pub extern "C" fn wb_reset() {
     set_u32_at(OFF_ITMN, 0, 0);
     set_u32_at(OFF_DMGN, 0, 0);
     set_u32_at(OFF_FIREN, 0, 0);
+    // v1.4：cell_start 已全量清零 → 脏格清单同步清空（增量状态复位；几余清零不破坏不变量，但复位更干净）
+    state().dirty_n = 0;
 }
 
 /// pack 完成（Stage 1 兼容）：构建 counting-sort 网格
@@ -1017,29 +1047,46 @@ pub extern "C" fn wb_pack_end(n: u32) {
     let cs = st.offs[OFF_CELL_START as usize] as usize;
     // v1.3（Phase 1 镜像税首刀）：cell 不再由 JS 逐单位灌包——核内从 x/y 现算
     // （calc_cell 与 JS pack2 旧代码 trunc+clamp 逐字一致，位等不破坏；JS 侧热循环省 1 写 + 分支链）
+    // v1.4 Phase 2 续：计数清零稀疏化——上 tick 脏格清单替代全格网清零
+    // （cells = bw×bh 全格网 40960 → 脏格数 ≈ 有效占据格 ~ 数百；不变量建立在纯计数段 CELLCNT 上：
+    //  任意格要么恒 0（从未脏过），要么在脏格清单里（下次起点清零）；cell_start 不参与不变量
+    //  ——它被前缀和每 tick 全量覆写。清零+计数+前缀结果与旧版全量清零逐字节一致）
     let (bwi, bhi) = (st.bw as i32, st.bh as i32);
+    let cdl = st.offs[OFF_CELLDIRTY as usize] as usize;
+    let cc0 = st.offs[OFF_CELLCNT as usize] as usize;
     unsafe {
-        for i in 0..=cells {
-            let p = st.arena.as_mut_ptr().add(cs + i * 4) as *mut u32;
+        for i in 0..st.dirty_n as usize {
+            let dc = (st.arena.as_ptr().add(cdl + i * 4) as *const u32).read_unaligned() as usize;
+            let p = st.arena.as_mut_ptr().add(cc0 + dc * 4) as *mut u32;
             p.write_unaligned(0);
         }
     }
+    let mut ndirty: u32 = 0;
     for s in 0..n {
         let c = units::calc_cell(f64_at(OFF_UX, s), f64_at(OFF_UY, s), bwi, bhi) as usize;
         if c >= cells {
             continue;
         }
         unsafe {
-            let p = st.arena.as_mut_ptr().add(cs + c * 4) as *mut u32;
+            let p = st.arena.as_mut_ptr().add(cc0 + c * 4) as *mut u32;
             let v = p.read_unaligned();
+            if v == 0 {
+                // 格位由 0 变非零：记入新脏格清单（清单与旧表同段原位重建——读旧阶段已结束；容量 = cells 永不溢出）
+                let q = st.arena.as_mut_ptr().add(cdl + ndirty as usize * 4) as *mut u32;
+                q.write_unaligned(c as u32);
+                ndirty += 1;
+            }
             p.write_unaligned(v + 1);
         }
     }
+    st.dirty_n = ndirty;
+    // 前缀和：读 CELLCNT 全量、写 cell_start（每格无条件覆写——旧版就地变换的同值输出）
     let mut acc = 0u32;
     for i in 0..cells {
         unsafe {
+            let cnt_p = st.arena.as_ptr().add(cc0 + i * 4) as *const u32;
+            let v = cnt_p.read_unaligned();
             let p = st.arena.as_mut_ptr().add(cs + i * 4) as *mut u32;
-            let v = p.read_unaligned();
             p.write_unaligned(acc);
             acc += v;
         }
@@ -1069,18 +1116,37 @@ pub extern "C" fn wb_pack_end(n: u32) {
         }
     }
     // Stage 2 pack 尾工：BIDX 重建（tile→建筑行号）
+    // v1.4 增量：建筑表指纹（BLDN + BLDI[0..bn] 的 FNV-1a）与上次一致 → 表未变，
+    // BIDX 仍正确 → 跳过全量重建（40960 格 -1 填充 + bn 回填 → 摊销 O(bn) 指纹对账）。
+    // 建筑表唯一写入面 = TS pack2 灌包（每次 pack_end 前完成）+ reset 清零（BLDN=0 → 指纹必变）。
     let bn = i32_at(OFF_BLDN, 0).max(0) as usize;
-    let bidx = st.offs[OFF_BIDX as usize] as usize;
-    unsafe {
-        for i in 0..TILES {
-            let p = st.arena.as_mut_ptr().add(bidx + i * 4) as *mut i32;
-            p.write_unaligned(-1);
+    {
+        let bldi = st.offs[OFF_BLDI as usize] as usize;
+        let mut fp: u64 = 1469598103934665603;
+        fp ^= (bn as u64).wrapping_mul(1099511628211);
+        unsafe {
+            let src = st.arena.as_ptr().add(bldi) as *const i32;
+            for r in 0..bn.min(MAX_BLD) {
+                fp ^= (src.add(r).read_unaligned() as u32) as u64;
+                fp = fp.wrapping_mul(1099511628211);
+            }
         }
-        for r in 0..bn.min(MAX_BLD) {
-            let t = i32_at(OFF_BLDI, r);
-            if t >= 0 && (t as usize) < TILES {
-                let p = st.arena.as_mut_ptr().add(bidx + t as usize * 4) as *mut i32;
-                p.write_unaligned(r as i32);
+        if !st.bidx_ok || st.bidx_fp != fp {
+            st.bidx_ok = true;
+            st.bidx_fp = fp;
+            let bidx = st.offs[OFF_BIDX as usize] as usize;
+            unsafe {
+                for i in 0..TILES {
+                    let p = st.arena.as_mut_ptr().add(bidx + i * 4) as *mut i32;
+                    p.write_unaligned(-1);
+                }
+                for r in 0..bn.min(MAX_BLD) {
+                    let t = i32_at(OFF_BLDI, r);
+                    if t >= 0 && (t as usize) < TILES {
+                        let p = st.arena.as_mut_ptr().add(bidx + t as usize * 4) as *mut i32;
+                        p.write_unaligned(r as i32);
+                    }
+                }
             }
         }
     }

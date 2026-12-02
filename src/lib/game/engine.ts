@@ -954,6 +954,7 @@ export class GameEngine {
     this.lastGovEventTick.clear();
     // 进化 / 生态状态重置（亚种基线与历史曲线不跨世界）
     this.speciesBase.clear();
+    WBB.markSpb(); // v1.4 表化：清零收口（空表也必须重灌——否则镜像残留旧世界基线）
     this.speciesHist.clear();
     this.lastEcoPop.clear();
     this.ecoState = 'balanced';
@@ -1031,6 +1032,7 @@ export class GameEngine {
     this.unitById.clear();
     // 深度打磨缓存重置：野生动物计数 / 地缘摩擦 / 宣战节奏阀
     this.wildCount.clear();
+    WBB.markWild(); // v1.4 表化：清零收口（空表也必须重灌——否则镜像残留旧世界计数）
     this.tension.clear();
     this.lastDeclareAt.clear();
     this.civs = [];
@@ -1225,6 +1227,7 @@ export class GameEngine {
     const n = (this.wildCount.get(race) ?? 0) + d;
     if (n > 0) this.wildCount.set(race, n);
     else this.wildCount.delete(race);
+    WBB.markWild(); // v1.4 表化：JS 侧变异收口——下次 pack2 重灌 wild 表
   }
 
   /** 当前在世野生动物总数（O(物种数) ≈ O(30)：由 wildCount 增量维护） */
@@ -2681,6 +2684,7 @@ export class GameEngine {
       this.wildCount.delete(R.WARSHIP);
       this.wildCount.delete(R.CARRIER);
       this.wildCount.delete(R.BOMBER);
+      WBB.markWild(); // v1.4 表化：生态账本清理收口
       this._milWildCleaned = true;
     }
     const air: Unit[] = [];
@@ -2760,6 +2764,15 @@ export class GameEngine {
   private planeTick(u: Unit) {
     const foes = u.civ >= 0 ? this.foesOf(u.civ) : EMPTY_FOES;
     const atWar = foes.length > 0;
+    // —— v1.4 防空伞：母舰支援阵位中的军团（联队 CAP 保护对象——拦截伞域敌机 + 锋线上空驻巡）——
+    let umbArmy: Army | null = null;
+    if (u.homeCarrier != null) {
+      const c = this.unitById.get(u.homeCarrier);
+      if (c && !c.dead && c.race === R.CARRIER && c.civ === u.civ && (c.shipState ?? 0) === 4 && c.shipTargetId != null) {
+        const a = this.armies.find((x) => x.id === c.shipTargetId);
+        if (a && a.civ === u.civ && (a.state === 'battle' || a.state === 'siege')) umbArmy = a;
+      }
+    }
     // —— 弹尽返航：回基地上空盘旋重装 ——
     if ((u.ammo ?? 0) <= 0) {
       const base = this.milBase(u);
@@ -2783,6 +2796,16 @@ export class GameEngine {
         if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
         const d2 = (o.x - u.x) ** 2 + (o.y - u.y) ** 2;
         if (d2 < best && d2 < 45 * 45) { best = d2; airTgt = o; }
+      }
+      // v1.4 CAP：自身近空无敌机而防空伞在位 → 拦截伞域（锋线 25 格内）上空的敌机
+      // （母舰的命令只有一个：伞盖永远罩住军团头顶——敌轰炸机靠近锋线即遭咬尾）
+      if (!airTgt && umbArmy) {
+        let bestU = Infinity;
+        for (const o of this._milAir) {
+          if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+          const dU = (o.x - umbArmy.x) ** 2 + (o.y - umbArmy.y) ** 2;
+          if (dU < bestU && dU < 25 * 25) { bestU = dU; airTgt = o; }
+        }
       }
       if (airTgt) u.shipTargetId = airTgt.id;
       else u.shipTargetId = undefined;
@@ -2808,8 +2831,8 @@ export class GameEngine {
       this.moveUnit(u, 1);
       return;
     }
-    // —— 护航：为最近的己方轰炸机伴飞（僚机 offset 编队）——
-    if (atWar) {
+    // —— 护航：为最近的己方轰炸机伴飞（僚机 offset 编队；防空伞值勤时例外——伞是唯一任务）——
+    if (atWar && !umbArmy) {
       for (const b of this._milAir) {
         if (b.dead || b.race !== R.BOMBER || b.civ !== u.civ) continue;
         const d = Math.hypot(b.x - u.x, b.y - u.y);
@@ -2821,7 +2844,10 @@ export class GameEngine {
           return;
         }
       }
-      // —— 对地扫射：最近的敌国地面部队（军册近查，2 tick 节流由 cd 承担）——
+    }
+    if (atWar) {
+      // —— 对地扫射：最近的敌国地面部队（军册近查，2 tick 节流由 cd 承担；
+      //    防空伞值勤机同样扫射——CAP 与 CAS 一体，联队火力持续输出）——
       let gtgt: Unit | null = null;
       let bestG = Infinity;
       for (const o of this.units) {
@@ -2850,6 +2876,16 @@ export class GameEngine {
         this.moveUnit(u, 1);
         return;
       }
+    }
+    // —— v1.4 CAP 驻巡：防空伞在位 → 锋线上空盘旋（伞盖罩住军团，敌机临空即遭拦截）——
+    if (umbArmy) {
+      const R_CAP = 6 + Math.sin(this.tickCount / 300 + u.id) * 2;
+      const ang = (this.tickCount / 45) + (u.id % 7);
+      u.tx = Math.max(1, Math.min(W - 2, umbArmy.x + Math.cos(ang) * R_CAP));
+      u.ty = Math.max(1, Math.min(H - 2, umbArmy.y + Math.sin(ang) * R_CAP));
+      u.flip = u.tx < u.x;
+      this.moveUnit(u, 1);
+      return;
     }
     // —— 和平/无目标：绕基地圆周巡航（侦察预警的日常）——
     const base = this.milBase(u);
@@ -3180,8 +3216,39 @@ export class GameEngine {
         }
       }
     }
-    // —— 航行：战时向最近敌舰前出（保持 12 格威慑圈）；和平绕首都水域漫游 ——
+    // —— 航行：v1.4 防空伞（本国陆战军团接战 → 近岸支援阵位，联队撑伞）> 前出敌舰 > 首都水域巡航 ——
     if (atWar) {
+      // 任务重估（30 tick，与战舰窗口对齐）：支援阵位优先于猎杀——
+      // 航母的战斗力不在主炮而在联队：陆军军团会战/围城中且 80 格内 → 就近岸展开移动机场
+      if (this.tickCount % 30 === (u.id % 30)) {
+        let supArmy: Army | null = null;
+        let bestS = Infinity;
+        for (const a of this.armies) {
+          if (a.civ !== u.civ || a.naval) continue;
+          if (a.state !== 'battle' && a.state !== 'siege') continue;
+          const d2 = (a.x - u.x) ** 2 + (a.y - u.y) ** 2;
+          if (d2 < bestS && d2 < 80 * 80) { bestS = d2; supArmy = a; }
+        }
+        if (supArmy) { u.shipState = 4; u.shipTargetId = supArmy.id; }
+        else { u.shipState = 0; u.shipTargetId = undefined; }
+      }
+      if ((u.shipState ?? 0) === 4) {
+        // —— 防空伞阵位：赶赴军旗 14 格近岸水域驻阵（航母无舰炮——
+        //    火力由联队 CAP 拦截 + 对地扫射持续输出，母舰只管把机场开到锋线头顶）——
+        const a = this.armies.find((x) => x.id === u.shipTargetId);
+        if (a && a.civ === u.civ && (a.state === 'battle' || a.state === 'siege') && this.atWar(u.civ, a.targetCiv)) {
+          const dA = Math.hypot(a.x - u.x, a.y - u.y);
+          if (dA > 14) {
+            const wpt = this.tickCount % 15 === (u.id % 15) ? this.findWaterNear(a.x, a.y, 14) : null;
+            if (wpt) { u.tx = wpt.x; u.ty = wpt.y; }
+            this.waterStep(u);
+          } else if ((u.umbrellaT ?? 0) === 0 || this.tickCount - (u.umbrellaT ?? 0) > 900) {
+            u.umbrellaT = this.tickCount;
+            const me = this.civs[u.civ];
+            if (me?.alive) this.addEvent('naval', `「${me.name}」的航空母舰在近海展开阵位——${a.name} 的头顶撑起防空伞`, { colorHex: me.colorHex, x: u.x, y: u.y });
+          }
+        } else { u.shipState = 0; u.shipTargetId = undefined; }
+      } else {
       let hunt: Unit | null = null;
       let best = Infinity;
       if (this.tickCount % 30 === (u.id % 30)) {
@@ -3209,6 +3276,7 @@ export class GameEngine {
           const wpt = this.findWaterNear(cx0, cy0, 20);
           if (wpt) { u.tx = wpt.x; u.ty = wpt.y; }
         }
+      }
       }
     } else {
       const d = Math.hypot(u.tx - u.x, u.ty - u.y);
@@ -9511,6 +9579,48 @@ export class GameEngine {
         return;
       }
     }
+    // —— v1.4 战线协同·驰援会战（10 tick 评估）：30 格内友军团接战中 → 改道驰援其锋线 ——
+    //    （合击管 11 格内的即时加入，驰援管战略距离的转向——多军团战线连成一片，不再各自为战；
+    //    饱和门：战场 14 格内己方接战军团 ≥3 则不再投入——分进合击哲学，避免一窝蜂堆兵；
+    //    零 RNG：判定纯算术，播报仅在承诺变更时触发一次——parity 军事路径零流移）——
+    if (!a.naval && this.tickCount % 10 === (a.id % 10)) {
+      if (a.reinforceId == null) {
+        // 无驰援任务：扫描可驰援的友军会战（取最近者——承诺制防摇摆）
+        let rb: Army | null = null;
+        let rf: Army | null = null;
+        let bestR = 30;
+        for (const o of this.armies) {
+          if (o.civ !== a.civ || o.id === a.id || o.state !== 'battle' || o.clashWith == null) continue;
+          const f = this.armies.find((x) => x.id === o.clashWith);
+          if (!f || !this.atWar(a.civ, f.civ)) continue;
+          const dd = Math.hypot(f.x - a.x, f.y - a.y);
+          if (dd < bestR) { bestR = dd; rb = o; rf = f; }
+        }
+        if (rf && rb) {
+          let engaged = 0;
+          for (const o of this.armies) {
+            if (o.civ !== a.civ || o.id === a.id || o.state !== 'battle') continue;
+            if (Math.hypot(o.x - rf.x, o.y - rf.y) < 14) engaged++;
+          }
+          if (engaged < 3) {
+            a.reinforceId = rb.id;
+            a.tx = rf.x; a.ty = rf.y;
+            rb.reinforced = (rb.reinforced ?? 0) + 1;
+            this.addEvent('army', `${a.name} 闻鼓而动，驰援 ${rb.name} 的会战（${a.members.length} 人奔赴锋线）`, { colorHex: civ.colorHex, x: a.x, y: a.y });
+          }
+        }
+      } else {
+        // 驰援在途：目标会战仍存 → 持续压向其当前敌手（会战是流动的，军旗咬住敌旗）；
+        // 已终局（友军脱离/敌手溃散）→ 解除驰援，走原流程重新择路
+        const ob = this.armies.find((x) => x.id === a.reinforceId);
+        const f = ob && ob.clashWith != null ? this.armies.find((x) => x.id === ob.clashWith) : null;
+        if (ob && ob.state === 'battle' && f && this.atWar(a.civ, f.civ)) {
+          a.tx = f.x; a.ty = f.y;
+        } else {
+          a.reinforceId = undefined;
+        }
+      }
+    }
     // —— 溃退追击（Task 36）：优先咬住 10 格内的溃退敌军 —— 军旗直指溃军背影 ——
     //    （追击不接战：溃军无建制，declareClash 溃退守卫会拒绝接战；歼灭由 armyTick 追击屠戮结算）
     let chasing = false;
@@ -15131,6 +15241,7 @@ export class GameEngine {
     WBB.touchMeta();
     // —— 独立基因池（新物种基线 = 母种漂移均值，代数清零重新棘轮） ——
     this.speciesBase.set(id, { gene: { ...avg }, gen: 0 });
+    WBB.markSpb(); // v1.4 表化：种化登记——新物种基线入镜
     this.lastEcoPop.set(id, converted);
     const hist = this.speciesHist.get(race) ?? [];
     this.speciesHist.set(id, hist.slice(-8).map(() => 0));
@@ -15279,6 +15390,7 @@ export class GameEngine {
       r: Math.max(0.5, Math.min(2, (sa.avg.r + sb.avg.r) / 2 * 1.04)),
     };
     this.speciesBase.set(id, { gene: fusedGene, gen: 0 });
+    WBB.markSpb(); // v1.4 表化：融合种登记
     this.lastEcoPop.set(id, converted);
     const hist = this.speciesHist.get(a) ?? [];
     this.speciesHist.set(id, hist.slice(-8).map(() => 0));
@@ -15428,6 +15540,7 @@ export class GameEngine {
     this.dynRaces.set(id, { parent: anchor, bornYear: Math.floor(this.yearF), eco: wild ? eco : undefined, cap: wild ? cap : undefined });
     noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
     this.speciesBase.set(id, { gene: { s: 1, d: 1, h: 1, r: 1 }, gen: 0 });
+    WBB.markSpb(); // v1.4 表化：新种族默认基线登记
     this.lastEcoPop.set(id, 0);
     this.speciesHist.set(id, [0]);
     if (!wild) CIV_RACES.push(id);
@@ -15515,6 +15628,7 @@ export class GameEngine {
     this.dynRaces.set(id, { parent: anchor, bornYear: Math.floor(this.yearF), uid: entry.uid, eco, cap: entry.wild ? entry.cap : undefined });
     noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
     this.speciesBase.set(id, { gene: { s: 1, d: 1, h: 1, r: 1 }, gen: 0 });
+    WBB.markSpb(); // v1.4 表化：新种族默认基线登记
     this.lastEcoPop.set(id, 0);
     this.speciesHist.set(id, [0]);
     if (!entry.wild && !CIV_RACES.includes(id)) CIV_RACES.push(id);
@@ -15813,6 +15927,7 @@ export class GameEngine {
         const sub = this.subspeciesName(race, maxDim, maxDrift > 0);
         base.sub = sub;
         this.speciesBase.set(race, base);
+        WBB.markSpb(); // v1.4 表化：亚种基线更新
         const pct = Math.round(maxDrift * 100);
         const dir = maxDrift > 0 ? '强化' : '退化';
         const evo = `${RACES[race].name}演化出新亚种——「${sub}」（第 ${base.gen} 代：${DIM_NAME[maxDim]}${dir} ${Math.abs(pct)}%）`;
@@ -15821,6 +15936,7 @@ export class GameEngine {
         this.speciate(race, base, avg, n);
       } else if (beh !== base.beh) {
         this.speciesBase.set(race, base);
+        WBB.markSpb(); // v1.4 表化：行为列更新
       }
     }
     // —— v3：文明种族进化（人类/精灵/…及其动态亚种全量接入：棘轮 + 王国种族分化种化） ——
@@ -15850,6 +15966,7 @@ export class GameEngine {
         }
         base.gen++;
         this.speciesBase.set(race, base);
+        WBB.markSpb(); // v1.4 表化：代数棘轮
         const pct = Math.round(maxDrift * 100);
         const dir = maxDrift > 0 ? '强化' : '退化';
         this.addEvent('evolve', `${def.name}全族演化——${DIM_NAME[maxDim]}${dir} ${Math.abs(pct)}%（第 ${base.gen} 代族脉，性状已写入血脉）`, { colorHex: '#6fd66f' });
@@ -19957,6 +20074,7 @@ export class GameEngine {
     for (const u of this.units) this.unitById.set(u.id, u);
     // 野生动物分种族计数重建（增量维护的缓存：读档后一次性全量重算）
     this.wildCount.clear();
+    WBB.markWild(); // v1.4 表化：清零收口（零野生动物的档也必须重灌——否则镜像残留旧计数）
     for (const u of this.units) if (!u.dead && !RACES[u.race].isCiv) this.bumpWild(u.race, 1);
     this.civs = data.civs.map((c) => ({
       ...c,
@@ -20049,6 +20167,7 @@ export class GameEngine {
     this.dirSeq = data.dirSeq ?? (this.directives.reduce((m, d) => Math.max(m, d.id), 0) + 1);
     // 物种进化棘轮基线恢复（旧档缺省 → 空 Map，全 1.0 基线自然回填；第 7 列亚种名/第 8 列涌现特质兼容缺省）
     this.speciesBase.clear();
+    WBB.markSpb(); // v1.4 表化：清零收口（旧档无 speciesBase 段也必须重灌——否则镜像残留）
     for (const row of data.speciesBase ?? []) {
       if (!Array.isArray(row) || row.length < 6) continue;
       this.speciesBase.set(row[0] | 0, {
