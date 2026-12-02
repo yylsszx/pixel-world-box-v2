@@ -277,7 +277,10 @@ pub const OFF_ATMRAIN: u32 = 161; // u8 × MAX_ATM_CELLS（降雨强度出）
 pub const OFF_ATMSCR: u32 = 162; // f32 × MAX_ATM_CELLS（双缓冲草稿）
 pub const OFF_ATMEFF: u32 = 163; // u32 × (MAX_ATM_CELLS + 1)（效果格清单：[0]=count）
 pub const OFF_PHYLIST: u32 = 164; // u32 × (MAX_PHY_LIST + 1)（软分离移动清单：[0]=count/溢出標记）
-// 165 预留
+// v1.3.2 Phase 2：写回列级脏位表（u64/行 —— 位分配见下方 mark_col 位表；
+// 与 OFF_DIRTY 同生命周期：wb_pack_end 起点 清零，Rust 写入点经 set_*_at 拦截打位，TS writeback 按位门控拷贝）
+pub const OFF_COLMASK: u32 = 165;
+// 166 预留
 
 /** 大气格上限（AW×AH = 32×20 = 640；留裕量） */
 pub const MAX_ATM_CELLS: usize = 4096;
@@ -308,6 +311,74 @@ pub fn state() -> &'static mut State {
     }
 }
 
+// ---------------- 列级脏位（v1.3.2 Phase 2：writeback 列级脏位） ----------------
+/// 单位列写入打位表 —— id 是调用点字面量（#[inline(always)] 单态化后 常量折叠，零分支成本）。
+/// 位分配（与 wbspatial.ts writeback 门控位一一对齐，两侧必须成对更新）：
+///   低 32 位（热列，TS lo 字）：
+///     0=X 1=Y 2=panic(hasPanic+panic 共位) 3=dead 4=civ 5=race 6=tx 7=ty 8=hp 9=cd
+///     10=age 11=maxHp 12=dmg 13=speed 14=kills 15=food(fd) 16=breath 17=lx 18=ly
+///     19=hurt 20=infected 21=flip 22=chill 23=detour 24=sxk 25=syk 26=stk 27=atk
+///     28=fleeT(fleet) 29=bless 30=curse 31=fert
+///   高 32 位（meta 列，TS hi 字）：
+///     32=job 33=trait 34=boat(boat+btl 共位) 35=army 36=gear(idx/7) 37=gene(idx/4)
+///     38=fam 39=fgn 40=name(idx/32) 41=grudge(gln+gids/gval idx/8) 42=maxAge
+/// 未映射列（uid/ucvn/usep/urad/upar…）writeback 本就不拷贝 —— 不打位。
+#[inline(always)]
+pub fn mark_col(id: u32, idx: usize) {
+    let (row, bit): (usize, u64) = match id {
+        OFF_UX => (idx, 1 << 0),
+        OFF_UY => (idx, 1 << 1),
+        OFF_UHASPANIC | OFF_UPANIC => (idx, 1 << 2),
+        OFF_UDEAD => (idx, 1 << 3),
+        OFF_UCIV => (idx, 1 << 4),
+        OFF_URACE => (idx, 1 << 5),
+        OFF_UTX => (idx, 1 << 6),
+        OFF_UTY => (idx, 1 << 7),
+        OFF_UHP => (idx, 1 << 8),
+        OFF_UCD => (idx, 1 << 9),
+        OFF_UAGE => (idx, 1 << 10),
+        OFF_UMAXHP => (idx, 1 << 11),
+        OFF_UDMG => (idx, 1 << 12),
+        OFF_USPEED => (idx, 1 << 13),
+        OFF_UKILLS => (idx, 1 << 14),
+        OFF_UFD => (idx, 1 << 15),
+        OFF_UBREATH => (idx, 1 << 16),
+        OFF_ULX => (idx, 1 << 17),
+        OFF_ULY => (idx, 1 << 18),
+        OFF_UHURT => (idx, 1 << 19),
+        OFF_UINF => (idx, 1 << 20),
+        OFF_UFLIP => (idx, 1 << 21),
+        OFF_UCHILL => (idx, 1 << 22),
+        OFF_UDETOUR => (idx, 1 << 23),
+        OFF_USXK => (idx, 1 << 24),
+        OFF_USYK => (idx, 1 << 25),
+        OFF_USTK => (idx, 1 << 26),
+        OFF_UATK => (idx, 1 << 27),
+        OFF_UFLEET => (idx, 1 << 28),
+        OFF_UBLESS => (idx, 1 << 29),
+        OFF_UCURSE => (idx, 1 << 30),
+        OFF_UFERT => (idx, 1 << 31),
+        OFF_UJOB => (idx, 1 << 32),
+        OFF_UTRAIT => (idx, 1 << 33),
+        OFF_UBOAT | OFF_UBTL => (idx, 1 << 34),
+        OFF_UARMY => (idx, 1 << 35),
+        OFF_UGEAR => (idx / 7, 1 << 36),
+        OFF_UGENE => (idx / 4, 1 << 37),
+        OFF_UFAM => (idx, 1 << 38),
+        OFF_UFGN => (idx, 1 << 39),
+        OFF_UNAME => (idx / 32, 1 << 40),
+        OFF_UGLN => (idx, 1 << 41),
+        OFF_UGIDS | OFF_UGVAL => (idx / 8, 1 << 41),
+        OFF_UMAXAGE => (idx, 1 << 42),
+        _ => return,
+    };
+    let off = off_of(OFF_COLMASK) + row * 8;
+    unsafe {
+        let p = state().arena.as_mut_ptr().add(off) as *mut u64;
+        p.write_unaligned(p.read_unaligned() | bit);
+    }
+}
+
 // ---------------- arena 视图帮助（Stage 1 兼容 + 泛化） ----------------
 #[inline(always)]
 pub fn off_of(id: u32) -> usize {
@@ -323,6 +394,7 @@ pub fn u64_at(id: u32, idx: usize) -> u64 {
 pub fn set_u64_at(id: u32, idx: usize, v: u64) {
     let off = off_of(id);
     unsafe { let p = state().arena.as_mut_ptr().add(off + idx * 8) as *mut u64; p.write_unaligned(v); }
+    mark_col(id, idx);
 }
 #[inline(always)]
 pub fn u32_at(id: u32, idx: usize) -> u32 {
@@ -333,6 +405,7 @@ pub fn u32_at(id: u32, idx: usize) -> u32 {
 pub fn set_u32_at(id: u32, idx: usize, v: u32) {
     let off = off_of(id);
     unsafe { let p = state().arena.as_mut_ptr().add(off + idx * 4) as *mut u32; p.write_unaligned(v); }
+    mark_col(id, idx);
 }
 #[inline(always)]
 pub fn i32_at(id: u32, idx: usize) -> i32 {
@@ -360,6 +433,7 @@ pub fn u8_at(id: u32, idx: usize) -> u8 {
 pub fn set_u8_at(id: u32, idx: usize, v: u8) {
     let off = off_of(id);
     state().arena[off + idx] = v;
+    mark_col(id, idx);
 }
 #[inline(always)]
 pub fn f64_at(id: u32, idx: usize) -> f64 {
@@ -486,7 +560,7 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    4 // v1.3：cell 列改核内现算（pack_end 从 x/y 构建 counting 网格；JS pack2 停灌 cell——两侧必须同版本成对更新）
+    5 // v1.3.2：列级脏位表（Rust 写入点打位 + TS writeback 按位门控——两侧必须同版本成对更新）
 }
 
 #[no_mangle]
@@ -845,6 +919,9 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     place!(OFF_ATMEFF, (MAX_ATM_CELLS + 1) * 4);
     align8!();
     place!(OFF_PHYLIST, (MAX_PHY_LIST + 1) * 4);
+    // v1.3.2 Phase 2：列脏位表（u64 × MAX_UNITS）
+    align8!();
+    place!(OFF_COLMASK, nu * 8);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1
@@ -1014,6 +1091,15 @@ pub extern "C" fn wb_pack_end(n: u32) {
     let dirty = st.offs[OFF_DIRTY as usize] as usize;
     for i in 0..(MAX_UNITS + 7) / 8 {
         st.arena[dirty + i] = 0;
+    }
+    // v1.3.2 Phase 2：列脏位表清零（与 DIRTY 同生命周期；全表清——旧 live_len 可能大于新 n
+    // （reap 收缩后），残留位在下次写入前不会被读（dlist 同步清零），但全清免手推零成本）
+    let cm = st.offs[OFF_COLMASK as usize] as usize;
+    unsafe {
+        let p = st.arena.as_mut_ptr().add(cm) as *mut u64;
+        for i in 0..MAX_UNITS {
+            p.add(i).write_unaligned(0);
+        }
     }
 }
 

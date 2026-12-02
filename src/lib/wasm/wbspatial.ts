@@ -487,6 +487,12 @@ const OFF_USEP = 152, OFF_URAD = 153;
 const OFF_ATMCTL = 154, OFF_ATMPS = 155, OFF_ATMST = 156;
 const OFF_ATMMOIST = 157, OFF_ATMASH = 158, OFF_ATMSST = 159, OFF_ATMFLOOD = 160, OFF_ATMRAIN = 161, OFF_ATMSCR = 162, OFF_ATMEFF = 163;
 const OFF_PHYLIST = 164;
+// v1.3.2 Phase 2：列级脏位表（u64/行；位分配与 rust-core/src/lib.rs mark_col 位表一一对齐）
+// 低 32 位热列：0=x 1=y 2=panic 3=dead 4=civ 5=race 6=tx 7=ty 8=hp 9=cd 10=age 11=maxHp 12=dmg
+//   13=speed 14=kills 15=food 16=breath 17=lx 18=ly 19=hurt 20=inf 21=flip 22=chill 23=detour
+//   24=sxk 25=syk 26=stk 27=atk 28=fleeT 29=bless 30=curse 31=fert
+// 高 32 位 meta：32=job 33=trait 34=boat 35=army 36=gear 37=gene 38=fam 39=fgn 40=name 41=grudge 42=maxAge
+const OFF_COLMASK = 165;
 const MAX_ATM_CELLS = 4096;
 const MAX_PHY_LIST = 8192;
 
@@ -635,6 +641,8 @@ class WbBatch {
   private vUid!: Uint32Array; private vUcell!: Uint32Array; private vUdead!: Uint8Array; private vUHasPanic!: Uint8Array; private vUPanic!: Float64Array;
   // v0.99 内核视图
   private vUsep!: Uint8Array; private vUrad!: Float64Array;
+  // v1.3.2 Phase 2：列脏位表视图（Uint32Array(2*NU)：[2i]=lo 热列 [2i+1]=hi meta 列）
+  private vColmask!: Uint32Array;
   private aCtl!: Float64Array; private aPs!: Float64Array; private aSt!: Float64Array;
   private aMoist!: Float32Array; private aAsh!: Float32Array; private aSst!: Float32Array; private aFlood!: Float32Array;
   private aRain!: Uint8Array; private aEff!: Uint32Array; private phyList!: Uint32Array;
@@ -652,7 +660,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 4) throw new Error('wbcore v4 mismatch'); // v1.3：cell 列核内现算（旧 wasm 读已停灌的 cell 列会拿脏数据——必须成对更新）
+        if (ex.wb_version() !== 5) throw new Error('wbcore v5 mismatch'); // v1.3.2：列级脏位（旧 wasm 无 COLMASK 段不打位——必须成对更新）
         this.ex = ex;
         this.ready = true;
       } catch (e) {
@@ -722,6 +730,8 @@ class WbBatch {
     // —— v0.99 内核视图（物理 hot 列 + 大气场段） ——
     this.vUsep = new Uint8Array(m, A(OFF_USEP), NU);
     this.vUrad = new Float64Array(m, A(OFF_URAD), NU);
+    // v1.3.2 Phase 2：列脏位表视图
+    this.vColmask = new Uint32Array(m, A(OFF_COLMASK), NU * 2);
     this.aCtl = new Float64Array(m, A(OFF_ATMCTL), 16);
     this.aPs = new Float64Array(m, A(OFF_ATMPS), 32);
     this.aSt = new Float64Array(m, A(OFF_ATMST), 24);
@@ -1274,7 +1284,9 @@ class WbBatch {
       for (let i = 0; i < n; i += step) {
         const u = units[i];
         // Task 50：boat 比较按虚拟船语义归一（商队 + 克拉肯）；caravan 已休眠不比（cvn 列错位遗产）
-        const vb = (u.boat || (u.caravan ?? 0) > 0 || RACES[u.race]?.sprite === 'kraken' || RACES[u.race]?.sprite === 'plane') ? 1 : 0;
+        // v1.3.2 谓词对齐修复：与 pack2 meta 打包侧同集（补齐 warship/carrier/bomber —— 旧版战舰行全部假阳性）
+        const spS = RACES[u.race]?.sprite;
+        const vb = (u.boat || (u.caravan ?? 0) > 0 || spS === 'kraken' || spS === 'plane' || spS === 'warship' || spS === 'carrier' || spS === 'bomber') ? 1 : 0;
         if (
           R.job[i] !== (u.job ?? -1) ||
           R.fam[i] !== (u.fam ?? -1) ||
@@ -1465,7 +1477,10 @@ class WbBatch {
       if (this.rowDirty !== null && this.rowDirtyN > 0 && this.rowDirty[i] === 1) continue;
       const u = units[i];
       const tr = u.trait != null ? (this.traitIdMap.get(u.trait) ?? -2) : -2;
-      const vb = (u.boat || (u.caravan ?? 0) > 0 || RACES[u.race]?.sprite === 'kraken' || RACES[u.race]?.sprite === 'plane') ? 1 : 0; // Task 50：虚拟船语义归一（商队 + 克拉肯）
+      // v1.3.2 谓词对齐修复：虚拟船 vb 必须与 pack2 meta 打包侧同集（含全部军用载具）——
+      // 旧版只认 kraken+plane，战舰/航母/轰炸机行全部成哨兵假阳性（26 舰世界 29 次误告警）
+      const spV = RACES[u.race]?.sprite;
+      const vb = (u.boat || (u.caravan ?? 0) > 0 || spV === 'kraken' || spV === 'plane' || spV === 'warship' || spV === 'carrier' || spV === 'bomber') ? 1 : 0;
       if (
         this.vUciv[i] !== u.civ || this.vUrace[i] !== u.race || this.vUid[i] !== u.id ||
         R.maxHp[i] !== u.maxHp || R.maxAge[i] !== u.maxAge || R.dmg[i] !== u.dmg || R.speed[i] !== u.speed ||
@@ -1475,7 +1490,24 @@ class WbBatch {
         R.kills[i] !== u.kills
       ) {
         drift++;
-        console.warn('[wbbatch.verifyMeta] 漂移行', i, 'unit', u.name, { job: [R.job[i], u.job ?? -1], trait: [R.trait[i], tr], fam: [R.fam[i], u.fam ?? -1], army: [R.army[i], u.army ?? -1] });
+        // v1.3.2 诊断增强：全字段对照输出（漂移列一眼定位——旧版只打 job/trait/fam/army，
+        // 属性列（maxHp/dmg/speed/kills…）漂移时四元组全等无法归因）
+        const bad: Record<string, [unknown, unknown]> = {};
+        if (this.vUciv[i] !== u.civ) bad.civ = [this.vUciv[i], u.civ];
+        if (this.vUrace[i] !== u.race) bad.race = [this.vUrace[i], u.race];
+        if (this.vUid[i] !== u.id) bad.id = [this.vUid[i], u.id];
+        if (R.maxHp[i] !== u.maxHp) bad.maxHp = [R.maxHp[i], u.maxHp];
+        if (R.maxAge[i] !== u.maxAge) bad.maxAge = [R.maxAge[i], u.maxAge];
+        if (R.dmg[i] !== u.dmg) bad.dmg = [R.dmg[i], u.dmg];
+        if (R.speed[i] !== u.speed) bad.speed = [R.speed[i], u.speed];
+        if (R.job[i] !== (u.job ?? -1)) bad.job = [R.job[i], u.job ?? -1];
+        if (R.trait[i] !== tr) bad.trait = [R.trait[i], tr];
+        if (R.fam[i] !== (u.fam ?? -1)) bad.fam = [R.fam[i], u.fam ?? -1];
+        if (R.army[i] !== (u.army ?? -1)) bad.army = [R.army[i], u.army ?? -1];
+        if (R.boat[i] !== vb) bad.boat = [R.boat[i], vb];
+        if (R.par[i] !== u.parity) bad.parity = [R.par[i], u.parity];
+        if (R.kills[i] !== u.kills) bad.kills = [R.kills[i], u.kills];
+        console.warn('[wbbatch.verifyMeta] 漂移行', i, 'unit', u.name, bad);
       }
     }
     return drift;
@@ -1869,97 +1901,133 @@ class WbBatch {
   }
 
   // ══════════ 脏行写回（Rust → JS）══════════
+  // 【性能 v1.3.2 Phase 2】列级脏位门控：Rust 侧单位列写入点经 mark_col 打位（位表与上方
+  // OFF_COLMASK 注释对齐），writeback 只拷贝本 tick 实写列——多数行仅 x/y/hp/cd/age 等热列，
+  // meta 列（装备/基因/名/血仇/职业…）未写则整体跳过（hi===0 早退，免 30+ 列读+属性写+比对）。
+  // 位等依据：未打位列 = Rust 未写 ⇒ 镜像值仍为 pack2 灌入值 = JS 对象现值（pack2 后至 writeback
+  // 前 JS 不改单位对象——bail 接力在 writeback 之后才跑）⇒ 跳过拷贝与全量拷贝同值零位差。
   writeback(engine: GameEngine): void {
     const dn = this.getDlistN();
     const R = this.row;
     const units = engine.units;
     const dlist = this.vDlist;
+    const cm = this.vColmask;
     const GEAR_KEYS: (keyof Unit)[] = ['wep', 'arm', 'hlm', 'shd', 'bts', 'rng', 'amu'];
     for (let k = 0; k < dn; k++) {
       const i = dlist[k];
       if (i >= units.length) continue;
       const u = units[i];
-      u.x = this.vUx[i]; u.y = this.vUy[i]; u.civ = this.vUciv[i]; u.race = this.vUrace[i];
-      u.dead = this.vUdead[i] !== 0;
-      u.panic = this.vUHasPanic[i] ? this.vUPanic[i] : undefined;
-      u.tx = R.tx[i]; u.ty = R.ty[i]; u.hp = R.hp[i]; u.maxHp = R.maxHp[i]; u.dmg = R.dmg[i];
-      u.speed = R.speed[i]; u.age = R.age[i]; u.maxAge = R.maxAge[i]; u.kills = R.kills[i]; u.cd = R.cd[i];
-      const fd = R.fd[i];
-      u.food = Number.isNaN(fd) ? undefined : fd;
-      u.breath = R.breath[i];
-      const lx = R.lx[i]; u.lx = Number.isNaN(lx) ? undefined : lx;
-      const ly = R.ly[i]; u.ly = Number.isNaN(ly) ? undefined : ly;
-      const sxk = R.sxk[i]; u.sxk = Number.isNaN(sxk) ? undefined : sxk;
-      const syk = R.syk[i]; u.syk = Number.isNaN(sykk(syk)) ? undefined : syk;
-      u.stk = R.stk[i] === -2147483648 ? undefined : R.stk[i]; // MIN=undefined；真 0 保留
-      u.atk = nz(R.atk[i]); u.chill = nz(R.chill[i]);
-      u.fleeT = nz(R.fleet[i]); u.bless = nz(R.bless[i]);
-      u.curse = nz(R.curse[i]); u.fert = nz(R.fert[i]);
-      u.detour = nz(R.detour[i]); u.hurt = R.hurt[i] ?? 0;
-      const job = R.job[i]; u.job = job >= 0 ? job : undefined;
-      const tr = R.trait[i]; u.trait = tr >= 0 ? (this.traitKeys[tr] ?? null) : null;
-      u.infected = R.inf[i] !== 0; u.flip = R.flip[i] !== 0;
-      // Task 50：虚拟船感知写回 —— 商队行的镜像 boat=1 不得实体化为 JS 真船（否则接力段会误入 updateBoat）；
-      // u.caravan 不再从 wasm 回写（cvn 列因步长错位已休眠 —— JS 为唯一权威）
-      u.boat = (R.boat[i] && !this.virtBoat[i]) ? 1 : undefined; u.boatTTL = R.btl[i] || undefined;
-      const army = R.army[i]; u.army = army >= 0 ? army : undefined;
-      // 【性能 v75】装备槽比较免写：itemIds 返回驻留字符串引用，未变时引用相等 O(1) 短路 ——
-      // 旧版逐槽无条件写（Record 键控 store 慢于命名 store），脏行全量×7 槽纯浪费
-      const ur = u as unknown as Record<string, unknown>;
-      for (let g = 0; g < 7; g++) {
-        const gi = R.gear[i * 7 + g];
-        const s = gi >= 0 ? this.itemIds[gi] : null;
-        if (ur[GEAR_KEYS[g] as string] !== s) ur[GEAR_KEYS[g] as string] = s;
+      const ci = i * 2;
+      const lo = cm[ci];
+      const hi = cm[ci + 1];
+      // —— 热列（低 32 位；位序见 OFF_COLMASK 注释） ——
+      if (lo !== 0) {
+        if (lo & 1) u.x = this.vUx[i];
+        if (lo & 2) u.y = this.vUy[i];
+        if (lo & 4) u.panic = this.vUHasPanic[i] ? this.vUPanic[i] : undefined;
+        if (lo & 8) u.dead = this.vUdead[i] !== 0;
+        if (lo & 16) u.civ = this.vUciv[i];
+        if (lo & 32) u.race = this.vUrace[i];
+        if (lo & 64) u.tx = R.tx[i];
+        if (lo & 128) u.ty = R.ty[i];
+        if (lo & 256) u.hp = R.hp[i];
+        if (lo & 512) u.cd = R.cd[i];
+        if (lo & 1024) u.age = R.age[i];
+        if (lo & 2048) u.maxHp = R.maxHp[i];
+        if (lo & 4096) u.dmg = R.dmg[i];
+        if (lo & 8192) u.speed = R.speed[i];
+        if (lo & 16384) u.kills = R.kills[i];
+        if (lo & 32768) { const fd = R.fd[i]; u.food = Number.isNaN(fd) ? undefined : fd; }
+        if (lo & 65536) u.breath = R.breath[i];
+        if (lo & 131072) { const lx = R.lx[i]; u.lx = Number.isNaN(lx) ? undefined : lx; }
+        if (lo & 262144) { const ly = R.ly[i]; u.ly = Number.isNaN(ly) ? undefined : ly; }
+        if (lo & 524288) u.hurt = R.hurt[i] ?? 0;
+        if (lo & 1048576) u.infected = R.inf[i] !== 0;
+        if (lo & 2097152) u.flip = R.flip[i] !== 0;
+        if (lo & 4194304) u.chill = nz(R.chill[i]);
+        if (lo & 8388608) u.detour = nz(R.detour[i]);
+        if (lo & 16777216) { const sxk = R.sxk[i]; u.sxk = Number.isNaN(sxk) ? undefined : sxk; }
+        if (lo & 33554432) { const syk = R.syk[i]; u.syk = Number.isNaN(sykk(syk)) ? undefined : syk; }
+        if (lo & 67108864) u.stk = R.stk[i] === -2147483648 ? undefined : R.stk[i]; // MIN=undefined；真 0 保留
+        if (lo & 134217728) u.atk = nz(R.atk[i]);
+        if (lo & 268435456) u.fleeT = nz(R.fleet[i]);
+        if (lo & 536870912) u.bless = nz(R.bless[i]);
+        if (lo & 1073741824) u.curse = nz(R.curse[i]);
+        if (lo & 0x80000000) u.fert = nz(R.fert[i]);
       }
-      // 【性能 v1.4】gene 免分配快路径：基因出生后基本不变，逐字段比对相等则免新对象分配
-      // （脏行每 tick 全量分配 → GC 压力；值不等才走慢路径，与旧版完全同值）
-      const gs = R.gene[i * 4];
-      if (!Number.isNaN(gs)) {
-        const gb = i * 4;
-        const g0 = u.gene;
-        if (g0 === undefined || g0.s !== R.gene[gb] || g0.d !== R.gene[gb + 1] || g0.h !== R.gene[gb + 2] || g0.r !== R.gene[gb + 3]) {
-          u.gene = { s: R.gene[gb], d: R.gene[gb + 1], h: R.gene[gb + 2], r: R.gene[gb + 3] };
+      // —— meta 列（高 32 位；常态零命中——meta 变异稀疏，整块跳过） ——
+      if (hi !== 0) {
+        if (hi & 1) { const job = R.job[i]; u.job = job >= 0 ? job : undefined; }
+        if (hi & 2) { const tr = R.trait[i]; u.trait = tr >= 0 ? (this.traitKeys[tr] ?? null) : null; }
+        if (hi & 4) {
+          // Task 50：虚拟船感知写回 —— 商队行的镜像 boat=1 不得实体化为 JS 真船（否则接力段会误入 updateBoat）；
+          // u.caravan 不再从 wasm 回写（cvn 列因步长错位已休眠 —— JS 为唯一权威）
+          u.boat = (R.boat[i] && !this.virtBoat[i]) ? 1 : undefined; u.boatTTL = R.btl[i] || undefined;
         }
-      }
-      const fam = R.fam[i]; u.fam = fam >= 0 ? fam : undefined;
-      const fgn = R.fgn[i]; u.fgn = fgn >= 0 ? fgn : undefined;
-      const nl = R.name[i * 32 + 31];
-      if (nl > 0) {
-        // 【性能 v75】名字快路径：wasm 字节 vs pack 缓存字节逐字节比对（~60ns），一致则免
-        // subarray 分配 + TextDecoder 解码（~1.4µs/行——旧版脏行每 tick 全量解码，writeback 最大单项）。
-        // 语义等价：字节一致 ⇒ 解码结果 === nameCacheStr[i]（同一字符串）；字节漂移（Rust 改名/spawn）
-        // ⇒ 慢路径解码，与旧版完全同值。缓存失配（undefined）⇒ 慢路径，永不误判。
-        const base = i * 32;
-        const nb = this.nameCache[i];
-        let hit = false;
-        if (nb !== undefined && nb.length === nl && this.nameCacheStr[i] !== undefined) {
-          hit = true;
-          for (let b = 0; b < nl; b++) if (R.name[base + b] !== nb[b]) { hit = false; break; }
-        }
-        u.name = hit ? (this.nameCacheStr[i] as string) : this.dec.decode(R.name.subarray(base, base + nl));
-      }
-      const gl = R.gln[i];
-      if (gl >= 0) {
-        // 【性能 v1.4】血仇免分配快路径：长度与逐项相等则免 ids/vals 双数组分配（血仇低频变异，
-        // 脏行每 tick 全量重建双数组纯浪费）；有变才重建，与旧版完全同值
-        const oldIds = u.gIds;
-        const oldVals = u.gVal;
-        const gLen = gl < 8 ? gl : 8; // 与旧版一致：镜像槽上限 8（gln 可存 >8，打包只灌前 8）
-        let same = oldIds !== undefined && oldVals !== undefined && oldIds.length === gLen && (gLen <= 0 || oldVals.length >= gLen);
-        if (same) {
-          const oi = oldIds as number[]; const ov = oldVals as number[];
-          for (let g = 0; g < gLen; g++) {
-            if (oi[g] !== R.gids[i * 8 + g] || ov[g] !== R.gval[i * 8 + g]) { same = false; break; }
+        if (hi & 8) { const army = R.army[i]; u.army = army >= 0 ? army : undefined; }
+        if (hi & 16) {
+          // 【性能 v75】装备槽比较免写：itemIds 返回驻留字符串引用，未变时引用相等 O(1) 短路 ——
+          // 旧版逐槽无条件写（Record 键控 store 慢于命名 store），脏行全量×7 槽纯浪费
+          const ur = u as unknown as Record<string, unknown>;
+          for (let g = 0; g < 7; g++) {
+            const gi = R.gear[i * 7 + g];
+            const s = gi >= 0 ? this.itemIds[gi] : null;
+            if (ur[GEAR_KEYS[g] as string] !== s) ur[GEAR_KEYS[g] as string] = s;
           }
         }
-        if (!same) {
-          const ids: number[] = []; const vals: number[] = [];
-          for (let g = 0; g < gLen; g++) { ids.push(R.gids[i * 8 + g]); vals.push(R.gval[i * 8 + g]); }
-          u.gIds = ids; u.gVal = vals;
+        if (hi & 32) {
+          // 【性能 v75】gene 免分配快路径：基因出生后基本不变，逐字段比对相等则免新对象分配
+          const gs = R.gene[i * 4];
+          if (!Number.isNaN(gs)) {
+            const gb = i * 4;
+            const g0 = u.gene;
+            if (g0 === undefined || g0.s !== R.gene[gb] || g0.d !== R.gene[gb + 1] || g0.h !== R.gene[gb + 2] || g0.r !== R.gene[gb + 3]) {
+              u.gene = { s: R.gene[gb], d: R.gene[gb + 1], h: R.gene[gb + 2], r: R.gene[gb + 3] };
+            }
+          }
         }
-      } else { u.gIds = undefined; u.gVal = undefined; }
-      // 名缓存随行同步（Rust spawn 写入的名与 JS 对象一致化）
-      if (this.nameCacheStr[i] !== u.name) this.nameCacheStr[i] = undefined;
+        if (hi & 64) { const fam = R.fam[i]; u.fam = fam >= 0 ? fam : undefined; }
+        if (hi & 128) { const fgn = R.fgn[i]; u.fgn = fgn >= 0 ? fgn : undefined; }
+        if (hi & 256) {
+          const nl = R.name[i * 32 + 31];
+          if (nl > 0) {
+            // 【性能 v75】名字快路径：wasm 字节 vs pack 缓存字节逐字节比对（~60ns），一致则免
+            // subarray 分配 + TextDecoder 解码（~1.4µs/行——旧版脏行每 tick 全量解码，writeback 最大单项）。
+            const base = i * 32;
+            const nb = this.nameCache[i];
+            let hit = false;
+            if (nb !== undefined && nb.length === nl && this.nameCacheStr[i] !== undefined) {
+              hit = true;
+              for (let b = 0; b < nl; b++) if (R.name[base + b] !== nb[b]) { hit = false; break; }
+            }
+            u.name = hit ? (this.nameCacheStr[i] as string) : this.dec.decode(R.name.subarray(base, base + nl));
+          }
+        }
+        if (hi & 512) {
+          const gl = R.gln[i];
+          if (gl >= 0) {
+            // 【性能 v1.4】血仇免分配快路径：长度与逐项相等则免 ids/vals 双数组分配
+            const oldIds = u.gIds;
+            const oldVals = u.gVal;
+            const gLen = gl < 8 ? gl : 8; // 与旧版一致：镜像槽上限 8（gln 可存 >8，打包只灌前 8）
+            let same = oldIds !== undefined && oldVals !== undefined && oldIds.length === gLen && (gLen <= 0 || oldVals.length >= gLen);
+            if (same) {
+              const oi = oldIds as number[]; const ov = oldVals as number[];
+              for (let g = 0; g < gLen; g++) {
+                if (oi[g] !== R.gids[i * 8 + g] || ov[g] !== R.gval[i * 8 + g]) { same = false; break; }
+              }
+            }
+            if (!same) {
+              const ids: number[] = []; const vals: number[] = [];
+              for (let g = 0; g < gLen; g++) { ids.push(R.gids[i * 8 + g]); vals.push(R.gval[i * 8 + g]); }
+              u.gIds = ids; u.gVal = vals;
+            }
+          } else { u.gIds = undefined; u.gVal = undefined; }
+        }
+        if (hi & 1024) u.maxAge = R.maxAge[i];
+        // 名缓存随行同步（Rust spawn 写入的名与 JS 对象一致化）
+        if ((hi & 256) !== 0 && this.nameCacheStr[i] !== u.name) this.nameCacheStr[i] = undefined;
+      }
     }
     // wildCount 重建
     const wild = this.getWildCounts();

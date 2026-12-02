@@ -3,6 +3,51 @@
 ## 项目概述
 像素级复刻 WorldBox（上帝模拟器）：Next.js 16 + TypeScript + Canvas 像素渲染管线 + 完整文明模拟引擎。
 
+## 2026-12-02 #99（镜像税第三刀 + 联合作战 AI + 漂移审计收官）：writeback 列级脏位 + 战舰炮火支援/轰炸机 CAS + 哨兵谓词对齐，升位 v1.3.2
+
+**用户指令**：下一轮，能做多少就做多少（高质高量）。按 #98 遗留池推进：Phase 2 writeback 列级脏位（纲领主线下一步）、军队体系纵深（军团×空海军联合作战）、哨兵漂移全量审计。
+
+**交付一：writeback 列级脏位（Phase 2 主刀——Rust 标记实写列，JS 按位门控拷贝）**
+- 架构：arena 新增 COLMASK 段（u64×4096 行，OFF=165 末尾追加）；Rust 侧全部单位列写入收口点 `set_u64_at/set_u32_at/set_u8_at` 末尾追加 `mark_col(id, idx)`——id 是调用点字面量，`#[inline(always)]` 单态化后 match 常量折叠为零分支成本（wasm 163,900B 仅 +2.6%）
+- 位表 43 项：低 32 位热列（x/y/panic/dead/civ/race/tx/ty/hp/cd/age/maxHp/dmg/speed/kills/food/breath/lx/ly/hurt/inf/flip/chill/detour/sxk/syk/stk/atk/fleeT/bless/curse/fert）+ 高 32 位 meta 列（job/trait/boat/army/gear/gene/fam/fgn/name/grudge/maxAge）；宽列按行归约打位（gear idx/7、gene idx/4、name idx/32、gids/gval idx/8）；TS/Rust 两侧位表逐位对齐（成对更新契约，wb_version 4→5 版本门强制）
+- 生命周期与 DIRTY/DLIST 同步：`wb_pack_end` 起点清零（全表 memset 32KB，~2µs）；bail 中途 lite 重打包同样经 pack_end 清零——colmask 读取窗口 = 单次 batch 调用期，无陈旧位
+- TS writeback 门控重写：每脏行读 lo/hi 双字，`lo&bit` 命中才拷对应列；`hi===0` 整块跳过 meta 段（装备七槽比对/基因分配/名字解码/血仇数组重建全部免跑）——meta 变异稀疏，多数行只动热列
+- 位等论证（决定性）：未打位列 = Rust 未写 ⇒ 镜像值仍为 pack2 灌入值 = JS 对象现值（pack2 后至 writeback 前 JS 不改单位对象——bail 接力在 writeback 之后才跑）⇒ 跳过拷贝与全量拷贝同值零位差。实测固定种子 800 tick 快照与 v1.3.1 基线**逐字节一致**
+- 性能实测（同机同脚本 A/B，单位分布逐位相同）：
+  - 1200 单位：wb 段 0.580→0.205ms/tick（**-65%**）；tickMs 2.97→2.11（**-29%**）；batch 0.53→0.50（零回退）
+  - 2500 单位重载：wb 0.642→0.255（**-60%**）；tickMs 3.35→2.55（**-24%**）
+  - pack2 侧同步受益：meta 段 0.334→0.179（2500 档，metaDirty 兑现路径同获列位红利）
+
+**交付二：军队体系纵深——军团×海军×空军联合作战（遗留池「军队体系纵深」项）**
+- 战舰第四任务态「炮火支援」（shipState=4）：任务重估优先级 护航 > **炮火支援** > 猎杀 > 岸轰 > 巡逻——本国陆军军团会战中（state='battle'）且 80 格内 → 全速赶赴军旗近岸阵位（waterStep 永不登岸）；12 格射程内锁定锋线敌群质心（军旗 8 格内 ≥2 敌）齐射——fx('shell') 弹道 + airDamage 精确杀伤 2.2 格半径敌军（**只伤敌军，不误伤友军**——区别于轰炸机 shellBurst 的无差别杀伤）；军团脱离会战/溃退/解散自动回落巡逻
+- 轰炸机战术再定标（CAS 随军团出击）：60 tick 重定时优先扫描本国会战/围城中军团（45 格内）→ 弹着点取锋线敌群质心（≥3 敌成群才值得炸弹）；无接战军团回落战略画像目标（兵营/经济/王都）——战略轰炸与战术支援双通道自动切换
+- 战报：炮火支援有斩获时 18% 概率播报「战舰向岸上倾泻炮火——XX军团的锋线得到舰炮支援（此轮轰击斩获 N 敌）」
+- RNG 纪律：新路径全部 RNG 调用（弹道伤害/命中/播报门）只在任务实际执行时消耗——parity 世界无军种路径零流移（实测快照逐字节一致实证）
+- 实弹验证（agent-browser 确定性场景）：构造会战军团+近岸战舰，驱动 shipTick 过 %30 重估门——st4Seen=true、支援齐射开火（shellCd=20 落定）、轰炸机 CAS 弹着点锁定（bomberTgtSet=true）；90 年自然战争 20-26 战舰/4 航母/多战机自然入列
+
+**交付三：哨兵漂移全量审计收官（遗留池「斑马/战士槽位漂移逐列排查」项）**
+- 仪器一 diag-metadrift.mjs：富世界（8 王国混战+全物种动物园+斑马/狮专项集群+市场贸易）6000 tick 逐 tick 全行 verifyMeta + 漂移持续性追踪（streak ≥2 tick = 真未收口；1 tick = 漏斗在途自愈）
+- 仪器二 diag-speciate-drift.mjs：宁静世界定向驱动 speciate()（守卫参数化：gen=3/漂移 45%/概率门重试）——种化瞬间镜像 vs 对象全字段对照 + 新物种存活检验
+- **真漏斗缺口 4 处收口**：①speciate()（斑马漂移根因——种化批量改写 race+recomputeStats 的 maxHp/dmg/speed 三列全未通知镜像；v1.3.1 靠上一 tick 遗留 metaDirty 巧合治愈，本修复后确定性自愈）②armyDisembark() 全员 boat=0 ③克拉肯沉船 enemy.boat=0 ④doReclaim 填海推离 boat=0（后三处卫生性）
+- **哨兵谓词对齐修复（假阳性根除）**：pack2 meta 打包侧虚拟船判定含全部军用载具（kraken/plane/warship/carrier/bomber），但哨兵与 verifyMeta 的 vb 谓词只认 kraken+plane——海军世界每艘战舰行都是假阳性（26 舰实测 29 次误告警；Petra VIII 等实为战舰名）。两处谓词补齐全集后实弹复验 **sentryWarn=0**
+- verifyMeta 诊断增强：漂移输出从 job/trait/fam/army 四元组升级为全字段对照（旧版属性列漂移时四元组全等无法归因）
+- 残余画像（已归因、非缺陷）：战场拾取武器 dmg+20 的 1-tick 在途窗口（touchMeta 漏斗正常兑现，6000 tick 零持续漂移）
+
+**QA 实录**
+- 双路径位等：parity-run 固定种子 800 tick，wasm 路径快照与 v1.3.1 基线**逐字节一致**（零新增位差；跨路径分歧仍为 v0.98 遗留台账「不扩大」口径）
+- tsc 零错误；eslint 改动文件零告警；cortex-test 15/15
+- agent-browser 实弹（静态导出本地服务）：4 王国全面战争 90 年（3600 tick）+ 600 tick 自然运行——26 战舰/4 航母/4 战机自然入列、bails=43 健康无风暴、sentryWarn=0、**零 JS 错误**；截图 13426 色非空白（渲染完整）
+- 静态导出 5.5M/57 文件与基线持平
+
+**新增工具（scripts/）**
+- diag-metadrift.mjs（漂移全量审计+持续性判据）/ diag-speciate-drift.mjs（种化漏斗定向验证+新物种存活检验）——漏斗契约的常驻体检仪
+
+**遗留池（下期，按纲领路线）**
+- Phase 2 续：持久空间哈希（替代每 tick rebuildBuckets/pack_end counting-sort 全量重排）与 generational ID（纲领原案）；p2tab 里 speciesBase/wildCount Map 迭代表化
+- 跨路径 parity 根治（v0.98 遗留：js vs wasm 长跑单位差异——parity-run 量化监控「不扩大」）
+- 军队纵深二期：航母联队与军团协同（舰载机为军团提供防空伞）、多军团会战的战线协同（避免各自为战）
+- eslint 7 条 react-hooks 7.1 误报（锁文件版本错位）；worker-smoke 3 条服务端密钥依赖断言（沙箱不可满足，线上真配置应绿）
+
 ## 2026-12-02 #98（性能·镜像税第二刀）：单位形状稳定化 + arena 视图缓存 + fx 标记 + isBoatLike 查表，升位 v1.3.1
 
 **用户指令**：继续推进性能重构（①神经网络、②海空军已在 v1.2.0/v1.3.0 交付）——本轮主攻 Rust 重构纲领 Phase 1 主体：镜像税（JS↔WASM 双向搬运）削减。

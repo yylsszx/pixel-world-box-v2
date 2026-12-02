@@ -2876,25 +2876,57 @@ export class GameEngine {
       return;
     }
     if (atWar) {
-      // —— 锁定战略目标（60 tick 重定：敌国空军画像目标——兵营/经济/王都）——
+      // —— 锁定战术/战略目标（60 tick 重定）——
+      // v1.3.2 联合作战·随军团出击：本国军团会战/围城中且 45 格内 → 优先对地战术轰炸
+      // （CAS：弹着点取军团锋线 8 格内敌群质心——钢铁与方阵的联合绞杀）；
+      // 无接战军团再回落战略画像目标（兵营/经济/王都）。
       let tgt: { x: number; y: number } | null = u.shipTargetId != null ? null : null;
       if (this.tickCount % 60 === (u.id % 60) || u.shipTargetId === -1) {
         u.shipTargetId = -1; // -1 = 本轮重定标记
         const civ = this.civs[u.civ];
-        let foe: Civ | null = null;
-        let bestD = Infinity;
-        for (const fid of foes) {
-          const f = this.civs[fid];
-          if (!f?.alive) continue;
-          const d = Math.hypot(this.civCenterX(f) - u.x, this.civCenterY(f) - u.y);
-          if (d < bestD) { bestD = d; foe = f; }
+        // —— 通道一：随军团出击（战术轰炸）——
+        let casArmy: Army | null = null;
+        let bestC = Infinity;
+        for (const a of this.armies) {
+          if (a.civ !== u.civ || a.naval) continue;
+          if (a.state !== 'battle' && a.state !== 'siege') continue;
+          const d2 = (a.x - u.x) ** 2 + (a.y - u.y) ** 2;
+          if (d2 < bestC && d2 < 45 * 45) { bestC = d2; casArmy = a; }
         }
-        if (foe && civ) {
-          const st = this.strategicTargetOf(civ, foe, 'air');
-          if (st) {
-            tgt = { x: st.x, y: st.y };
-            u.tx = st.x; u.ty = st.y;
-            u.shipTargetId = Math.round(st.x) * 10000 + Math.round(st.y); // 坐标打包缓存
+        let casHit = false;
+        if (casArmy) {
+          let cnt = 0;
+          let cxS = 0;
+          let cyS = 0;
+          for (const o of this.units) {
+            if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+            if (Math.hypot(o.x - casArmy.x, o.y - casArmy.y) > 8) continue;
+            cxS += o.x; cyS += o.y; cnt++;
+          }
+          if (cnt >= 3) {
+            tgt = { x: cxS / cnt, y: cyS / cnt };
+            u.tx = tgt.x; u.ty = tgt.y;
+            u.shipTargetId = Math.round(tgt.x) * 10000 + Math.round(tgt.y);
+            casHit = true;
+          }
+        }
+        // —— 通道二：战略轰炸（敌国空军画像目标——兵营/经济/王都）——
+        if (!casHit) {
+          let foe: Civ | null = null;
+          let bestD = Infinity;
+          for (const fid of foes) {
+            const f = this.civs[fid];
+            if (!f?.alive) continue;
+            const d = Math.hypot(this.civCenterX(f) - u.x, this.civCenterY(f) - u.y);
+            if (d < bestD) { bestD = d; foe = f; }
+          }
+          if (foe && civ) {
+            const st = this.strategicTargetOf(civ, foe, 'air');
+            if (st) {
+              tgt = { x: st.x, y: st.y };
+              u.tx = st.x; u.ty = st.y;
+              u.shipTargetId = Math.round(st.x) * 10000 + Math.round(st.y); // 坐标打包缓存
+            }
           }
         }
       } else if (u.shipTargetId != null && u.shipTargetId > 0) {
@@ -2971,6 +3003,17 @@ export class GameEngine {
         }
         if (escArmy) { u.shipState = 1; u.shipTargetId = escArmy.id; }
         else {
+          // v1.3.2 联合作战：炮火支援——本国陆军军团会战中且近岸（军旗 8 格内有水域）→ 全速赶赴
+          // 近岸阵位向敌集群倾泻舰炮（军团×海军联合作战的核心通道；优先级高于猎杀：地面战局瞬息万变）
+          let supArmy: Army | null = null;
+          let bestS = Infinity;
+          for (const a of this.armies) {
+            if (a.civ !== u.civ || a.naval || a.state !== 'battle') continue;
+            const d2 = (a.x - u.x) ** 2 + (a.y - u.y) ** 2;
+            if (d2 < bestS && d2 < 80 * 80) { bestS = d2; supArmy = a; }
+          }
+          if (supArmy) { u.shipState = 4; u.shipTargetId = supArmy.id; }
+          else {
           // 猎杀：最近的敌军舰（战舰/航母）
           let hunt: Unit | null = null;
           let bestH = Infinity;
@@ -2990,6 +3033,7 @@ export class GameEngine {
               if (d2 < bestB && d2 < 45 * 45) { bestB = d2; bomb = b; }
             }
             if (bomb) { u.shipState = 3; u.shipTargetId = bomb.i; }
+          }
           }
         }
       }
@@ -3036,6 +3080,57 @@ export class GameEngine {
           this.fx('shell', bx, by, Math.max(12, Math.min(30, d * 1.5)), { x0: u.x, y0: u.y, src: u.civ, dmg: 22, r: 1.5 });
           if (this.building[ti] > 0) this.attackBuilding(ti, 26, u.civ);
           if (this.rng() < 0.3) this.onSound?.('boom');
+        }
+      } else { u.shipState = 0; }
+    } else if (st === 4) {
+      // —— v1.3.2 炮火支援：向会战中的本国军团赶赴近岸阵位，12 格射程内对敌集群精确舰炮——
+      //    弹着点选军旗 8 格内最密集的敌军（会战锋线），仅伤敌军（精确支援不误伤友军）；
+      //    军团脱离会战/溃退/解散 → 任务解除回落巡逻。
+      const a = this.armies.find((x) => x.id === u.shipTargetId);
+      if (a && a.civ === u.civ && a.state === 'battle' && this.atWar(u.civ, a.targetCiv)) {
+        const dA = Math.hypot(a.x - u.x, a.y - u.y);
+        if (dA > 12) {
+          // 赶赴战场：航向军旗近岸水域（waterStep 保证不登岸）
+          const wpt = this.tickCount % 15 === (u.id % 15) ? this.findWaterNear(a.x, a.y, 12) : null;
+          if (wpt) { u.tx = wpt.x; u.ty = wpt.y; }
+          else if (Math.hypot(u.tx - a.x, u.ty - a.y) > 20) {
+            const w2 = this.findWaterNear(a.x, a.y, 16);
+            if (w2) { u.tx = w2.x; u.ty = w2.y; }
+          }
+          moved = !this.waterStep(u);
+        } else if ((u.shellCd ?? 0) <= 0) {
+          // —— 支援齐射：锁定军旗 8 格内敌军最密集处（取敌群质心为弹着点）——
+          let cnt = 0;
+          let cxS = 0;
+          let cyS = 0;
+          for (const o of this.units) {
+            if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+            if (Math.hypot(o.x - a.x, o.y - a.y) > 8) continue;
+            cxS += o.x; cyS += o.y; cnt++;
+          }
+          if (cnt >= 2) {
+            const tx2 = cxS / cnt;
+            const ty2 = cyS / cnt;
+            u.shellCd = 20;
+            const dmg = 16 + this.rng() * 8;
+            this.fx('shell', tx2, ty2, Math.max(10, Math.min(26, Math.hypot(tx2 - u.x, ty2 - u.y) * 1.4)), { x0: u.x, y0: u.y, src: u.civ, dmg, r: 1.1 });
+            let slain = 0;
+            for (const o of this.units) {
+              if (o.dead || o.civ < 0 || !foes.includes(o.civ)) continue;
+              if (Math.hypot(o.x - tx2, o.y - ty2) < 2.2) {
+                this.airDamage(u, o, dmg * (0.7 + this.rng() * 0.5));
+                if (o.dead) slain++;
+              }
+            }
+            this.fx('hit', tx2, ty2, 8);
+            if (this.rng() < 0.22) this.onSound?.('boom');
+            if (this.rng() < 0.18 && slain > 0) {
+              const me = this.civs[u.civ];
+              if (me?.alive) this.addEvent('naval', `「${me.name}」的战舰向岸上倾泻炮火——${a.name} 的锋线得到舰炮支援（此轮轰击斩获 ${slain} 敌）`, { colorHex: me.colorHex, x: tx2, y: ty2 });
+            }
+          } else {
+            u.shellCd = 12; // 锋线无敌军（敌军被歼/溃散）：短暂待机重估
+          }
         }
       } else { u.shipState = 0; }
     }
@@ -5745,6 +5840,7 @@ export class GameEngine {
               enemy.dead = true;
               WB.syncDead(enemy); // WASM 镜像：后续扫描即刻跳过亡者
               enemy.boat = 0;
+              WBB.touchMeta(); // v1.3.2 收口：沉船 boat 列直写（卫生性——亡者行波及面小但零成本）
               this.fx('explosion', enemy.x, enemy.y, 16, { r: 1.6 });
               this.fx('wreck', enemy.x, enemy.y, 380, { src: enemy.civ }); // 沉船残骸（拖入深渊的视觉余韵）
               this.addEvent('shipwreck', `「${enemy.name}」的航船被克拉肯拖入了深渊`, { x: enemy.x, y: enemy.y });
@@ -7346,6 +7442,7 @@ export class GameEngine {
         const s = this.nearestStandable(x + (this.rng() * 6 | 0) - 3, y + (this.rng() * 6 | 0) - 3);
         u.x = s.x + 0.5; u.y = s.y + 0.5; u.lx = u.x; u.ly = u.y;
         u.boat = 0; u.boatTTL = 0;
+        WBB.touchMeta(); // v1.3.2 收口：填海推离 boat 列直写（神力路径零频次——卫生性）
       }
     }
     this.setTerrain(j, T.SAND);
@@ -9918,6 +10015,7 @@ export class GameEngine {
 
   /** 舰队登陆：全员弃船上岸 */
   armyDisembark(a: Army) {
+    WBB.touchMeta(); // v1.3.2 哨兵漂移收口：全员 boat=0 直写 meta 列（旧版未收口——登陆潮后镜像长期残留 boat=1）
     // 弃船点先留一具空壳残骸（无主无旗：被丢弃的登陆舰在海面上渐渐沉没）
     if (isWater(this.terrain[idx(Math.floor(a.x), Math.floor(a.y))])) {
       this.fx('wreck', a.x, a.y, 340, { src: a.civ });
@@ -15028,6 +15126,9 @@ export class GameEngine {
         converted++;
       }
     }
+    // v1.3.2 哨兵漂移收口（斑马漂移根因）：种化批量改写 race + recomputeStats 的
+    // maxHp/dmg/speed 均为 meta 列 —— 未收口时镜像长期滞留旧值（全量写回时代甚至静默回滚种化）
+    WBB.touchMeta();
     // —— 独立基因池（新物种基线 = 母种漂移均值，代数清零重新棘轮） ——
     this.speciesBase.set(id, { gene: { ...avg }, gen: 0 });
     this.lastEcoPop.set(id, converted);
