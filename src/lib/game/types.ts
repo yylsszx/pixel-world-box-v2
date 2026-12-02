@@ -1100,6 +1100,9 @@ export interface Effect {
   wid?: number;
   /** v3：弹道主题色（涌现武器装药组件决定 —— 每种弹头有专属视觉签名） */
   col?: string;
+  /** 【性能 v1.4】次要特效标记：出生即定型（fx()/回放两处出生面）—— pack2 的 fx 队列扫描
+   *  用它免 Set.has 字符串哈希；与 wbspatial FX_MINOR_KINDS / 引擎 FX_MINOR 同集合 */
+  minor?: boolean;
 }
 
 /** 世界纪事事件类型 */

@@ -10,6 +10,7 @@
 //
 // 内存布局与偏移编号必须与 rust-core/src/lib.rs 的 OFF_* 常量一一对齐。
 import type { GameEngine } from '@/lib/game/engine';
+import type { Effect } from '@/lib/game/types';
 import { RACES } from '@/lib/game/types';
 import type { Unit } from '@/lib/game/types';
 
@@ -450,6 +451,7 @@ if (typeof window !== 'undefined') {
 import { ITEM_DEFS, SLOT_ORDER } from '@/lib/game/items';
 import { JOBS, TRAITS, BUILDING_DEFS } from '@/lib/game/types';
 import { FIRST } from '@/lib/game/names';
+import { makeUnitShell } from '@/lib/game/unit-shell'; // 【性能 v1.4】ACT_SPAWN 出生面与 spawnUnit 同形状（热列循环 monomorphic）
 import { collectDecision, collectFleeEnd, collectEnemyGone, collectKill, collectorStats } from '@/lib/game/online/collector';
 import { neuroStats, neuroHeadsSnapshot } from '@/lib/game/neuro';
 import { ep as getEp } from '@/lib/game/engineParams';
@@ -555,6 +557,7 @@ export interface BatchResult {
 
 /** 【性能 v75】fx 虚拟队列的轻量特效种类集（模块级驻留 —— 免每 tick 新建 Set） */
 const FX_MINOR_KINDS = new Set(['dmg', 'hit', 'smoke', 'spawn', 'heart', 'skull', 'arrow', 'coin', 'blood', 'dust', 'bullet']);
+export { FX_MINOR_KINDS }; // 【性能 v1.4】fx() 出生面 e.minor 定型引用（与扫描面同一集合 —— frost 不在内，位等）
 
 /** Stage 2 批处理桥接（独立实例/独立内存；Stage 1 WB 保留为 JS 回退扫描） */
 class WbBatch {
@@ -616,6 +619,14 @@ class WbBatch {
   // 视图
   private mem!: ArrayBuffer;
   private at!: (id: number) => number;
+  // 【性能 v1.4】arena 表段视图缓存：pack2/packSail/writeback 每 tick 重复 new TypedArray(m,A(id),len)
+  // ≈ 20+ 次分配（GC 压力 + 包装开销）—— 偏移/长度对固定世界恒定，缓存即安全；ensureWorld 重建时失效。
+  private tCache = new Map<string, ArrayBufferView>();
+  private cU8(id: number, len: number): Uint8Array { const k = 'u' + id; let v = this.tCache.get(k) as Uint8Array | undefined; if (!v || v.length !== len) { v = new Uint8Array(this.mem, this.at(id), len); this.tCache.set(k, v); } return v; }
+  private cI32(id: number, len: number): Int32Array { const k = 'i' + id; let v = this.tCache.get(k) as Int32Array | undefined; if (!v || v.length !== len) { v = new Int32Array(this.mem, this.at(id), len); this.tCache.set(k, v); } return v; }
+  private cU32(id: number, len: number): Uint32Array { const k = 'U' + id; let v = this.tCache.get(k) as Uint32Array | undefined; if (!v || v.length !== len) { v = new Uint32Array(this.mem, this.at(id), len); this.tCache.set(k, v); } return v; }
+  private cF64(id: number, len: number): Float64Array { const k = 'f' + id; let v = this.tCache.get(k) as Float64Array | undefined; if (!v || v.length !== len) { v = new Float64Array(this.mem, this.at(id), len); this.tCache.set(k, v); } return v; }
+  private cU16(id: number, len: number): Uint16Array { const k = 's' + id; let v = this.tCache.get(k) as Uint16Array | undefined; if (!v || v.length !== len) { v = new Uint16Array(this.mem, this.at(id), len); this.tCache.set(k, v); } return v; }
   private row!: WbUnitRowViews;
   private gTerr!: Uint8Array; private gFire!: Uint8Array; private gRad!: Uint8Array; private gRoad!: Uint8Array; private gBldk!: Uint8Array; private gOwn!: Int16Array;
   private vAct!: Uint8Array; private actDv!: DataView; private actBase = 0;
@@ -670,6 +681,7 @@ class WbBatch {
     const ex = this.ex;
     if (ex.wb_init(engine.bw, engine.bh, ex.wb_max_units()) !== 1) { this.failed = true; return false; }
     this.mem = ex.memory.buffer;
+    this.tCache.clear(); // 【性能 v1.4】新 arena：表段视图缓存全部失效
     const base = ex.wb_arena_ptr();
     this.at = (id: number) => base + ex.wb_off(id);
     const NU = ex.wb_max_units();
@@ -941,7 +953,7 @@ class WbBatch {
 
     // —— 战争位图（atWar: rel<-20）——
     if (sections & WP_WAR) {
-      const atw = new Uint8Array(m, A(13), 64 * 64);
+      const atw = this.cU8(13, 64 * 64);
       atw.fill(0);
       for (const [k, v] of engine.rel) {
         if (v >= -20) continue;
@@ -950,7 +962,7 @@ class WbBatch {
         if (a >= 0 && a < 64 && b >= 0 && b < 64) { atw[a * 64 + b] = 1; atw[b * 64 + a] = 1; }
       }
       // dynRaces 父链
-      const dpar = new Int32Array(m, A(12), 512); dpar.fill(-1);
+      const dpar = this.cI32(12, 512); dpar.fill(-1);
       for (const [id, d] of engine.dynRaces) { if (id >= 0 && id < 512) dpar[id] = d.parent; }
     }
 
@@ -958,17 +970,17 @@ class WbBatch {
     const c0 = performance.now();
     if (sections & WP_CIV) {
       const civn = Math.min(engine.civs.length, 64);
-      new Int32Array(m, A(OFF_CIVN), 1)[0] = civn;
-      const cvPop = new Float64Array(m, A(OFF_CVPOP), 64);
-      const cvHou = new Float64Array(m, A(OFF_CVHOU), 64);
-      const cvGld = new Float64Array(m, A(OFF_CVGLD), 64);
-      const cvCap = new Int32Array(m, A(OFF_CVCAP), 64);
-      const cvAl = new Uint8Array(m, A(OFF_CVAL), 64);
-      const cvGov = new Int32Array(m, A(OFF_CVGOV), 64);
-      const cvTech = new Float64Array(m, A(OFF_CVTECH), 64 * 24);
-      const cvDir = new Uint8Array(m, A(OFF_CVDIR), 64);
-      const cvPc = new Float64Array(m, A(OFF_CVPC), 64);
-      const cvMkt = new Int32Array(m, A(OFF_CVMKT), 64);
+      this.cI32(OFF_CIVN, 1)[0] = civn;
+      const cvPop = this.cF64(OFF_CVPOP, 64);
+      const cvHou = this.cF64(OFF_CVHOU, 64);
+      const cvGld = this.cF64(OFF_CVGLD, 64);
+      const cvCap = this.cI32(OFF_CVCAP, 64);
+      const cvAl = this.cU8(OFF_CVAL, 64);
+      const cvGov = this.cI32(OFF_CVGOV, 64);
+      const cvTech = this.cF64(OFF_CVTECH, 64 * 24);
+      const cvDir = this.cU8(OFF_CVDIR, 64);
+      const cvPc = this.cF64(OFF_CVPC, 64);
+      const cvMkt = this.cI32(OFF_CVMKT, 64);
       for (let c = 0; c < civn; c++) {
         const civ = engine.civs[c];
         cvPop[c] = civ.pop; cvHou[c] = civ.houses; cvGld[c] = civ.gold ?? 0;
@@ -988,10 +1000,10 @@ class WbBatch {
     if (sections & WP_FAM) {
       const fams = engine.families;
       const fn = Math.min(fams.size, MAX_FAM);
-      new Int32Array(m, A(OFF_FAMN), 1)[0] = fn;
-      const fmId = new Int32Array(m, A(OFF_FMID), MAX_FAM);
-      const fmRace = new Int32Array(m, A(OFF_FMRACE), MAX_FAM);
-      const fmNum = new Float64Array(m, A(OFF_FMNUM), MAX_FAM * 6);
+      this.cI32(OFF_FAMN, 1)[0] = fn;
+      const fmId = this.cI32(OFF_FMID, MAX_FAM);
+      const fmRace = this.cI32(OFF_FMRACE, MAX_FAM);
+      const fmNum = this.cF64(OFF_FMNUM, MAX_FAM * 6);
       let fi = 0;
       for (const f of fams.values()) {
         if (fi >= MAX_FAM) break;
@@ -1000,7 +1012,7 @@ class WbBatch {
         fmNum[fi * 6 + 3] = f.peak; fmNum[fi * 6 + 4] = f.milestones; fmNum[fi * 6 + 5] = f.founded;
         fi++;
       }
-      new Int32Array(m, A(OFF_FMSEQ), 1)[0] = engine.familySeq;
+      this.cI32(OFF_FMSEQ, 1)[0] = engine.familySeq;
     }
 
     // —— 建筑 ——
@@ -1008,11 +1020,11 @@ class WbBatch {
     if (sections & WP_BLD) {
       const bl = engine.buildings;
       const bn = Math.min(bl.length, MAX_BLD);
-      new Int32Array(m, A(OFF_BLDN), 1)[0] = bn;
-      const blI = new Int32Array(m, A(OFF_BLDI), MAX_BLD);
-      const blXY = new Int32Array(m, A(OFF_BLDXY), MAX_BLD * 2);
-      const blC = new Int32Array(m, A(OFF_BLDC), MAX_BLD);
-      const blHp = new Float64Array(m, A(OFF_BLDHP), MAX_BLD);
+      this.cI32(OFF_BLDN, 1)[0] = bn;
+      const blI = this.cI32(OFF_BLDI, MAX_BLD);
+      const blXY = this.cI32(OFF_BLDXY, MAX_BLD * 2);
+      const blC = this.cI32(OFF_BLDC, MAX_BLD);
+      const blHp = this.cF64(OFF_BLDHP, MAX_BLD);
       for (let b = 0; b < bn; b++) {
         const bd = bl[b];
         blI[b] = bd.i; blXY[b * 2] = bd.x; blXY[b * 2 + 1] = bd.y; blC[b] = bd.civ;
@@ -1021,10 +1033,10 @@ class WbBatch {
       }
       // damagedSet 有序镜像
       const dn = Math.min(engine.damagedSet.size, MAX_BLD);
-      const dml = new Int32Array(m, A(OFF_DMGL), MAX_BLD);
+      const dml = this.cI32(OFF_DMGL, MAX_BLD);
       let di = 0;
       for (const t of engine.damagedSet) { if (di >= dn) break; dml[di++] = t; }
-      new Int32Array(m, A(OFF_DMGN), 1)[0] = dn;
+      this.cI32(OFF_DMGN, 1)[0] = dn;
     }
     const c2 = performance.now();
 
@@ -1032,9 +1044,9 @@ class WbBatch {
     if (sections & WP_ITEM) {
       const its = engine.items;
       const in2 = Math.min(its.length, MAX_ITEMS2);
-      new Int32Array(m, A(OFF_ITMN), 1)[0] = in2;
-      const itK = new Int32Array(m, A(OFF_ITMK), MAX_ITEMS2);
-      const itXY = new Float64Array(m, A(OFF_ITMXY), MAX_ITEMS2 * 2);
+      this.cI32(OFF_ITMN, 1)[0] = in2;
+      const itK = this.cI32(OFF_ITMK, MAX_ITEMS2);
+      const itXY = this.cF64(OFF_ITMXY, MAX_ITEMS2 * 2);
       for (let i = 0; i < in2; i++) {
         itK[i] = this.itemIdMap.get(its[i].kind) ?? -1;
         itXY[i * 2] = its[i].x; itXY[i * 2 + 1] = its[i].y;
@@ -1068,14 +1080,14 @@ class WbBatch {
         if (k === 'swift') trFl[i] |= 16;
         if (k === 'berserk') trFl[i] |= 64;
       });
-      new Int32Array(m, A(OFF_TRN), 1)[0] = tk.length;
+      this.cI32(OFF_TRN, 1)[0] = tk.length;
       this.traitsKeyCache = tkSig;
     }
 
     // —— 神经权重（版本变化时重灌：ACC@0 STANCE@256 FLIGHT@576 RL@768）——
     const heads = neuroHeadsSnapshot();
     if (heads.version !== this.weightsVersion) {
-      const nw = new Float64Array(m, A(OFF_NEUW), 2048);
+      const nw = this.cF64(OFF_NEUW, 2048);
       const put = (base: number, h: { nIn: number; nH: number; nOut: number; w1: Float32Array; b1: Float32Array; w2: Float32Array; b2: Float32Array }) => {
         let k = 0;
         for (let i = 0; i < h.nIn * h.nH; i++) nw[base + k++] = h.w1[i];
@@ -1084,30 +1096,29 @@ class WbBatch {
         for (let j = 0; j < h.nOut; j++) nw[base + k++] = h.b2[j];
       };
       put(0, heads.acc); put(256, heads.stance); put(576, heads.flight); put(768, heads.rl);
-      const ctl = new Uint8Array(m, A(OFF_NCTL), 1);
+      const ctl = this.cU8(OFF_NCTL, 1);
       ctl[0] = (neuroStats.enabled ? 1 : 0) | ((neuroStats.flightMode === 'rl' ? 1 : 0) << 1);
       this.weightsVersion = heads.version;
     }
     // NCTL 每次都刷（开关/模式可随时切）
     {
-      const ctl = new Uint8Array(m, A(OFF_NCTL), 1);
+      const ctl = this.cU8(OFF_NCTL, 1);
       ctl[0] = (neuroStats.enabled ? 1 : 0) | ((neuroStats.flightMode === 'rl' ? 1 : 0) << 1);
     }
 
     // —— 标量（Task 50：WP_SCAL 截面 —— rng/tick/laws/fxp/fx 队列/wild/prey/speciesBase/计数）——
     if (sections & WP_SCAL) {
     this.vRng[0] = engine.rngA >>> 0;
-    const i32v = (id: number, len: number, off = 0) => new Int32Array(m, A(id), len);
-    i32v(OFF_TICK, 1)[0] = engine.tickCount;
-    i32v(OFF_FRAME, 1)[0] = engine.frameCount;
-    new Uint8Array(m, A(OFF_PAR), 1)[0] = engine.tickCount % 2;
-    new Uint32Array(m, A(OFF_USEQ), 1)[0] = engine.unitSeq;
-    const eps = new Float64Array(m, A(OFF_EPS), 16);
+    this.cI32(OFF_TICK, 1)[0] = engine.tickCount;
+    this.cI32(OFF_FRAME, 1)[0] = engine.frameCount;
+    this.cU8(OFF_PAR, 1)[0] = engine.tickCount % 2;
+    this.cU32(OFF_USEQ, 1)[0] = engine.unitSeq;
+    const eps = this.cF64(OFF_EPS, 16);
     EP_KEYS.forEach((k, i) => { eps[i] = getEp(k); });
     let laws = 0;
     const L = engine.laws;
     if (L.reproduction) laws |= 1; if (L.zombieInfect) laws |= 2; if (L.undeadRise) laws |= 4;
-    new Uint8Array(m, A(OFF_LAWS), 1)[0] = laws;
+    this.cU8(OFF_LAWS, 1)[0] = laws;
     const F = engine.fxPrefs;
     // 【性能 v75】高速档特效分层（≥8×）：伤害数字/氛围粒子在高速下内眼不可追，Rust 侧停生
     // ——效果数组收缩，fx 队列打包与 replay 同步减压；低速档自动恢复（fxPrefs 用户设置不动）
@@ -1115,46 +1126,48 @@ class WbBatch {
     let fxp = 0;
     if (F.dmgNumbers && fxTier) fxp |= 1; if (F.ambience && fxTier) fxp |= 2; if (F.blood) fxp |= 4; if (F.corpses) fxp |= 8;
     fxp |= (F.fxDensity ?? 1) << 4;
-    new Uint8Array(m, A(OFF_FXP), 1)[0] = fxp;
+    this.cU8(OFF_FXP, 1)[0] = fxp;
     // fx 虚拟队列
-    i32v(OFF_FXLEN, 1)[0] = engine.effects.length;
+    this.cI32(OFF_FXLEN, 1)[0] = engine.effects.length;
     {
-      const fmin = new Int32Array(m, A(OFF_FXMIN), 1600);
+      const fmin = this.cI32(OFF_FXMIN, 1600);
       let k = 0;
       // 【性能 v75】MINOR 集提升至模块级（旧版每 tick 新建 Set —— 纯分配浪费）
-      for (let i = 0; i < engine.effects.length && k < 1600; i++) {
-        if (FX_MINOR_KINDS.has(engine.effects[i].kind)) fmin[k++] = i;
+      // 【性能 v1.4】e.minor 出生即定型（fx()/回放两处出生面）—— 免 Set.has 字符串哈希查找，
+      // 扫描得 monomorphic 属性读（战斗高峰 effects 数百条 × 每 tick × 多次重打包）
+      const effs = engine.effects;
+      for (let i = 0; i < effs.length && k < 1600; i++) {
+        if (effs[i].minor) fmin[k++] = i;
       }
-      i32v(OFF_FXMINN, 1)[0] = k;
+      this.cI32(OFF_FXMINN, 1)[0] = k;
     }
     // wildCount（先清零防幽灵计数 —— JS 侧 map 删除的种族不得残留镜像）
-    const wild = new Int32Array(m, A(OFF_WILD), 512);
+    const wild = this.cI32(OFF_WILD, 512);
     wild.fill(0);
     for (const [r, v] of engine.wildCount) { if (r >= 0 && r < 512) wild[r] = v; }
-    const f64v = (id: number, len: number) => new Float64Array(m, A(id), len);
-    f64v(OFF_GRASS, 1)[0] = engine.grassTiles;
-    f64v(OFF_DAYPH, 1)[0] = engine.dayPhase();
-    f64v(OFF_REPRM, 1)[0] = engine.nature.reproMul();
-    const prey = new Uint16Array(m, A(OFF_PREY), 640);
+    this.cF64(OFF_GRASS, 1)[0] = engine.grassTiles;
+    this.cF64(OFF_DAYPH, 1)[0] = engine.dayPhase();
+    this.cF64(OFF_REPRM, 1)[0] = engine.nature.reproMul();
+    const prey = this.cU16(OFF_PREY, 640);
     prey.set(engine.preyGrid);
     // speciesBase
-    const spb = new Float64Array(m, A(OFF_SPB), 512 * 4);
-    const spbh = new Uint8Array(m, A(OFF_SPBH), 512);
+    const spb = this.cF64(OFF_SPB, 512 * 4);
+    const spbh = this.cU8(OFF_SPBH, 512);
     for (const [r, v] of engine.speciesBase) {
       if (r < 0 || r >= 512) continue;
       spb[r * 4] = v.gene.s; spb[r * 4 + 1] = v.gene.d; spb[r * 4 + 2] = v.gene.h; spb[r * 4 + 3] = v.gene.r;
       spbh[r] = 1;
     }
     // 计数器
-    const cnt = f64v(OFF_CNT, 16);
+    const cnt = this.cF64(OFF_CNT, 16);
     cnt[0] = engine.firesOut; cnt[1] = engine.lastFireOutEventTick; cnt[2] = engine.repairsDone;
     cnt[3] = engine.lastRepairEventTick; cnt[4] = engine.statDragonsSlain; cnt[5] = engine.yearF;
     // 杂项
-    const misc = i32v(OFF_MISC, 32);
+    const misc = this.cI32(OFF_MISC, 32);
     misc[2] = engine.dynTraits.size;
-    new Uint8Array(m, A(OFF_COLEN), 1)[0] = collectorStats.enabled ? 1 : 0;
+    this.cU8(OFF_COLEN, 1)[0] = collectorStats.enabled ? 1 : 0;
     // fireSet 计数
-    i32v(OFF_FIREN, 1)[0] = engine.fireSet.size;
+    this.cI32(OFF_FIREN, 1)[0] = engine.fireSet.size;
     } // WP_SCAL 结束
     const g2 = performance.now();
 
@@ -1409,16 +1422,16 @@ class WbBatch {
     // —— rng 同步（保险直写：接力段理论上不消耗）——
     this.vRng[0] = engine.rngA >>> 0;
     // —— fx 虚拟队列（回放/海难 fx 增长 —— Rust fx 预算依赖）——
-    const i32v = (id: number, len: number) => new Int32Array(m, A(id), len);
-    i32v(OFF_FXLEN, 1)[0] = engine.effects.length;
+    this.cI32(OFF_FXLEN, 1)[0] = engine.effects.length;
     {
-      const fmin = new Int32Array(m, A(OFF_FXMIN), 1600);
+      const fmin = this.cI32(OFF_FXMIN, 1600);
       let k = 0;
-      // 【性能 v75】MINOR 集提升至模块级（旧版每 tick 新建 Set —— 纯分配浪费）
-      for (let i = 0; i < engine.effects.length && k < 1600; i++) {
-        if (FX_MINOR_KINDS.has(engine.effects[i].kind)) fmin[k++] = i;
+      // 【性能 v1.4】e.minor 出生即定型（与 pack2 同口径）
+      const effs = engine.effects;
+      for (let i = 0; i < effs.length && k < 1600; i++) {
+        if (effs[i].minor) fmin[k++] = i;
       }
-      i32v(OFF_FXMINN, 1)[0] = k;
+      this.cI32(OFF_FXMINN, 1)[0] = k;
     }
     this.ex!.wb_pack_end(n);
     this.batchReady = true;
@@ -1468,19 +1481,18 @@ class WbBatch {
     return drift;
   }
   getNeuroCalls(): [number, number, number] {
-    const m = this.mem; const A = this.at;
-    const v = new Uint32Array(m, A(OFF_NEUCALL), 3);
+    const v = this.cU32(OFF_NEUCALL, 3);
     return [v[0], v[1], v[2]];
   }
-  getActN(): number { return new Int32Array(this.mem, this.at(OFF_ACTN), 1)[0]; }
-  getDlistN(): number { return new Int32Array(this.mem, this.at(OFF_DLISTN), 1)[0]; }
+  getActN(): number { return this.cI32(OFF_ACTN, 1)[0]; }
+  getDlistN(): number { return this.cI32(OFF_DLISTN, 1)[0]; }
   getDlist(): Uint32Array { return this.vDlist; }
-  getWildCounts(): Int32Array { return new Int32Array(this.mem, this.at(OFF_WILD), 512); }
-  getCounters(): Float64Array { return new Float64Array(this.mem, this.at(OFF_CNT), 16); }
-  getFamilyCount(): number { return new Int32Array(this.mem, this.at(OFF_FAMN), 1)[0]; }
-  getFamilySeq(): number { return new Int32Array(this.mem, this.at(OFF_FMSEQ), 1)[0]; }
-  getItemCount(): number { return new Int32Array(this.mem, this.at(OFF_ITMN), 1)[0]; }
-  getFireCount(): number { return new Int32Array(this.mem, this.at(OFF_FIREN), 1)[0]; }
+  getWildCounts(): Int32Array { return this.cI32(OFF_WILD, 512); }
+  getCounters(): Float64Array { return this.cF64(OFF_CNT, 16); }
+  getFamilyCount(): number { return this.cI32(OFF_FAMN, 1)[0]; }
+  getFamilySeq(): number { return this.cI32(OFF_FMSEQ, 1)[0]; }
+  getItemCount(): number { return this.cI32(OFF_ITMN, 1)[0]; }
+  getFireCount(): number { return this.cI32(OFF_FIREN, 1)[0]; }
 
   // ══════════ 批处理调用 ══════════
   batch(engine: GameEngine, from: number, limit = 0): BatchResult {
@@ -1492,9 +1504,8 @@ class WbBatch {
     this.stats.batchMs = this.stats.batchMs * 0.9 + (t1 - t0) * 0.1;
     const out: BatchResult = { code: rc, slot: 0, kind: 0, data: this.vBailP };
     if (rc === 2) {
-      const m = this.mem; const A = this.at;
-      out.slot = new Uint32Array(m, A(OFF_BAILS), 1)[0];
-      out.kind = new Uint32Array(m, A(OFF_BAILK), 1)[0];
+      out.slot = this.cU32(OFF_BAILS, 1)[0];
+      out.kind = this.cU32(OFF_BAILK, 1)[0];
       this.stats.bails++;
     }
     return out;
@@ -1543,7 +1554,12 @@ class WbBatch {
           else if (textOp === 4) opts.text = '闪';
           else if (textOp === 5) opts.text = (textArg ? '暴' : '') + '-' + Math.round(dmg);
           else if (textOp === 6) opts.text = this.itemIds[textArg] ?? '';
-          engine.effects.push({ kind: FX_KINDS[kind] as never, x, y, x0: hasOpts ? x0 : x, y0: hasOpts ? y0 : y, r: 1, age: 0, ttl, seed: 0, dir: 0, ...(opts as object) });
+          { // 【性能 v1.4】minor 出生即定型（与 fx() 同集合 FX_MINOR_KINDS）
+            const ek = FX_KINDS[kind] as never;
+            const eff: Effect = { kind: ek, x, y, x0: hasOpts ? x0 : x, y0: hasOpts ? y0 : y, r: 1, age: 0, ttl, seed: 0, dir: 0, ...(opts as object) };
+            eff.minor = FX_MINOR_KINDS.has(eff.kind as never);
+            engine.effects.push(eff);
+          }
           break;
         }
         case ACT_FX_EVICT: { // 8B: victim@4
@@ -1707,15 +1723,19 @@ class WbBatch {
           const nameLen = a[p + 144];
           const nameBytes = a.slice(p + 145, p + 145 + 32);
           cur += 256;
-          const u = {
-            id, race, civ, x, y, lx: x, ly: y, rx: x, ry: y, tx: x, ty: y,
-            hp: maxHp, maxHp, dmg, speed, tDmg, tHp, age: 0, maxAge, kills: 0, cd: 0,
-            trait: trait >= 0 ? this.traitKeys[trait] : null,
-            gene: { s: gs, d: gd, h: gh, r: gr },
-            job: job >= 0 ? job : undefined,
-            infected, flip, name: this.dec.decode(nameBytes.subarray(0, nameLen)),
-            hurt: 0, breath, parity, dead: false,
-          } as unknown as Unit;
+          // 【性能 v1.4】shell 定型出生：与 spawnUnit 同一形状（90 槽）—— 否则内核繁衍的后代
+          // 形状与 JS 出生单位分裂（58/61/90 三族实测），热列打包/写回全部 megamorphic。
+          const u = makeUnitShell();
+          u.id = id; u.race = race; u.civ = civ; u.x = x; u.y = y;
+          u.lx = x; u.ly = y; u.rx = x; u.ry = y; u.tx = x; u.ty = y;
+          u.hp = maxHp; u.maxHp = maxHp; u.dmg = dmg; u.speed = speed;
+          u.tDmg = tDmg; u.tHp = tHp; u.age = 0; u.maxAge = maxAge; u.kills = 0; u.cd = 0;
+          u.trait = trait >= 0 ? this.traitKeys[trait] : null;
+          u.gene = { s: gs, d: gd, h: gh, r: gr };
+          u.job = job >= 0 ? job : undefined;
+          u.infected = infected; u.flip = flip;
+          u.name = this.dec.decode(nameBytes.subarray(0, nameLen));
+          u.hurt = 0; u.breath = breath; u.parity = parity; u.dead = false;
           if (fam >= 0) { u.fam = fam; u.fgn = fgn >= 0 ? fgn : 1; }
           engine.units.push(u);
           engine.unitById.set(id, u);
@@ -1891,8 +1911,16 @@ class WbBatch {
         const s = gi >= 0 ? this.itemIds[gi] : null;
         if (ur[GEAR_KEYS[g] as string] !== s) ur[GEAR_KEYS[g] as string] = s;
       }
+      // 【性能 v1.4】gene 免分配快路径：基因出生后基本不变，逐字段比对相等则免新对象分配
+      // （脏行每 tick 全量分配 → GC 压力；值不等才走慢路径，与旧版完全同值）
       const gs = R.gene[i * 4];
-      if (!Number.isNaN(gs)) u.gene = { s: gs, d: R.gene[i * 4 + 1], h: R.gene[i * 4 + 2], r: R.gene[i * 4 + 3] };
+      if (!Number.isNaN(gs)) {
+        const gb = i * 4;
+        const g0 = u.gene;
+        if (g0 === undefined || g0.s !== R.gene[gb] || g0.d !== R.gene[gb + 1] || g0.h !== R.gene[gb + 2] || g0.r !== R.gene[gb + 3]) {
+          u.gene = { s: R.gene[gb], d: R.gene[gb + 1], h: R.gene[gb + 2], r: R.gene[gb + 3] };
+        }
+      }
       const fam = R.fam[i]; u.fam = fam >= 0 ? fam : undefined;
       const fgn = R.fgn[i]; u.fgn = fgn >= 0 ? fgn : undefined;
       const nl = R.name[i * 32 + 31];
@@ -1912,9 +1940,23 @@ class WbBatch {
       }
       const gl = R.gln[i];
       if (gl >= 0) {
-        const ids: number[] = []; const vals: number[] = [];
-        for (let g = 0; g < gl && g < 8; g++) { ids.push(R.gids[i * 8 + g]); vals.push(R.gval[i * 8 + g]); }
-        u.gIds = ids; u.gVal = vals;
+        // 【性能 v1.4】血仇免分配快路径：长度与逐项相等则免 ids/vals 双数组分配（血仇低频变异，
+        // 脏行每 tick 全量重建双数组纯浪费）；有变才重建，与旧版完全同值
+        const oldIds = u.gIds;
+        const oldVals = u.gVal;
+        const gLen = gl < 8 ? gl : 8; // 与旧版一致：镜像槽上限 8（gln 可存 >8，打包只灌前 8）
+        let same = oldIds !== undefined && oldVals !== undefined && oldIds.length === gLen && (gLen <= 0 || oldVals.length >= gLen);
+        if (same) {
+          const oi = oldIds as number[]; const ov = oldVals as number[];
+          for (let g = 0; g < gLen; g++) {
+            if (oi[g] !== R.gids[i * 8 + g] || ov[g] !== R.gval[i * 8 + g]) { same = false; break; }
+          }
+        }
+        if (!same) {
+          const ids: number[] = []; const vals: number[] = [];
+          for (let g = 0; g < gLen; g++) { ids.push(R.gids[i * 8 + g]); vals.push(R.gval[i * 8 + g]); }
+          u.gIds = ids; u.gVal = vals;
+        }
       } else { u.gIds = undefined; u.gVal = undefined; }
       // 名缓存随行同步（Rust spawn 写入的名与 JS 对象一致化）
       if (this.nameCacheStr[i] !== u.name) this.nameCacheStr[i] = undefined;

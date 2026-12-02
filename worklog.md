@@ -3,6 +3,45 @@
 ## 项目概述
 像素级复刻 WorldBox（上帝模拟器）：Next.js 16 + TypeScript + Canvas 像素渲染管线 + 完整文明模拟引擎。
 
+## 2026-12-02 #98（性能·镜像税第二刀）：单位形状稳定化 + arena 视图缓存 + fx 标记 + isBoatLike 查表，升位 v1.3.1
+
+**用户指令**：继续推进性能重构（①神经网络、②海空军已在 v1.2.0/v1.3.0 交付）——本轮主攻 Rust 重构纲领 Phase 1 主体：镜像税（JS↔WASM 双向搬运）削减。
+
+**诊断方法论（先测后改，三段定位）**
+- v099 剖析基线（1200 单位/600 tick）：unitsTickCore 3.50ms 独大（pack2 0.86 其中 p2hot 0.49 / batch 0.49 Rust 本体 / wb 0.97 含写回+物理+收尸）
+- 隔离微基准反证：热列循环本体仅 23µs（合成单位）——但引擎内 460µs（20×差距）→ 成本不在循环体，在**数据形状**
+- 引擎内形状探针实锤：同屏 3 族 hidden class（58/61/90 槽位）——ACT_SPAWN 回放用 31 字段稀疏字面量出生、writeback 再补 25 字段 → 内核繁衍的后代与 JS 出生单位形状分裂，全部热路径读写落 megamorphic 内联缓存（字典级 ~18ns/字段读）
+
+**交付一：单位形状稳定化（unit-shell.ts 新模块）**
+- makeUnitShell()：90 槽全定型（可选字段 undefined 占位——赋值命中既有槽位，形状永不分裂）
+- 三出生面统一：spawnUnit（RNG 调用序逐字保持）/ wbspatial ACT_SPAWN 回放（原 31 字段字面量 → shell）/ applySave 归一（normalizeUnitShell 白名单拷贝 + boat/boatTTL 补 0 语义保持 + 跨版本脏字段剔除）
+- ripple 效果：writeback（属性写回 monomorphic）/ physicsTick（-51%）/ beachedAquaticTick（-43%）/ syncAfterUpdate / render 全链受益
+
+**交付二：pack2 减负三件套**
+- arena 表段视图缓存（cU8/cI32/cU32/cF64/cU16）：pack2/packSail/writeback/batch 每帧 ~20 次 new TypedArray(m,A(id),len) 包装分配归零；缓存随 ensureWorld 世界重置失效
+- fx 次要特效标记出生定型：Effect.minor（fx() 与内核回放两出生面，与 FX_MINOR_KINDS 同集合位等——frost 不在内）——pack2 扫描免 Set.has 字符串哈希，effects 数百条战斗高峰每 tick 多次重打包直接受益
+- isBoatLike 种族查表：Uint8Array(512) + racesMutationVer 失效计数（RACES 全部 6 变更点收口：动态种化 4 写入面 + 读档/重开 2 清洗面）——预通道每 tick 全量谓词从 RACES 链读取+5 次字符串比较降为一次表读
+
+**性能实测（同机同脚本对照，沙箱噪声带 ±15% 注意）**
+- 1200 单位：tickMs EMA 4.64→2.69（-42%）；p2hot 0.46→0.21；wb 0.97→0.53；units 段 3.85→2.08；理论上限 12.4×→16.5×
+- 2500 单位重载对照：tickMs 5.33→3.49（-35%）；units 段 4.48→2.83；pack2 1.38→0.74；wb 1.38→0.72；理论上限 10.4×→14.8×
+- 方法级：unitsTickCore 3.50→2.48；physicsTick 0.189→0.093；beachedAquaticTick 0.145→0.082；rebuildBuckets 0.169→0.127
+
+**位等与 QA（决定性）**
+- parity-run 固定种子 800 tick：改动前后 js/wasm 双路径快照**逐字节一致**（js units=785 / wasm units=891 / 同 rngA——分歧位置与数值与基线完全相同，零新增位差；跨路径差异仍为 v0.98 遗留台账）
+- agent-browser 实弹（静态导出本地服务）：WASM 批内核 active、bails=0、**sentryWarn=0**（形状与镜像零漂移）；4 王国 1103 单位全面战争 90 年（tick 3662，8× 速）零 JS 错误；战争负载 unitsMs 2.38@千单位；渲染完整（66 色桶全屏覆盖）
+- tsc 零错误；eslint 改动文件零告警；cortex-test 15/15；worker-smoke 13/16（3 失败为基线同款：服务端密钥环境依赖断言，与本轮无关——stash 对照实证）；静态导出 5.5M/57 文件与基线持平
+
+**新增工具（scripts/）**
+- bench-p2hot.mjs（合成单位微基准）/ bench-p2hot-inengine.mjs（引擎内隔离计时+形状探针）/ diag-touchmeta.mjs（touchMeta 触发源直方图）/ audit-unit-props.mjs（Unit 属性野字段审计）——诊断方法论沉淀，下轮继续用
+
+**遗留池（下期，按纲领路线）**
+- Phase 2 候补：writeback 列级脏位（Rust 标记本 tick 实写字段集，JS 只拷贝变化列——多数行仅 x/y/hp/cd/age）；p2tab 0.09 里的 speciesBase/wildCount Map 迭代表化
+- 持久空间哈希（替代每 tick rebuildBuckets 全量重排——war 世界 0.13ms/tick）与 generational ID（纲领原案）
+- 跨路径 parity 根治（v0.98 遗留：js 785 vs wasm 891 单位——parity-run 可量化监控「不扩大」）
+- 军队体系纵深（军团×空海军联合作战 AI：呼叫近岸炮火支援/轰炸机随军团出击）
+- eslint 7 条 react-hooks 7.1 误报（锁文件版本错位）；worker-smoke 3 条服务端密钥依赖断言（沙箱环境不可满足，线上真配置下应绿）
+
 ## 2026-12-02 #97（空海军体系 + 超级决策网络 + Phase 0/1 工程治理）：战机/轰炸机/战舰/航母实战化 · 皮层 v2 深残差网 · 镜像税首刀，升位 v1.3.0
 
 **用户指令**：①神经网络太垃圾，完全达不到超级决策神经网络的水平；②海战空战等体系完全缺失，战机和船和舰队没有实质攻击作用，军队体系薄弱；③性能很差，把能用 Rust 重构的用 Rust 重构。②补：后续给出完整架构纲领（Rust 唯一真态/命令单向流/查询变更分离/固定步长/事件驱动/版本化二进制存档/先确定性后性能/分五阶段推进/六条「不建议」）——本 Round 按纲领执行 Phase 0 全量 + Phase 1 首刀。

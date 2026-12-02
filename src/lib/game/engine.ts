@@ -27,7 +27,8 @@ import { neuroAcc, neuroStance, neuroFlight, F_ACC, F_STANCE, F_FLIGHT, setNeuro
 import {
   collectDecision, collectKill, collectUnitDead, collectFleeEnd, collectEnemyGone,
 } from './online/collector';
-import { WB, WBB, WP_WAR, WP_CIV, WP_FAM, WP_ITEM, WP_SCAL, WP_HOT, WP_META, WB_MAX_DYN_TRAITS } from '../wasm/wbspatial';
+import { WB, WBB, WP_WAR, WP_CIV, WP_FAM, WP_ITEM, WP_SCAL, WP_HOT, WP_META, WB_MAX_DYN_TRAITS, FX_MINOR_KINDS } from '../wasm/wbspatial';
+import { makeUnitShell, normalizeUnitShell } from './unit-shell';
 import { getCreation, parseCreationTool, addCreation, patchCreation, type SpeciesCreation } from './creations';
 import {
   onlineSnapshot, setOnline, setIntensity, setFrozen, rollback as onlineRollback, resetToOffline,
@@ -70,9 +71,31 @@ function bodyRadius(def: (typeof RACES)[number] | undefined, u: Unit): number {
 function isBoatLike(u: Unit): boolean {
   if (u.boat) return true;
   if ((u.caravan ?? 0) > 0) return true;
-  const sp = RACES[u.race]?.sprite;
-  return sp === 'kraken' || sp === 'plane' || sp === 'warship' || sp === 'carrier' || sp === 'bomber';
+  const t = boatlikeTab();
+  return u.race < t.length && t[u.race] === 1;
 }
+
+// 【性能 v1.4】isBoatLike 种族侧查表：预通道每 tick 全量调用（旧版 RACES 链读取 + 5 次字符串
+// 比较 × 1200 单位）；表化后一次 Uint8Array 读。失效点 = RACES 全部写入/删除面（noteRacesMutated）。
+let raceBoatlikeVer = -1;
+let raceBoatlikeTab = new Uint8Array(0);
+function boatlikeTab(): Uint8Array {
+  if (raceBoatlikeVer !== racesMutationVer) {
+    const t = new Uint8Array(512);
+    for (const k of Object.keys(RACES)) {
+      const id = +k;
+      if (id < 0 || id >= 512) continue;
+      const sp = RACES[id]?.sprite;
+      if (sp === 'kraken' || sp === 'plane' || sp === 'warship' || sp === 'carrier' || sp === 'bomber') t[id] = 1;
+    }
+    raceBoatlikeTab = t;
+    raceBoatlikeVer = racesMutationVer;
+  }
+  return raceBoatlikeTab;
+}
+/** RACES 表变更计数（动态种化 4 写入面 + 读档/重开 2 清洗面递增 —— 详见 noteRacesMutated 调用点） */
+let racesMutationVer = 1;
+function noteRacesMutated(): void { racesMutationVer++; }
 
 /** 军用载具种族（JS 全逻辑 + 生态豁免；与 isBoatLike/wbspatial vb 列同步维护） */
 function isMilVehicle(u: Unit): boolean {
@@ -200,6 +223,11 @@ function rowsToUnits(rows: unknown[][]): Unit[] {
   }
   return out;
 }
+
+// ════════════════════════════════════════════════════════════════════
+// 【性能 v1.4 · Phase 1 第二刀：单位形状稳定化】→ 实现移至 unit-shell.ts
+// （spawnUnit / ACT_SPAWN 回放 / applySave 三出生面统一走 makeUnitShell）
+// ════════════════════════════════════════════════════════════════════
 
 export class GameEngine {
   seed = 1;
@@ -972,6 +1000,7 @@ export class GameEngine {
     this.lastCatastrophe = { x: -1, y: -1, tick: -999999 };
     // 涌现层重置：撤销动态物种注册（RACES 为模块级可变对象，必须显式清理防串档）
     for (const id of this.dynRaces.keys()) delete RACES[id];
+    noteRacesMutated(); // 【性能 v1.4】种族表清洗 → isBoatLike 查表失效
     this.dynRaces.clear();
     this.hybridCd.clear(); // 超级演化 v4：融合冷却表随世界重置
     this.enemyLut.clear(); // 动态种族 ID 将在新世界复用——野生物种对敌意缓存必须同步失效
@@ -1462,35 +1491,36 @@ export class GameEngine {
     const tH = tm?.hp ?? 1;
     const tD = tm?.dmg ?? 1;
     const maxHp = Math.round(def.hp * (td?.hpMul ?? 1) * (jd?.hpMul ?? 1) * tH * (gene?.h ?? 1));
-    const u: Unit = {
-      id: this.unitSeq++,
-      race,
-      civ,
-      x, y,
-      lx: x, ly: y, // 渲染插值初值：新单位从原地起步（避免首帧从 (0,0) 滑入）
-      rx: x, ry: y,
-      tx: x, ty: y,
-      hp: maxHp,
-      maxHp,
-      dmg: def.dmg * (td?.dmgMul ?? 1) * (jd?.dmgMul ?? 1) * tD * (this.govOf(civ) === 4 ? 1.15 : 1) * (gene?.d ?? 1),
-      speed: def.speed * (td?.speedMul ?? 1) * (jd?.speedMul ?? 1) * (gene?.s ?? 1),
-      tDmg: tD,
-      tHp: tH,
-      age: 0,
-      maxAge: def.maxAge * (0.8 + this.rng() * 0.4),
-      kills: 0,
-      cd: 0,
-      trait,
-      gene,
-      job: def.isCiv ? job : undefined,
-      infected: opts?.infected ?? false,
-      flip: this.rng() < 0.5,
-      name: this.uniqueName(race),
-      hurt: 0,
-      breath: 120 + Math.floor(this.rng() * 160),
-      parity: this.unitSeq % 2,
-      dead: false,
-    };
+    // 【性能 v1.4】shell 定型出生（90 槽全定型，见 makeUnitShell 注释）——
+    // 赋值顺序与旧字面量的求值顺序逐字一致（maxAge rng → flip rng → uniqueName rng → breath rng），RNG 流位不变。
+    const u = makeUnitShell();
+    u.id = this.unitSeq++;
+    u.race = race;
+    u.civ = civ;
+    u.x = x; u.y = y;
+    u.lx = x; u.ly = y; // 渲染插值初值：新单位从原地起步（避免首帧从 (0,0) 滑入）
+    u.rx = x; u.ry = y;
+    u.tx = x; u.ty = y;
+    u.hp = maxHp;
+    u.maxHp = maxHp;
+    u.dmg = def.dmg * (td?.dmgMul ?? 1) * (jd?.dmgMul ?? 1) * tD * (this.govOf(civ) === 4 ? 1.15 : 1) * (gene?.d ?? 1);
+    u.speed = def.speed * (td?.speedMul ?? 1) * (jd?.speedMul ?? 1) * (gene?.s ?? 1);
+    u.tDmg = tD;
+    u.tHp = tH;
+    u.age = 0;
+    u.maxAge = def.maxAge * (0.8 + this.rng() * 0.4);
+    u.kills = 0;
+    u.cd = 0;
+    u.trait = trait;
+    u.gene = gene;
+    u.job = def.isCiv ? job : undefined;
+    u.infected = opts?.infected ?? false;
+    u.flip = this.rng() < 0.5;
+    u.name = this.uniqueName(race);
+    u.hurt = 0;
+    u.breath = 120 + Math.floor(this.rng() * 160);
+    u.parity = this.unitSeq % 2;
+    u.dead = false;
     // —— 骑兵（时代深化）：驯马科技后战士 30% 概率跨马从军（速度×1.45 冲锋伤害×1.2 已计入属性；
     //    Rust 批内核零感知——mount 只是形态标记，属性在出生时算定）——
     if (def.isCiv && civ >= 0 && (tm?.cav ?? 0) > 0 && job === JOB_KEY.warrior && this.rng() < 0.3) {
@@ -13293,6 +13323,7 @@ export class GameEngine {
       kind, x, y, x0: x, y0: y, r: 1, age: 0, ttl, seed: Math.floor(this.rng() * 65536), dir: this.rng() * Math.PI * 2,
       ...opts,
     };
+    e.minor = FX_MINOR_KINDS.has(e.kind); // 【性能 v1.4】出生即定型（opts 可能覆盖 kind，定型必须在 spread 后；与 pack2 扫描面同集合位等）
     this.effects.push(e);
     return e;
   }
@@ -14963,6 +14994,7 @@ export class GameEngine {
       harmony: Math.max(0, Math.min(1, (parentDef.harmony ?? 0.5) + (this.rng() - 0.5) * 0.2)),
     };
     this.dynRaces.set(id, { parent: race, bornYear: Math.floor(this.yearF) });
+    noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
     // —— 种族关系继承：新种族从父种继承对各族的看法（×0.75 稀释 —— 新族自有新颜面）——
     if (isCivRace) {
       for (const other of new Set<number>([...Object.keys(RACES).map(Number), ...this.dynRaces.keys()])) {
@@ -15109,6 +15141,7 @@ export class GameEngine {
       harmony: Math.max(0, Math.min(1, ((da.harmony ?? 0.5) + (db.harmony ?? 0.5)) / 2)),
     };
     this.dynRaces.set(id, { parent: predParent, bornYear: Math.floor(this.yearF), parent2: preyParent });
+    noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
     // —— 种族关系继承：双亲对各文明种族看法的折中（×0.8 稀释）——
     if (isCivRace) {
       for (const other of new Set<number>([...Object.keys(RACES).map(Number), ...this.dynRaces.keys()])) {
@@ -15292,6 +15325,7 @@ export class GameEngine {
         : {}),
     };
     this.dynRaces.set(id, { parent: anchor, bornYear: Math.floor(this.yearF), eco: wild ? eco : undefined, cap: wild ? cap : undefined });
+    noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
     this.speciesBase.set(id, { gene: { s: 1, d: 1, h: 1, r: 1 }, gen: 0 });
     this.lastEcoPop.set(id, 0);
     this.speciesHist.set(id, [0]);
@@ -15378,6 +15412,7 @@ export class GameEngine {
     if (Array.isArray(entry.visT) && entry.visT.length >= 13) RACES[id].vis = { ...RACES[id].vis!, root: anchor };
     const eco = entry.wild ? (entry.predator ? 'pred' : entry.predator === false ? (entry.dmg <= 3 ? 'herb' : 'neutral') : undefined) : undefined;
     this.dynRaces.set(id, { parent: anchor, bornYear: Math.floor(this.yearF), uid: entry.uid, eco, cap: entry.wild ? entry.cap : undefined });
+    noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
     this.speciesBase.set(id, { gene: { s: 1, d: 1, h: 1, r: 1 }, gen: 0 });
     this.lastEcoPop.set(id, 0);
     this.speciesHist.set(id, [0]);
@@ -19808,7 +19843,7 @@ export class GameEngine {
     // 恢复实体列表与索引（v2 列式 u 优先，回退 v1 units；boat/colonizeCd 为可选字段补默认值）
     const savedUnits = data.v === 2 && Array.isArray(data.u) && data.u.length > 1 ? rowsToUnits(data.u) : data.units;
     if (!Array.isArray(savedUnits) || savedUnits.some((u) => typeof u.id !== 'number' || typeof u.race !== 'number')) throw new Error('存档单位数据损坏');
-    this.units = savedUnits.map((u) => ({ ...u, boat: u.boat ?? 0, boatTTL: u.boatTTL ?? 0 }));
+    this.units = savedUnits.map((u) => normalizeUnitShell(u)); // 【性能 v1.4】shell 定型归一（未知字段剔除 + boat/boatTTL 补 0 语义保持）
     // 存档兼容护栏：丢弃未知种族单位（跨版本枚举变更 / 动态种化失联 —— 否则 RACES[id] 越界崩溃）
     const unknownRace = this.units.filter((u) => !RACES[u.race]);
     if (unknownRace.length > 0) {
@@ -19924,6 +19959,7 @@ export class GameEngine {
     }
     // 涌现层恢复：动态物种重注册（父种族在前→链式种化可行）+ 涌现武器谱系
     for (const id of this.dynRaces.keys()) delete RACES[id];
+    noteRacesMutated(); // 【性能 v1.4】种族表清洗 → isBoatLike 查表失效
     this.dynRaces.clear();
     this.enemyLut.clear(); // 读档重注册动态种族：属性可能与缓存时的同 ID 种族不同，敌意 LUT 必须重建
     WB.onWorldReset(this);
@@ -19963,6 +19999,7 @@ export class GameEngine {
         };
         const eco = ecoN === 1 ? 'pred' : ecoN === 2 ? 'herb' : ecoN === 3 ? 'neutral' : undefined;
         this.dynRaces.set(id | 0, { parent: parent | 0, bornYear: 0, parent2: parent2 && parent2 > 0 ? parent2 | 0 : undefined, eco, cap: Number(cap) > 0 ? Math.round(Number(cap)) : undefined });
+    noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
         const isCiv = flags != null && Number.isFinite(flags) ? !!(flags & 1) : !!pdef.isCiv;
         if (isCiv && !CIV_RACES.includes(id | 0)) CIV_RACES.push(id | 0); // 文明亚种重入建国种族表
       }
