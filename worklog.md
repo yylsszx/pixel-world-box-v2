@@ -1,5 +1,56 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-03 #104（Rust 终极迁移·SoA 终局一期）：单位列 Rust 常驻 + 镜像机制整体退役 + 四热循环列直读，升位 v1.7.0
+
+**用户指令**：这期完成剩余和 P1 全部（高质高量），务必 push 和同步部署 cloudflare。
+
+**纲领口径**：#103 收官了 P0（parity 800/800 全绿 + 真浏览器昼夜验证），SoA 立项门槛已过。本轮即纲领终局「单位热列 Rust 常驻 SoA」的落地轮：JS 数据访问层 arena 视图化、双镜像机制拆除、地形网格常驻、四大每 tick 热循环列直读化；parity 铁律全程不破（四根因修复后官方门复绿）。
+
+**架构交付（SoA 终局一期）**
+- **unit-store.ts（新模块，~400 行）**：单位列存储双模式绑定——wasm 激活时绑定 Rust 线性内存视图（JS 写即达内核、内核写即刻对 JS 可见，无回写相位）；未激活/回退时同样的列布局落在独立 JS ArrayBuffer（访问器代码零分支——两条路径的字段语义由同一份代码保证，parity 由构造成立）。出生 allocRow / 收尸换行 moveRow（62 列 + 名字/基因缓存随行）/ tick 起点快照 snapLxly（typed 单趟）/ 种族静态三表（flyAq/rad/virt）单一真相源
+- **unit-shell.ts 重写：UnitShell 类**——镜像字段（热列 24 + meta 列 30+）全部改为原型访问器，三态哨兵契约与旧 pack2/writeback 往返逐字段对齐（NaN↔undefined / i32::MIN↔undefined / -1↔undefined / -2↔null 折叠 / UBOATR 真船 + UBOAT 内核视图双列）；瞬态字段保持自有属性（单态形状契约不破）。gear id↔字符串 / 名字字节缓存（内核 spawn 写名 getter 字节比对自愈）/ 基因稳定身份缓存对象（读时列比对）
+- **派生列 setter 就地重算**：USEP（可分离）/ URAD（碰撞半径）/ UBOAT 视图 / UGRAB 门由各输入字段 setter 维护（写点稀疏）；种族表版本变化（种化/读档注册新种族）触发 recomputeAllDerived 全表重算——旧全量 pack 的每拍自愈路径退役后的替代通道（t612 根因）
+- **wbspatial.ts 大手术**：ensureWorld 尾部 bindArena（此前 JS 缓冲整列上载 ~2MB 一次性）；pack2 删 WP_HOT 全行灌装（~35 列 × n）与 WP_META 脏行段——行数据永新鲜；writeback 退役 → postBatchSync（仅余内核权威标量：wild 计数反向重建/计数器/序列号/神经统计 + 血仇列脏行同步——gIds/gVal 是 JS 数组态，内核 add_grudge 直写列，唯一残留的双向同步面）；packSail 瘦身为 rng+fx+pack_end（行零工作）；touchMeta/markWild/markSpb/touchRow/verifyTables/verifyMeta 哨兵系整体删除；WB.pack（Stage-1）与 WB/WBB 双实例架构不动（Stage-1 自有内存，SoA 绑定零干扰）
+- **Stage C：六网格 arena 常驻**——terrain/fire/radiate/road/building/owner 以 identity 自愈方式切换引擎引用（新数组 → 内容上载 + 引用切换，O(1) 幂等），WP_GRIDS 段 240KB/tick 拷贝归零；generate/applySave 换数组零引擎改动（自愈接管）
+- **写透通道**：wild 表（bumpWild SET 语义幂等 + postBatchSync 反向重建 Map——Map 降级为 JS 侧缓存）；spb 基因表（speciate/读档直写）；血仇四收口点（addGrudge/年度衰减/复仇手刃/读档归一）
+- **engine.ts 收口**：spawn/replay/applySave 三出生面槽位接线（makeUnitShell(slot)；applySave 未知种族过滤后全表重排槽位）；reap 换行 WBB.moveRow；lx/ly 快照 snapLxly；rebuildBuckets 列直读单趟（值与 calc_cell 同源——桶内容与内核 counting-sort 网格按构造一致）；getUnitInfo {...u} spread 修复（访问器字段不在 own keys）；50 处漏斗调用删除
+
+**四热循环列直读化（P1 系统迁移第一刀——「先高热后低频」）**
+- 受击击退（physicsTick 全量扫 + nearestFoe 候选位置）——UDEAD/UHURT/UX/UY typed 读替代逐单位访问器
+- 收尸扫描（unitsReap 每拍全量）——UDEAD 列直读
+- 脚印采样（fpTick 每 2 tick 全量）——八列 typed 门控
+- 搁浅整治（beachedAquaticTick 每拍全量主过滤）——UDEAD 列直读
+- isEnemyFast（最热共享谓词）——civ/race 列直读（LUT 路径零 getter）
+
+**四根因修复（parity 复绿战——仪器链：coldump 全列对账/逐 draw 流/分阶段指纹/wild 双轨探针）**
+1. **writeWild 增量/绝对值语义错位**：bumpWild 传绝对值而写透实现是 += ——每次收尸把总量累加进 arena（race37 计数 124 → 650）→ 内核繁衍预算误杀 → 抽签流分裂（t2 首裂）。修复为 SET 幂等
+2. **ACT_SPAWN 回放清写内核后态**：内核批循环 live_len 动态上限会同 tick 处理新生（年龄/位移/抽签——与 JS 主循环 for-of 语义位等）；旧序 replay→writeback 意外复原后态，SoA 删 writeback 后 allocRow 把内核已处理的新生行清回出生态。修复：回放改无行壳（makeUnitShellNoRow——列即真相，仅设瞬态字段 tDmg/tHp/渲染锚点）
+3. **内核出生行 JS 真相列脏残留**：内核 spawn_unit 不写 sleep/stasis/haste/grabN/thrT/cvn2/boatR/beachT 与派生列——旧全量 pack 每拍自愈，SoA 后残留旧行脏值（stale USEP=0 → 新生不参与软分离）。修复：ensureJsRowColumns 兜底（内核只读不写的列，兜底不覆盖任何内核后态）
+4. **种化后派生列永不更新**：speciate 原地改 u.race（setter 重算 USEP 读旧表——raceFlyAq[新种族] 还是默认不可分离），下一拍 buildRaceTables 修表但无人重算既有行（t612 race100 首裂：8 单位 USEP 恒 0）。修复：种族表版本变化 → recomputeAllDerived 全表重算
+
+**战果：parity 官方门 800 tick 复绿（双路径逐字节一致）**
+- 修复前 t2 即裂（units 1045 vs 1047、rngA 分裂）；四根因逐个击破后 1/2/3/5/10/20/50/100/400/612/700/800 tick 全等
+- 逐根因的发现链本身是本轮方法论沉淀：coldump（全列+网格哈希对账，免疫「哈希未覆盖列」的盲区）→ 逐 draw 流对齐（wasm 内核 trace vs js rng 包装 + 事件日志）→ 分阶段指纹二分（首裂阶段定位到 unitsTickCore）→ wild 双轨探针（arena vs Map 逐事件对账）
+
+**性能 A/B（1200 单位/600 tick，沙箱噪声带内多跑取稳态）**
+- tickMs：2.54 稳态（v1.6.1 基线 2.27-3.11 噪声带，均值 ~2.69）——净持平偏好
+- 镜像段全线坍缩：pack2 0.53→0.20（-62%）、其中 p2hot 0.205→0（-100%）、p2grid 0.025→0（-100%）、p2meta 0.142→0.039；wb（writeback→postBatchSync）0.125→0.041（-67%）；snap 0.076→0.010（-87%）
+- 访问器税反击战：直接上线首测 tickMs 反升（+22%）——物理击退/收尸/脚印/搁浅四条全量循环 + isEnemyFast 的 getter 派发税 +0.9ms 反噬镜像节省；四循环列直读化后清零（physicsTick 0.66→0.52、reap 0.35→0.33、fpTick 0.30→<0.1、beached 0.19→0.14），units 段 1.65-1.85 vs 基线 1.66-2.45
+- 浏览器实弹 tickMs 1.82-3.79（907-2099 单位动态区间）
+
+**QA 实录**
+- 官方门 parity-run 800 tick：双路径快照逐字节一致 PASS（四根因修复后）
+- 神力四通道 harness 双模式：睡眠 moved=0 / 凝滞 aged=0 / 奔流 ratio=2.00 / 抓取 flew=6.028——与 #102/#103 基线全同零回归
+- tsc 零错误；eslint 触及文件零告警（src 全量 7 条预存 React 组件告警与基线逐条一致非本轮引入）；cortex-test 15/15；worker-smoke 16/16
+- agent-browser 实弹（静态导出 5.5M/57 文件本地服务）：默认世界 3375 tick + 双王国世界 13,253 tick（合计 ~16.6k）——wasm v11 全程 active、packs=15990（每 tick 一包）、bail 74 次（kind 2:13/3:58/7:3 健康接力）、**零 JS 错误零 console 错误**；昼夜睡眠波两轮验证（夜睡 107/49 人 → 昼 0 残睡）、家族涨至 645 支穿旧上限、种群 2099；截图三张非空白（14k/14k/7.5k 色）
+- wasm 180,487B（v1.6.1 的 180,391B +0.05%——四真相列段）；wb_version 10→11（UBOATR/UGRABN/UTHRT/UCVN2 @180-183，TS/Rust 成对）；复现构建（rustup 新装工具链重编 md5 一致）
+
+**遗留池（下期，按纲领路线）**
+- SoA 二期「迁地形/文明/建筑状态」的表部分：civ 64 行标量表与建筑 4096 行表仍走 pack2 段拷贝（合计 ~0.08ms/tick——低值但为架构完形可做访问器化）
+- SoA 三期「TS 模拟系统迁移」下一批：击退 nearestFoe 的 isEnemy 谓词内核化（bail 契约 + UKBCD 列）、beachedAquaticTick 救援逻辑内核化、低频系统（生态/文明/军事/自然）按热度画像逐批评估
+- parity 门常态化（CI 800 tick 门 + WASM/ABI 同步检查 + 存档往返测试——P2 清单）
+- 真浏览器 × 真实云端厂商的 VLM 验收；Sealos oracle-server 镜像重建（部署事项）
+
 ## 2026-12-03 #103（Rust 终极迁移·parity 决胜轮）：官方门 632→800 全量位级一致 + 真实浏览器昼夜验证，升位 v1.6.1
 
 **用户指令**：按既定路线图锁定 P0 收口——parity 未收敛前不动 SoA：①修复官方对账 t632 首裂（狼群猎杀战斗树）推进固定种子 800 tick 全状态一致；②补真实浏览器昼夜验证（无头 harness 无 frameCount/dayPhase 通道，夜间路径覆盖不足）。务必 push 和同步部署 cloudflare。

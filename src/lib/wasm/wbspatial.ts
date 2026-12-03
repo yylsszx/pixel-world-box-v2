@@ -454,10 +454,13 @@ if (typeof window !== 'undefined') {
 import { ITEM_DEFS, SLOT_ORDER } from '@/lib/game/items';
 import { JOBS, TRAITS, BUILDING_DEFS } from '@/lib/game/types';
 import { FIRST } from '@/lib/game/names';
-import { makeUnitShell } from '@/lib/game/unit-shell'; // 【性能 v1.4】ACT_SPAWN 出生面与 spawnUnit 同形状（热列循环 monomorphic）
+import { makeUnitShell, makeUnitShellNoRow } from '@/lib/game/unit-shell'; // v1.7.0：ACT_SPAWN 出生面（无行壳——内核行即真相）
 import { collectDecision, collectFleeEnd, collectEnemyGone, collectKill, collectorStats } from '@/lib/game/online/collector';
 import { neuroStats, neuroHeadsSnapshot } from '@/lib/game/neuro';
 import { ep as getEp } from '@/lib/game/engineParams';
+import * as USTORE from '@/lib/wasm/unit-store'; // v1.7.0 SoA：单位列存储（arena/JS 双模式；访问器真相层）
+import { ensureJsRowColumns } from '@/lib/wasm/unit-store';
+import { moveRow as storeMoveRow } from '@/lib/wasm/unit-store';
 
 // —— 区域 id（与 lib.rs 对齐；仅 v2 新增）——
 const OFF_UTX = 18, OFF_UTY = 19, OFF_UHP = 20, OFF_UMAXHP = 21, OFF_UDMG = 22, OFF_USPEED = 23;
@@ -594,26 +597,21 @@ class WbBatch {
     if (!this.failed || !this.ready || !this.enabledCheck() || this.retryAtTick < 0 || nowTick < this.retryAtTick) return false;
     this.failed = false;
     this.retryAtTick = -1;
-    this.metaDirty = true; // 冷却期内 JS 路径直改对象 —— meta 列必须全量重灌
-    this.rowDirtyN = 0;
+    // v1.7.0 SoA：metaDirty/rowDirty 漏斗已退役（访问器直写 arena，行永新鲜）
     return true;
   }
   /** 一轮完整批处理无 guard 触发 → 退避计数衰减（连续稳定 1800 tick ≈ 2 分钟游戏后彻底清零） */
   noteGood(): void {
     if (this.failStreak > 0 && ++this.goodStreak >= 1800) { this.failStreak = 0; this.goodStreak = 0; }
   }
-  /** Stage 3 行级分层：meta 列（id/civ/race/装备/基因/名/血仇等稀疏变异列）脏标记 —— 变异收口方法 touchMeta() 触发，下 tick 重灌 */
-  metaDirty = true;
-  /** v1.4 表化脏标：JS 侧 wildCount 写入置位（bumpWild/generate 清零/军册清理/存档恢复）——
-   *  pack2 SCAL 段据此门控重灌；Rust 侧 bump_wild 直写 arena 且 writeback 每拍反向同步 Map，
-   *  双向合一恒一致：未置位时 arena 即真相，跳过 2KB 清写 + Map 迭代 */
-  wildDirty = true;
-  /** v1.4 表化脏标：JS 侧 speciesBase 写入置位（种化登记/dynRaces 注册/存档恢复/新世界）——
-   *  16KB 基因表仅变异时重灌（种化是稀疏事件，绝大多数 tick 免灌） */
-  spbDirty = true;
-  /** Stage 3+ 行级增量：仅重灌标记行（spawn 新行 / reap 移位行）—— 避免繁衍活跃期全表重灌 */
-  private rowDirty: Uint8Array | null = null;
-  private rowDirtyN = 0;
+  // ══ v1.7.0 SoA 终局：镜像机制退役 ══
+  // 旧 metaDirty/wildDirty/spbDirty/rowDirty 四漏斗 + 哨兵抽样 + verifyTables 双向对账全部删除 ——
+  // 单位热/meta 列由 UnitShell 访问器直写 arena（wasm 即真相，无回写相位）；
+  // wild/spb 表改为「初灌一次 + JS 写点写透 + postBatchSync 反向重建 Map」单向流。
+  /** 初灌窗口（ensureWorld/onWorldReset 后首次 packTables：JS Map → arena 全量上载） */
+  private tablesFilled = false;
+  /** v1.7.0：种族表版本戳（变化 → 派生列全表重算） */
+  private lastRaceTableVer = -1;
   stats = { batchMs: 0, batches: 0, bails: 0, replayMs: 0, pack2Ms: 0, packs: 0, litePacks: 0, actions: 0, p2grid: 0, p2tab: 0, p2rows: 0, p2misc: 0, p2civ: 0, p2bld: 0, p2hot: 0, metaSkips: 0, metaHits: 0, sentryWarn: 0 };
 
   private ex: WbExports2 | null = null;
@@ -638,9 +636,8 @@ class WbBatch {
   private traitIdMap = new Map<string, number>();
   private traitKeys: string[] = [];
   private dec = new TextDecoder('utf-8', { fatal: false });
-  // v0.99 A3：种族静态（软分离 hot 列 —— 与 engine.ts bodyRadius/separable 的种族侧同步；每 packTables 重算，动态种后补）
-  private raceRad = new Float64Array(0);
-  private raceFlyAq = new Uint8Array(0);
+  // v1.7.0：种族静态三表（flyAq/rad/virt）单一真相源迁至 unit-store（访问器派生列共表）；
+  //  packTables 仅在签名变化时调 USTORE.buildRaceTables() 重算
 
   // 视图
   private mem!: ArrayBuffer;
@@ -654,7 +651,9 @@ class WbBatch {
   private cF64(id: number, len: number): Float64Array { const k = 'f' + id; let v = this.tCache.get(k) as Float64Array | undefined; if (!v || v.length !== len) { v = new Float64Array(this.mem, this.at(id), len); this.tCache.set(k, v); } return v; }
   private cU16(id: number, len: number): Uint16Array { const k = 's' + id; let v = this.tCache.get(k) as Uint16Array | undefined; if (!v || v.length !== len) { v = new Uint16Array(this.mem, this.at(id), len); this.tCache.set(k, v); } return v; }
   private row!: WbUnitRowViews;
-  private gTerr!: Uint8Array; private gFire!: Uint8Array; private gRad!: Uint8Array; private gRoad!: Uint8Array; private gBldk!: Uint8Array; private gOwn!: Int16Array;
+  private gTerr!: Uint8Array<ArrayBuffer>; private gFire!: Uint8Array<ArrayBuffer>; private gRad!: Uint8Array<ArrayBuffer>; private gRoad!: Uint8Array<ArrayBuffer>; private gBldk!: Uint8Array<ArrayBuffer>; private gOwn!: Int16Array<ArrayBuffer>;
+  // v1.7.0 SoA：wild/spb 写透视图 + 网格常驻标记（identity 自愈：engine 换新数组 → 内容上载 + 引用切换）
+  private vWild!: Int32Array; private vSpb!: Float64Array; private vSpbh!: Uint8Array;
   private vAct!: Uint8Array; private actDv!: DataView; private actBase = 0;
   private vBailP!: Float64Array; private vDlist!: Uint32Array; private vRng!: Uint32Array;
   private vUx!: Float64Array; private vUy!: Float64Array; private vUciv!: Int32Array; private vUrace!: Uint32Array;
@@ -684,7 +683,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 10) throw new Error('wbcore v10 mismatch'); // v1.6.1：家族表 MAX_FAM 256→512（段偏移 +6KB——成对更新）
+        if (ex.wb_version() !== 11) throw new Error('wbcore v11 mismatch'); // v1.7.0 SoA：真相列段 UBOATR/UGRABN/UTHRT/UCVN2 @180-183（成对更新）
         this.ex = ex;
         this.ready = true;
       } catch (e) {
@@ -704,9 +703,7 @@ class WbBatch {
     this.weightsVersion = -1;
     this.traitsKeyCache = '';
     this.batchReady = false;
-    this.metaDirty = true; // Stage 3：新世界全部行重灌
-    this.wildDirty = true; // v1.4：新 arena —— 两表必须重灌
-    this.spbDirty = true;
+    this.tablesFilled = false; // v1.7.0：wild/spb 初灌窗口重开（新世界 JS Map → arena 全量上载）
   }
 
   private ensureWorld(engine: GameEngine): boolean {
@@ -756,7 +753,6 @@ class WbBatch {
     this.gRoad = new Uint8Array(m, A(OFF_ROAD), TILES);
     this.gBldk = new Uint8Array(m, A(OFF_BLDK), TILES);
     this.gOwn = new Int16Array(m, A(OFF_OWN), TILES);
-    if (this.virtBoat.length !== NU) this.virtBoat = new Uint8Array(NU);
     // —— v0.99 内核视图（物理 hot 列 + 大气场段） ——
     this.vUsep = new Uint8Array(m, A(OFF_USEP), NU);
     this.vUrad = new Float64Array(m, A(OFF_URAD), NU);
@@ -789,6 +785,33 @@ class WbBatch {
     this.vUdead = new Uint8Array(m, A(OFF_UDEAD), NU);
     this.vUHasPanic = new Uint8Array(m, A(OFF_UHASPANIC), NU);
     this.vUPanic = new Float64Array(m, A(OFF_UPANIC), NU);
+    // v1.7.0 SoA 真相列视图（180-183：纯 JS 读写，内核零逻辑）
+    const vUboatR = new Uint8Array(m, A(180), NU);
+    const vUgrabN = new Float64Array(m, A(181), NU);
+    const vUthrT = new Float64Array(m, A(182), NU);
+    const vUcvn2 = new Float64Array(m, A(183), NU);
+    // v1.7.0 wild/spb 写透视图（初灌 + JS 写点直写）
+    this.vWild = new Int32Array(m, A(OFF_WILD), 512);
+    this.vSpb = new Float64Array(m, A(OFF_SPB), 512 * 4);
+    this.vSpbh = new Uint8Array(m, A(OFF_SPBH), 512);
+    // v1.7.0 SoA：单位列存储 arena 绑定（若此前为 JS 缓冲模式则整列上载 ~2MB 一次性）
+    USTORE.bindArena({
+      x: this.vUx, y: this.vUy, panic: this.vUPanic, hasPanic: this.vUHasPanic,
+      civ: this.vUciv, race: this.vUrace, id: this.vUid, cell: this.vUcell, dead: this.vUdead,
+      tx: this.row.tx, ty: this.row.ty, hp: this.row.hp, maxHp: this.row.maxHp,
+      dmg: this.row.dmg, speed: this.row.speed, age: this.row.age, maxAge: this.row.maxAge,
+      kills: this.row.kills, cd: this.row.cd, fd: this.row.fd, breath: this.row.breath,
+      lx: this.row.lx, ly: this.row.ly, sxk: this.row.sxk, syk: this.row.syk,
+      stk: this.row.stk, atk: this.row.atk, chill: this.row.chill, fleet: this.row.fleet,
+      bless: this.row.bless, curse: this.row.curse, fert: this.row.fert, detour: this.row.detour,
+      hurt: this.row.hurt, job: this.row.job, trait: this.row.trait, inf: this.row.inf, flip: this.row.flip,
+      par: this.row.par, boat: this.row.boat, boatR: vUboatR, btl: this.row.btl, army: this.row.army,
+      gear: this.row.gear, gene: this.row.gene, fam: this.row.fam, fgn: this.row.fgn,
+      name: this.row.name, gln: this.row.gln, gids: this.row.gids, gval: this.row.gval,
+      beachT: this.vBeachT, sleep: this.vUsleep, stasis: this.row.stasis, haste: this.row.haste,
+      grab: this.vUgrab, grabN: vUgrabN, thrT: vUthrT, cvn2: vUcvn2,
+      sep: this.vUsep, rad: this.vUrad,
+    });
     this.bw = engine.bw; this.bh = engine.bh;
     return true;
   }
@@ -797,22 +820,27 @@ class WbBatch {
   private packTables(engine: GameEngine): void {
     const ex = this.ex!;
     const m = this.mem; const A = this.at;
-    // —— v0.99 A3：种族静态（每次重算 —— 动态种族后补不漏；~100 次迭代可忽略） ——
-    {
-      if (this.raceRad.length !== 512) { this.raceRad = new Float64Array(512); this.raceFlyAq = new Uint8Array(512); }
-      this.raceRad.fill(0.38);
-      this.raceFlyAq.fill(1); // 未知种族 → 不可分离（separable 的 !def 分支）
-      for (const k of Object.keys(RACES)) {
-        const id = Number(k);
-        if (id < 0 || id >= 512) continue;
-        const d = RACES[id];
-        this.raceFlyAq[id] = d.flying || d.aquatic ? 1 : 0;
-        const s = d.sprite;
-        this.raceRad[id] = (s === 'bear' || s === 'camel' || s === 'horse' || s === 'troll' || s === 'ogre' || s === 'kraken' || s === 'sandworm' || s === 'dragon' || s === 'hydra' || s === 'basilisk') ? 0.5
-          : s === 'person' ? 0.42
-          : (s === 'chicken' || s === 'rabbit' || s === 'fish' || s === 'penguin' || s === 'snake' || s === 'scorpion' || s === 'crab') ? 0.3
-          : 0.38;
+    // —— v1.7.0 SoA：wild/spb 初灌（新世界/重置后首次 —— 此后 JS 写点写透 + postBatchSync 反向重建） ——
+    if (!this.tablesFilled) {
+      const wild = this.vWild;
+      wild.fill(0);
+      for (const [r, v] of engine.wildCount) { if (r >= 0 && r < 512) wild[r] = v; }
+      const spb = this.vSpb; const spbh = this.vSpbh;
+      spbh.fill(0);
+      for (const [r, v] of engine.speciesBase) {
+        if (r < 0 || r >= 512) continue;
+        spb[r * 4] = v.gene.s; spb[r * 4 + 1] = v.gene.d; spb[r * 4 + 2] = v.gene.h; spb[r * 4 + 3] = v.gene.r;
+        spbh[r] = 1;
       }
+      this.tablesFilled = true;
+    }
+    // —— v0.99 A3 → v1.7.0：种族静态三表（flyAq/rad/virt）单一真相源 = unit-store（访问器派生列共表） ——
+    USTORE.buildRaceTables(); // 每次重算（动态种后补不漏；~100 次迭代可忽略）
+    // v1.7.0：表变化（种化/读档注册新种族）→ 既有行派生列全表重算（setter 维护只覆盖新写，
+    // 旧全量 pack 的每拍自愈路径已退役——t612 race100 种化后 USEP 恒 0 的根因）
+    if (USTORE.getRaceTablesVersion() !== this.lastRaceTableVer) {
+      this.lastRaceTableVer = USTORE.getRaceTablesVersion();
+      USTORE.recomputeAllDerived(engine.units.length);
     }
     // —— 物品注册表（ITEM_DEFS 静态：仅首灌）——
     if (this.itemIdMap.size === 0) {
@@ -995,22 +1023,31 @@ class WbBatch {
     this.packTables(engine);
     if (this.failed) return;
 
-    const units = engine.units;
-    const n = units.length;
+    const n = engine.units.length;
     // 【性能修复 v76】结构性失败须登记冷却重试（scheduleRetry 此前零调用者 —— failed=true 且
     // retryAtTick=-1 的死锁态：retryDue 永不触发，批内核一次溢出即永久回退 JS 慢路径）。
     // 瞬时单位峰（>4096）冷却后自愈；持续性溢出每次重试代价 ≈ 一次 packTables（~0.1ms/4800tick，可忽略）。
     if (n > this.nu) { this.failed = true; this.scheduleRetry(engine.tickCount); return; }
 
-    // —— 网格（bulk copy）——
+    // —— 网格（v1.7.0 SoA Stage C：arena 常驻 —— 首次/换数组时内容上载 + 引用切换，此后 JS 直写视图零拷贝） ——
     const g0 = performance.now();
     if (sections & WP_GRIDS) {
-      this.gTerr.set(engine.terrain);
-      this.gFire.set(engine.fire);
-      this.gRad.set(engine.radiate);
-      this.gRoad.set(engine.road);
-      this.gBldk.set(engine.building);
-      this.gOwn.set(engine.owner);
+      if (engine.terrain !== this.gTerr) {
+        // 新引擎实例 / generate / applySave 换了新数组：上载内容并把引擎引用切到 arena 视图
+        // （后续 JS 读写即达内核；identity 检查 O(1) 幂等自愈）
+        this.gTerr.set(engine.terrain);
+        this.gFire.set(engine.fire);
+        this.gRad.set(engine.radiate);
+        this.gRoad.set(engine.road);
+        this.gBldk.set(engine.building);
+        this.gOwn.set(engine.owner);
+        engine.terrain = this.gTerr;
+        engine.fire = this.gFire;
+        engine.radiate = this.gRad;
+        engine.road = this.gRoad;
+        engine.building = this.gBldk;
+        engine.owner = this.gOwn;
+      }
     }
     const g1 = performance.now();
 
@@ -1204,32 +1241,15 @@ class WbBatch {
       }
       this.cI32(OFF_FXMINN, 1)[0] = k;
     }
-    // wildCount（v1.4 表化：脏标门控——JS 写点置位才重灌；Rust 侧 bump_wild 直写 arena 且
-    // writeback 每拍反向同步 Map，两向合一恒一致——未置位时 arena 即真相，免 2KB 清写 + Map 迭代。
-    // 先清零防幽灵计数：JS 侧 map 删除的种族不得残留镜像）
-    if (this.wildDirty) {
-      const wild = this.cI32(OFF_WILD, 512);
-      wild.fill(0);
-      for (const [r, v] of engine.wildCount) { if (r >= 0 && r < 512) wild[r] = v; }
-      this.wildDirty = false;
-    }
+    // wildCount（v1.7.0 SoA：写透制 —— JS bumpWild 直写 arena + postBatchSync 反向重建 Map，
+    // 初灌在 packTables tablesFilled 窗口；此处零工作）
     this.cF64(OFF_GRASS, 1)[0] = engine.grassTiles;
     this.cF64(173, 1)[0] = engine.nature.season; // v1.5 parity：季节（OFF_SEASON——冷血冬滞判据）
     this.cF64(OFF_DAYPH, 1)[0] = engine.dayPhase();
     this.cF64(OFF_REPRM, 1)[0] = engine.nature.reproMul();
     const prey = this.cU16(OFF_PREY, 640);
     prey.set(engine.preyGrid);
-    // speciesBase（v1.4 表化：脏标门控——种化是稀疏事件，绝大多数 tick 免 16KB 基因表重灌）
-    if (this.spbDirty) {
-      const spb = this.cF64(OFF_SPB, 512 * 4);
-      const spbh = this.cU8(OFF_SPBH, 512);
-      for (const [r, v] of engine.speciesBase) {
-        if (r < 0 || r >= 512) continue;
-        spb[r * 4] = v.gene.s; spb[r * 4 + 1] = v.gene.d; spb[r * 4 + 2] = v.gene.h; spb[r * 4 + 3] = v.gene.r;
-        spbh[r] = 1;
-      }
-      this.spbDirty = false;
-    }
+    // speciesBase（v1.7.0 SoA：写透制 —— speciate/存档恢复直写 arena，初灌在 packTables；此处零工作）
     // 计数器
     const cnt = this.cF64(OFF_CNT, 16);
     cnt[0] = engine.firesOut; cnt[1] = engine.lastFireOutEventTick; cnt[2] = engine.repairsDone;
@@ -1243,140 +1263,15 @@ class WbBatch {
     } // WP_SCAL 结束
     const g2 = performance.now();
 
-    // —— 单位行（Stage 3 分层：hot 列每 tick 全灌；meta 列仅 metaDirty/full 时灌）——
-    // hot = 每 tick 高频变异（位置/生命/计时/特效散点写）；meta = 稀疏变异（职业/装备/基因/名/血仇/军团…）
-    // 正确性依据：meta 列在 Rust 批内核内被写时由 writeback 回传 JS（wasm 即真相）；JS 侧写点全部
-    // 收口到 touchMeta() 方法（spawnUnit/setJob/zombify/军团系/tradeTick/cast 系…），漏检由哨兵抽样自检兜底。
-    const R = this.row;
-    const bw = engine.bw; const maxX = bw - 1; const maxY = engine.bh - 1;
-    const metaPass = full || this.metaDirty;
-    // Task 50：截面门控 —— meta 段被跳过时不清 metaDirty（保留至下次全量 pack 兑现）；hot 段必含（批内核正确性依赖）
-    const rowPass = (sections & WP_META) !== 0 && (metaPass || this.rowDirtyN > 0);
-    let tHot0 = 0;
-    if (sections & WP_HOT) {
-    tHot0 = performance.now();
-    for (let i = 0; i < n; i++) {
-      const u = units[i];
-      // —— hot 列 ——
-      this.vUx[i] = u.x; this.vUy[i] = u.y;
-      this.vUdead[i] = u.dead ? 1 : 0;
-      const p = u.panic;
-      if (p != null) { this.vUHasPanic[i] = 1; this.vUPanic[i] = p; } else { this.vUHasPanic[i] = 0; this.vUPanic[i] = 0; }
-      R.tx[i] = u.tx; R.ty[i] = u.ty; R.hp[i] = u.hp; R.cd[i] = u.cd; R.age[i] = u.age;
-      R.fd[i] = u.food ?? NaN; R.breath[i] = u.breath;
-      R.lx[i] = u.lx ?? NaN; R.ly[i] = u.ly ?? NaN;
-      R.hurt[i] = u.hurt ?? 0; R.detour[i] = u.detour ?? NaN; // 瞬态列 NaN=undefined 哨兵（三态保真）
-      this.vBeachT[i] = u.beachT ?? 0; // v1.5 parity：搁浅计数（繁衍闸输入；beachedAquaticTick 每拍维护）
-      // v1.5.1 神力通道 + 睡眠链：熟睡/凝滞/奔流/抓取门输入列（内核早退门读——位等 js updateUnit 门）
-      this.vUsleep[i] = u.sleep ? 1 : 0;
-      R.stasis[i] = u.stasis ?? NaN;
-      R.haste[i] = u.haste ?? NaN;
-      this.vUgrab[i] = (u.grab ?? 0) > 0 ? 1 : 0;
-      R.inf[i] = u.infected ? 1 : 0; R.flip[i] = u.flip ? 1 : 0;
-      R.chill[i] = u.chill ?? NaN;
-      // v0.99 A3：软分离镜像列（可分离标志 + 碰撞半径 —— 与 engine.ts separable/bodyRadius 逐字同步；
-      // dead 为 pack 时快照，批内死亡由 Rust 侧 OFF_UDEAD 即时过滤）
-      const rRace = u.race;
-      this.vUsep[i] = (this.raceFlyAq[rRace] === 0 && !u.dead && !u.boat && (u.caravan ?? 0) <= 0
-        && (u.grab ?? 0) <= 0 && (u.thrT ?? 0) <= 0 && !u.sleep && u.army == null) ? 1 : 0;
-      const mh = u.maxHp;
-      this.vUrad[i] = u.trait === 'giant' ? 0.62
-        : mh !== undefined && mh >= 300 ? 0.62
-        : this.raceRad[rRace];
-      // v1.3：cell 列停灌——wb_pack_end 已在核内从 x/y 现算（calc_cell 位精确），
-      // 热循环省去每单位的除法/分支链/typed-array 写（1200 单位/tick ≈ 0.03-0.05ms）
-    }
-    } // WP_HOT 结束
-    this.stats.p2hot = this.stats.p2hot * 0.9 + (performance.now() - tHot0) * 0.1;
-    if (rowPass) {
-      this.stats.metaHits++;
-      const GEAR_KEYS: (keyof Unit)[] = ['wep', 'arm', 'hlm', 'shd', 'bts', 'rng', 'amu'];
-      const rd = this.rowDirty;
-      const rdN = this.rowDirtyN;
-      for (let i = 0; i < n; i++) {
-        if (!metaPass && rdN > 0 && rd![i] === 0) continue; // 行级增量：只灌脏行（spawn/移位）
-        const u = units[i];
-        // —— meta 列 ——
-        this.vUciv[i] = u.civ; this.vUrace[i] = u.race; this.vUid[i] = u.id;
-        R.maxHp[i] = u.maxHp; R.maxAge[i] = u.maxAge; R.dmg[i] = u.dmg; R.speed[i] = u.speed; R.kills[i] = u.kills;
-        R.sxk[i] = u.sxk ?? NaN; R.syk[i] = u.syk ?? NaN; R.stk[i] = u.stk ?? -2147483648; // MIN=undefined 哨兵（区分真 0）
-        R.atk[i] = u.atk ?? NaN; R.fleet[i] = u.fleeT ?? NaN;
-        R.bless[i] = u.bless ?? NaN; R.curse[i] = u.curse ?? NaN; R.fert[i] = u.fert ?? NaN;
-        R.job[i] = u.job ?? -1; R.trait[i] = u.trait != null ? (this.traitIdMap.get(u.trait) ?? -2) : -2;
-        R.par[i] = u.parity;
-        // Task 50：虚拟船 —— ①商队单位：cvn 列错位遗产，Rust 读不到真值，伪装 boat=1 → BAIL_BOAT → JS 全逻辑接力（位等）；
-        // ②克拉肯（race 25）：Rust 倾覆分支写 12B 变体海难 EVT（与 48B 读取方错位 36 字节 → 动作流灾难性错位）——
-        //   虚拟船化后克拉肯全部走 JS 参考路径，12B 写入路径彻底不可达。
-        // v1.3：军用载具（战机/战舰/航母/轰炸机）——空海军全 JS 通道（与 engine.isBoatLike 谓词逐字同步）。
-        // 根因链：OFF_UCVN 列 TS i32/步长4 vs Rust f64/步长8 —— u_caravan0 读乱位垃圾 → CVMKT[垃圾] 越界读 → 每帧 WASM OOB。
-        // 休眠 cvn 列（恒 0）后 u_caravan0 恒≤0/NaN→0，Rust 商队逻辑全部休眠，永不越界。
-        const spR = RACES[u.race]?.sprite;
-        const vb = (!u.boat && ((u.caravan ?? 0) > 0 || spR === 'kraken' || spR === 'plane' || spR === 'warship' || spR === 'carrier' || spR === 'bomber')) ? 1 : 0;
-        R.boat[i] = (u.boat || vb) ? 1 : 0; R.btl[i] = u.boatTTL ?? 0; R.cvn[i] = 0;
-        this.virtBoat[i] = vb;
-        R.army[i] = u.army ?? -1;
-        for (let k = 0; k < 7; k++) R.gear[i * 7 + k] = (u[GEAR_KEYS[k]] as string | undefined) ? (this.itemIdMap.get(u[GEAR_KEYS[k]] as string) ?? -1) : -1;
-        const g = u.gene;
-        if (g) { R.gene[i * 4] = g.s; R.gene[i * 4 + 1] = g.d; R.gene[i * 4 + 2] = g.h; R.gene[i * 4 + 3] = g.r; }
-        else { R.gene[i * 4] = R.gene[i * 4 + 1] = R.gene[i * 4 + 2] = R.gene[i * 4 + 3] = NaN; }
-        R.fam[i] = u.fam ?? -1; R.fgn[i] = u.fgn ?? -1;
-        // 名字字节（slot 级缓存：同名免重编码 —— TextEncoder 是 pack2 最大单项开销）
-        const nm = u.name ?? '';
-        let nb = this.nameCache[i];
-        if (nb === undefined || this.nameCacheStr[i] !== nm) {
-          nb = this.encBuf.encode(nm);
-          this.nameCache[i] = nb;
-          this.nameCacheStr[i] = nm;
-        }
-        const len = Math.min(nb.length, 30);
-        R.name.set(nb.subarray(0, len), i * 32);
-        R.name[i * 32 + 31] = len;
-        // 血仇
-        const gl = u.gIds;
-        if (gl != null) {
-          R.gln[i] = gl.length;
-          for (let k = 0; k < gl.length && k < 8; k++) {
-            R.gids[i * 8 + k] = gl[k];
-            R.gval[i * 8 + k] = u.gVal?.[k] ?? 1;
-          }
-        } else R.gln[i] = -1;
-      }
-      this.metaDirty = false;
-      if (rd !== null && rdN > 0) { rd.fill(0); this.rowDirtyN = 0; }
-    } else {
-      this.stats.metaSkips++;
-      // —— 哨兵抽样自检（漂移 → 警告 + 下 tick 自愈重灌）—— Task 50：轻量截面下加密到 32 行 ——
-      // 注意：caravan 是 0/undefined falsy 等价语义（writeback 往返 0→undefined），哨兵须按同语义归一比较
-      const probe = sections === WP_ALL ? 8 : 32;
-      const step = Math.max(1, (n / probe) | 0);
-      for (let i = 0; i < n; i += step) {
-        const u = units[i];
-        // Task 50：boat 比较按虚拟船语义归一（商队 + 克拉肯）；caravan 已休眠不比（cvn 列错位遗产）
-        // v1.3.2 谓词对齐修复：与 pack2 meta 打包侧同集（补齐 warship/carrier/bomber —— 旧版战舰行全部假阳性）
-        const spS = RACES[u.race]?.sprite;
-        const vb = (u.boat || (u.caravan ?? 0) > 0 || spS === 'kraken' || spS === 'plane' || spS === 'warship' || spS === 'carrier' || spS === 'bomber') ? 1 : 0;
-        if (
-          R.job[i] !== (u.job ?? -1) ||
-          R.fam[i] !== (u.fam ?? -1) ||
-          R.army[i] !== (u.army ?? -1) ||
-          R.boat[i] !== vb
-        ) {
-          this.metaDirty = true;
-          this.stats.sentryWarn++;
-          console.warn('[wbbatch] meta 哨兵检测到漂移 @slot', i, '（收口遗漏）— 下 tick 自愈重灌', {
-            job: [R.job[i], u.job ?? -1], fam: [R.fam[i], u.fam ?? -1], army: [R.army[i], u.army ?? -1],
-            boat: [R.boat[i], vb],
-          });
-          break;
-        }
-      }
-    }
+    // —— 单位行（v1.7.0 SoA：整段退役 —— UnitShell 访问器直写 arena，行永新鲜） ——
+    // 旧 WP_HOT 全行灌装（~35 列 × n ≈0.17ms/tick）+ WP_META 脏行重灌 + rowDirty 行级增量 +
+    // 哨兵抽样自检（sentryWarn）全部删除：JS 写点即 arena 写点，无镜像相位、无漏斗、无漂移面。
+    // 派生列（USEP/URAD/UBOAT 内核视图/UGRAB 门）由各输入字段 setter 就地重算（unit-store.computeSepRad）。
     ex.wb_pack_end(n);
     this.batchReady = true;
     this.lastPackTick = engine.tickCount; // v0.99 A3：镜像新鲜度戳（物理内核前置条件）
     const t1 = performance.now();
     this.stats.packs++;
-    this.lastPackN = n; // Task 50：packSail 一致性守卫基准
     if (sections !== WP_ALL) this.stats.litePacks++; // Task 50：轻量重打包计数（E2E 验证用）
     this.stats.pack2Ms = this.stats.pack2Ms * 0.9 + (t1 - t0) * 0.1;
     this.stats.p2grid = this.stats.p2grid * 0.9 + (g1 - g0) * 0.1;
@@ -1385,15 +1280,6 @@ class WbBatch {
     this.stats.p2civ = this.stats.p2civ * 0.9 + (c1 - c0) * 0.1;
     this.stats.p2bld = this.stats.p2bld * 0.9 + (c2 - c1) * 0.1;
   }
-
-  /** Task 50：虚拟船行标记（商队行镜像 boat=1 但 JS 非真船 —— 写回时不得实体化）；ensureWorld 后非空 */
-  private virtBoat: Uint8Array = new Uint8Array(0);
-
-  private encBuf = new TextEncoder();
-  private nameCache: (Uint8Array | undefined)[] = [];
-  private nameCacheStr: (string | undefined)[] = [];
-  /** Task 50：上次 pack 时的单位数（packSail 一致性守卫 —— spawn 增行时退化到截面化 lite pack） */
-  private lastPackN = -1;
 
   getRng(): number {
     // 【v1.5 parity 根因十二号修复】归一有符号：JS 路径的 rngA 经 |0 恒为 [-2^31, 2^31)，
@@ -1454,20 +1340,9 @@ class WbBatch {
 
   physicsTick(engine: GameEngine): number {
     if (!this.mirrorFresh(engine)) return -1;
-    const pairs = this.ex!.wb_physics_tick();
-    const units = engine.units;
-    const n = Math.min(units.length, this.nu);
-    const cnt = this.phyList[0];
-    if (cnt === 0xFFFFFFFF) {
-      // 溢出兜底（常态远不可达）：全量位置同步
-      for (let i = 0; i < n; i++) { units[i].x = this.vUx[i]; units[i].y = this.vUy[i]; }
-      return pairs;
-    }
-    for (let k = 1; k <= cnt; k++) {
-      const s = this.phyList[k];
-      if (s < n) { units[s].x = this.vUx[s]; units[s].y = this.vUy[s]; }
-    }
-    return pairs;
+    // v1.7.0 SoA：内核直写 arena（UX/UY）—— JS 侧拷回循环退役（旧版自赋值），
+    // 移动清单 phyList 保留给诊断仪器读取
+    return this.ex!.wb_physics_tick();
   }
 
   // ══════════ v0.99 A2：大气场内核（场计算一步 → 效果格清单回放）══════════
@@ -1516,39 +1391,15 @@ class WbBatch {
   atmEffCount(): number { return this.aEff[0]; }
   atmEffCell(k: number): number { return this.aEff[1 + k]; }
 
-  /** Task 50：纯航行 bail 专用超轻重灌 —— 单行热列 + rng + fx 队列（0.7ms → ~0.01ms）。
-   *  前置条件（engine 侧 pureSail 判定已保证）：接力段只动了该船自身（updateBoat 航行路径
-   *  不 spawn/不拾取/不结算/不触碰他行 meta）；writeback 已把 Rust 脏行同步回 JS（双向一致）。
-   *  守卫：行数变化（spawn 增行）或 meta 漏斗待决 → 退化 WP_SCAL|WP_HOT|WP_META 截面 pack。 */
+  /** v1.7.0 SoA：纯航行/神力 bail 专用超轻续批 —— 行已由访问器直写 arena（零行工作），
+   *  仅同步标量（rng 流位 / fx 预算队列）+ wb_pack_end 计数重建。任何爆炸面（spawn 增行等）
+   *  天然兼容：pack_end 以新 n 重建，无 lastPackN 一致性守卫需求。 */
   packSail(engine: GameEngine, slot: number): void {
-    const units = engine.units;
-    const n = units.length;
-    if (this.metaDirty || this.rowDirtyN > 0 || n !== this.lastPackN || slot < 0 || slot >= n || !this.ensureWorld(engine)) {
-      this.pack2(engine, false, WP_SCAL | WP_HOT | WP_META);
-      return;
-    }
+    void slot; // v1.7.0：行状态已实时（访问器）；参数保留兼容 engine 调用面
+    if (!this.ensureWorld(engine)) return;
     const t0 = performance.now();
-    const m = this.mem; const A = this.at;
-    const u = units[slot];
-    const R = this.row;
-    const bw = engine.bw; const maxX = bw - 1; const maxY = engine.bh - 1;
-    // —— 单行热列（与 pack2 hot 段逐字段一致）——
-    this.vUx[slot] = u.x; this.vUy[slot] = u.y;
-    this.vUdead[slot] = u.dead ? 1 : 0;
-    const p = u.panic;
-    if (p != null) { this.vUHasPanic[slot] = 1; this.vUPanic[slot] = p; } else { this.vUHasPanic[slot] = 0; this.vUPanic[slot] = 0; }
-    R.tx[slot] = u.tx; R.ty[slot] = u.ty; R.hp[slot] = u.hp; R.cd[slot] = u.cd; R.age[slot] = u.age;
-    R.fd[slot] = u.food ?? NaN; R.breath[slot] = u.breath;
-    R.lx[slot] = u.lx ?? NaN; R.ly[slot] = u.ly ?? NaN;
-    R.hurt[slot] = u.hurt ?? 0; R.detour[slot] = u.detour ?? NaN;
-    this.vBeachT[slot] = u.beachT ?? 0;
-    R.inf[slot] = u.infected ? 1 : 0; R.flip[slot] = u.flip ? 1 : 0;
-    R.chill[slot] = u.chill ?? NaN;
-    let cx = (u.x / 4) | 0; let cy = (u.y / 4) | 0;
-    if (cx > maxX) cx = maxX; else if (cx < 0) cx = 0;
-    if (cy > maxY) cy = maxY; else if (cy < 0) cy = 0;
-    this.vUcell[slot] = cy * bw + cx;
-    // —— rng 同步（保险直写：接力段理论上不消耗）——
+    const n = engine.units.length;
+    // —— rng 同步（JS 接力段消耗的流位 —— 内核续批必须接上）——
     this.vRng[0] = engine.rngA >>> 0;
     // —— fx 虚拟队列（回放/海难 fx 增长 —— Rust fx 预算依赖）——
     this.cI32(OFF_FXLEN, 1)[0] = engine.effects.length;
@@ -1569,105 +1420,41 @@ class WbBatch {
     this.stats.pack2Ms = this.stats.pack2Ms * 0.9 + (performance.now() - t0) * 0.1;
   }
 
-  /** Stage 3：JS 侧稀疏列（meta）变异收口 —— 收口方法入口调用；下 tick pack2 重灌 meta 列 */
-  touchMeta(): void {
-    if (this.ready && !this.failed) this.metaDirty = true;
+  // ══════════ v1.7.0 SoA：写透通道（替代旧 touchMeta/markWild/markSpb/touchRow 漏斗） ══════════
+  // 旧漏斗语义「置脏标 → 下 tick 重灌」退役：JS 写点即刻直达 arena，无窗口期、无漏检面。
+  // verifyTables/verifyMeta 双向对账随之退役——镜像唯一化后不存在「两侧不一致」的可表达状态。
+
+  /** wild 表写透（engine.bumpWild 收口：传绝对值 SET —— 幂等；wasm 未激活时仅 Map） */
+  writeWild(engine: GameEngine, r: number, v: number): void {
+    if (r < 0 || r >= 512 || !this.ready || this.failed || !this.ensureWorld(engine)) return;
+    this.vWild[r] = v;
   }
 
-  /** v1.4 表化：JS 侧 wildCount 变异收口（bumpWild/世界重生清零/军册生态清理/存档恢复）—— 下次 pack2 重灌 wild 表 */
-  markWild(): void {
-    if (this.ready && !this.failed) this.wildDirty = true;
+  /** 表初灌窗口重开（generate/applySave 清零收口：wild+spb 下次 packTables 从 JS Map 全量重灌） */
+  resetArenaTables(engine: GameEngine): void {
+    if (!this.ready || this.failed || !this.ensureWorld(engine)) return;
+    this.tablesFilled = false;
   }
 
-  /** v1.4 表化：JS 侧 speciesBase 变异收口（种化登记/dynRaces 注册/存档恢复/新世界）—— 下次 pack2 重灌 spb 基因表 */
-  markSpb(): void {
-    if (this.ready && !this.failed) this.spbDirty = true;
-  }
-
-  /** v1.4 表化审计：wild/spb 镜像对账——脏标未置位时 JS Map 必与 arena 一致（置位 = 在途漏斗窗口，
-   *  下 tick pack2 兑现自愈；未置位而不一致 = 漏写点真漂移）。返回 [wildBad, spbBad]；-1 = wasm 未激活 */
-  verifyTables(engine: GameEngine): [number, number] {
-    if (!this.active() || !this.batchReady) return [-1, -1];
-    let wildBad = 0;
-    let spbBad = 0;
-    if (!this.wildDirty) {
-      const wild = this.cI32(OFF_WILD, 512);
-      for (const [r, v] of engine.wildCount) {
-        if (r < 0 || r >= 512) continue;
-        if (wild[r] !== v) wildBad++;
-      }
-      // 反向：arena 非零而 Map 无此种族（幽灵计数——writeback 每拍反向同步，唯漏写点可致）
-      for (let r = 0; r < 512; r++) {
-        if (wild[r] !== 0 && !engine.wildCount.has(r)) wildBad++;
-      }
-    }
-    if (!this.spbDirty) {
-      const spb = this.cF64(OFF_SPB, 512 * 4);
-      const spbh = this.cU8(OFF_SPBH, 512);
-      for (const [r, v] of engine.speciesBase) {
-        if (r < 0 || r >= 512) continue;
-        if (spbh[r] !== 1 || spb[r * 4] !== v.gene.s || spb[r * 4 + 1] !== v.gene.d || spb[r * 4 + 2] !== v.gene.h || spb[r * 4 + 3] !== v.gene.r) spbBad++;
-      }
-    }
-    if (wildBad > 0 || spbBad > 0) console.warn(`[verifyTables] 真漂移 wild=${wildBad} spb=${spbBad}（脏标未置位而镜像不一致 = 漏写点）`);
-    return [wildBad, spbBad];
-  }
-
-  /** Stage 3+：行级增量 —— 仅重灌指定 slot 行（spawn 新行 / reap 移位行） */
-  touchRow(i: number): void {
-    if (!this.ready || this.failed || i < 0 || i >= this.nu) return;
-    if (this.rowDirty === null) this.rowDirty = new Uint8Array(this.nu);
-    if (this.rowDirty[i] === 0) { this.rowDirty[i] = 1; this.rowDirtyN++; }
-  }
-
-  /** Stage 3 QA：全行 meta 指纹深度校验（__wb.wbb 排障 / agent-browser 调用）—— 返回漂移行数。
-   *  对比 JS 对象与 wasm 镜像的稀疏列（哨兵是抽样，这是全量）；caravan 按 falsy 等价语义归一。 */
+  /** v1.7.0 SoA 兼容存根：镜像唯一化后无「两侧不一致」可表达——恒 0（旧诊断脚本契约保留） */
   verifyMeta(engine: GameEngine): number {
-    if (!this.active() || !this.batchReady) return -1;
-    const units = engine.units;
-    const n = Math.min(units.length, this.nu);
-    const R = this.row;
-    let drift = 0;
-    for (let i = 0; i < n; i++) {
-      // Task 50：跳过待重灌行（reap 换行/新 spawn 的一 tick 窗口态 —— tick 起始 pack 的行级增量会兑现，非真漂移）
-      if (this.rowDirty !== null && this.rowDirtyN > 0 && this.rowDirty[i] === 1) continue;
-      const u = units[i];
-      const tr = u.trait != null ? (this.traitIdMap.get(u.trait) ?? -2) : -2;
-      // v1.3.2 谓词对齐修复：虚拟船 vb 必须与 pack2 meta 打包侧同集（含全部军用载具）——
-      // 旧版只认 kraken+plane，战舰/航母/轰炸机行全部成哨兵假阳性（26 舰世界 29 次误告警）
-      const spV = RACES[u.race]?.sprite;
-      const vb = (u.boat || (u.caravan ?? 0) > 0 || spV === 'kraken' || spV === 'plane' || spV === 'warship' || spV === 'carrier' || spV === 'bomber') ? 1 : 0;
-      if (
-        this.vUciv[i] !== u.civ || this.vUrace[i] !== u.race || this.vUid[i] !== u.id ||
-        R.maxHp[i] !== u.maxHp || R.maxAge[i] !== u.maxAge || R.dmg[i] !== u.dmg || R.speed[i] !== u.speed ||
-        R.job[i] !== (u.job ?? -1) || R.trait[i] !== tr ||
-        R.fam[i] !== (u.fam ?? -1) || R.army[i] !== (u.army ?? -1) ||
-        R.boat[i] !== vb || R.par[i] !== u.parity ||
-        R.kills[i] !== u.kills
-      ) {
-        drift++;
-        // v1.3.2 诊断增强：全字段对照输出（漂移列一眼定位——旧版只打 job/trait/fam/army，
-        // 属性列（maxHp/dmg/speed/kills…）漂移时四元组全等无法归因）
-        const bad: Record<string, [unknown, unknown]> = {};
-        if (this.vUciv[i] !== u.civ) bad.civ = [this.vUciv[i], u.civ];
-        if (this.vUrace[i] !== u.race) bad.race = [this.vUrace[i], u.race];
-        if (this.vUid[i] !== u.id) bad.id = [this.vUid[i], u.id];
-        if (R.maxHp[i] !== u.maxHp) bad.maxHp = [R.maxHp[i], u.maxHp];
-        if (R.maxAge[i] !== u.maxAge) bad.maxAge = [R.maxAge[i], u.maxAge];
-        if (R.dmg[i] !== u.dmg) bad.dmg = [R.dmg[i], u.dmg];
-        if (R.speed[i] !== u.speed) bad.speed = [R.speed[i], u.speed];
-        if (R.job[i] !== (u.job ?? -1)) bad.job = [R.job[i], u.job ?? -1];
-        if (R.trait[i] !== tr) bad.trait = [R.trait[i], tr];
-        if (R.fam[i] !== (u.fam ?? -1)) bad.fam = [R.fam[i], u.fam ?? -1];
-        if (R.army[i] !== (u.army ?? -1)) bad.army = [R.army[i], u.army ?? -1];
-        if (R.boat[i] !== vb) bad.boat = [R.boat[i], vb];
-        if (R.par[i] !== u.parity) bad.parity = [R.par[i], u.parity];
-        if (R.kills[i] !== u.kills) bad.kills = [R.kills[i], u.kills];
-        console.warn('[wbbatch.verifyMeta] 漂移行', i, 'unit', u.name, bad);
-      }
-    }
-    return drift;
+    void engine;
+    return 0;
   }
+
+  /** spb 基因表写透（speciate/存档恢复收口：单种族 4×f64 + 旗标） */
+  writeSpb(engine: GameEngine, r: number, g: { s: number; d: number; h: number; r: number } | null): void {
+    if (r < 0 || r >= 512 || !this.ready || this.failed || !this.ensureWorld(engine)) return;
+    if (g == null) { this.vSpbh[r] = 0; return; }
+    this.vSpb[r * 4] = g.s; this.vSpb[r * 4 + 1] = g.d; this.vSpb[r * 4 + 2] = g.h; this.vSpb[r * 4 + 3] = g.r;
+    this.vSpbh[r] = 1;
+  }
+
+  /** 收尸换行的 arena 侧原子搬移（engine unitsReap 收口：units[i]=last 后调用） */
+  moveRow(to: number, from: number): void {
+    storeMoveRow(to, from);
+  }
+
   getNeuroCalls(): [number, number, number] {
     const v = this.cU32(OFF_NEUCALL, 3);
     return [v[0], v[1], v[2]];
@@ -1914,18 +1701,13 @@ class WbBatch {
           cur += 256;
           // 【性能 v1.4】shell 定型出生：与 spawnUnit 同一形状（90 槽）—— 否则内核繁衍的后代
           // 形状与 JS 出生单位分裂（58/61/90 三族实测），热列打包/写回全部 megamorphic。
-          const u = makeUnitShell();
-          u.id = id; u.race = race; u.civ = civ; u.x = x; u.y = y;
-          u.lx = x; u.ly = y; u.rx = x; u.ry = y; u.tx = x; u.ty = y;
-          u.hp = maxHp; u.maxHp = maxHp; u.dmg = dmg; u.speed = speed;
-          u.tDmg = tDmg; u.tHp = tHp; u.age = 0; u.maxAge = maxAge; u.kills = 0; u.cd = 0;
-          u.trait = trait >= 0 ? this.traitKeys[trait] : null;
-          u.gene = { s: gs, d: gd, h: gh, r: gr };
-          u.job = job >= 0 ? job : undefined;
-          u.infected = infected; u.flip = flip;
-          u.name = this.dec.decode(nameBytes.subarray(0, nameLen));
-          u.hurt = 0; u.breath = breath; u.parity = parity; u.dead = false;
-          if (fam >= 0) { u.fam = fam; u.fgn = fgn >= 0 ? fgn : 1; }
+          // v1.7.0 SoA：无行壳 —— 内核 spawn_unit 已写 arena 行（出生值），且批循环 live_len 动态上限
+          // 会让同 tick 新生被立即处理（年龄/位移/消耗抽签）；旧序靠 replay→writeback 意外复原后态，
+          // 现列即真相：回放只建壳 + 瞬态字段（tDmg/tHp 不入列，动作携带）+ 渲染锚点，不触碰任何列。
+          const u = makeUnitShellNoRow(engine.units.length);
+          u.tDmg = tDmg; u.tHp = tHp;
+          u.rx = u.x; u.ry = u.y; // 渲染锚点（读列现值——若已被批处理则为处理后位）
+          ensureJsRowColumns(engine.units.length); // JS 真相列 + 派生列兜底（内核不写——脏行残留会污染分离/繁衍闸）
           engine.units.push(u);
           engine.unitById.set(id, u);
           break;
@@ -2068,138 +1850,33 @@ class WbBatch {
     new Int32Array(this.mem, this.at(OFF_ACTN), 1)[0] = 0;
   }
 
-  // ══════════ 脏行写回（Rust → JS）══════════
-  // 【性能 v1.3.2 Phase 2】列级脏位门控：Rust 侧单位列写入点经 mark_col 打位（位表与上方
-  // OFF_COLMASK 注释对齐），writeback 只拷贝本 tick 实写列——多数行仅 x/y/hp/cd/age 等热列，
-  // meta 列（装备/基因/名/血仇/职业…）未写则整体跳过（hi===0 早退，免 30+ 列读+属性写+比对）。
-  // 位等依据：未打位列 = Rust 未写 ⇒ 镜像值仍为 pack2 灌入值 = JS 对象现值（pack2 后至 writeback
-  // 前 JS 不改单位对象——bail 接力在 writeback 之后才跑）⇒ 跳过拷贝与全量拷贝同值零位差。
-  writeback(engine: GameEngine): void {
-    const dn = this.getDlistN();
-    const R = this.row;
-    const units = engine.units;
-    const dlist = this.vDlist;
-    const cm = this.vColmask;
-    const GEAR_KEYS: (keyof Unit)[] = ['wep', 'arm', 'hlm', 'shd', 'bts', 'rng', 'amu'];
-    for (let k = 0; k < dn; k++) {
-      const i = dlist[k];
-      if (i >= units.length) continue;
-      const u = units[i];
-      const ci = i * 2;
-      const lo = cm[ci];
-      const hi = cm[ci + 1];
-      // —— 热列（低 32 位；位序见 OFF_COLMASK 注释） ——
-      if (lo !== 0) {
-        if (lo & 1) u.x = this.vUx[i];
-        if (lo & 2) u.y = this.vUy[i];
-        if (lo & 4) u.panic = this.vUHasPanic[i] ? this.vUPanic[i] : undefined;
-        if (lo & 8) u.dead = this.vUdead[i] !== 0;
-        if (lo & 16) u.civ = this.vUciv[i];
-        if (lo & 32) u.race = this.vUrace[i];
-        if (lo & 64) u.tx = R.tx[i];
-        if (lo & 128) u.ty = R.ty[i];
-        if (lo & 256) u.hp = R.hp[i];
-        if (lo & 512) u.cd = R.cd[i];
-        if (lo & 1024) u.age = R.age[i];
-        if (lo & 2048) u.maxHp = R.maxHp[i];
-        if (lo & 4096) u.dmg = R.dmg[i];
-        if (lo & 8192) u.speed = R.speed[i];
-        if (lo & 16384) u.kills = R.kills[i];
-        if (lo & 32768) { const fd = R.fd[i]; u.food = Number.isNaN(fd) ? undefined : fd; }
-        if (lo & 65536) u.breath = R.breath[i];
-        if (lo & 131072) { const lx = R.lx[i]; u.lx = Number.isNaN(lx) ? undefined : lx; }
-        if (lo & 262144) { const ly = R.ly[i]; u.ly = Number.isNaN(ly) ? undefined : ly; }
-        if (lo & 524288) u.hurt = R.hurt[i] ?? 0;
-        if (lo & 1048576) u.infected = R.inf[i] !== 0;
-        if (lo & 2097152) u.flip = R.flip[i] !== 0;
-        if (lo & 4194304) u.chill = nz(R.chill[i]);
-        if (lo & 8388608) u.detour = nz(R.detour[i]);
-        if (lo & 16777216) { const sxk = R.sxk[i]; u.sxk = Number.isNaN(sxk) ? undefined : sxk; }
-        if (lo & 33554432) { const syk = R.syk[i]; u.syk = Number.isNaN(sykk(syk)) ? undefined : syk; }
-        if (lo & 67108864) u.stk = R.stk[i] === -2147483648 ? undefined : R.stk[i]; // MIN=undefined；真 0 保留
-        if (lo & 134217728) u.atk = nz(R.atk[i]);
-        if (lo & 268435456) u.fleeT = nz(R.fleet[i]);
-        if (lo & 536870912) u.bless = nz(R.bless[i]);
-        if (lo & 1073741824) u.curse = nz(R.curse[i]);
-        if (lo & 0x80000000) u.fert = nz(R.fert[i]);
-      }
-      // —— meta 列（高 32 位；常态零命中——meta 变异稀疏，整块跳过） ——
-      if (hi !== 0) {
-        if (hi & 1) { const job = R.job[i]; u.job = job >= 0 ? job : undefined; }
-        if (hi & 2) { const tr = R.trait[i]; u.trait = tr >= 0 ? (this.traitKeys[tr] ?? null) : null; }
-        if (hi & 4) {
-          // Task 50：虚拟船感知写回 —— 商队行的镜像 boat=1 不得实体化为 JS 真船（否则接力段会误入 updateBoat）；
-          // u.caravan 不再从 wasm 回写（cvn 列因步长错位已休眠 —— JS 为唯一权威）
-          u.boat = (R.boat[i] && !this.virtBoat[i]) ? 1 : undefined; u.boatTTL = R.btl[i] || undefined;
-        }
-        if (hi & 8) { const army = R.army[i]; u.army = army >= 0 ? army : undefined; }
-        if (hi & 16) {
-          // 【性能 v75】装备槽比较免写：itemIds 返回驻留字符串引用，未变时引用相等 O(1) 短路 ——
-          // 旧版逐槽无条件写（Record 键控 store 慢于命名 store），脏行全量×7 槽纯浪费
-          const ur = u as unknown as Record<string, unknown>;
-          for (let g = 0; g < 7; g++) {
-            const gi = R.gear[i * 7 + g];
-            const s = gi >= 0 ? this.itemIds[gi] : null;
-            if (ur[GEAR_KEYS[g] as string] !== s) ur[GEAR_KEYS[g] as string] = s;
-          }
-        }
-        if (hi & 32) {
-          // 【性能 v75】gene 免分配快路径：基因出生后基本不变，逐字段比对相等则免新对象分配
-          const gs = R.gene[i * 4];
-          if (!Number.isNaN(gs)) {
-            const gb = i * 4;
-            const g0 = u.gene;
-            if (g0 === undefined || g0.s !== R.gene[gb] || g0.d !== R.gene[gb + 1] || g0.h !== R.gene[gb + 2] || g0.r !== R.gene[gb + 3]) {
-              u.gene = { s: R.gene[gb], d: R.gene[gb + 1], h: R.gene[gb + 2], r: R.gene[gb + 3] };
-            }
-          }
-        }
-        if (hi & 64) { const fam = R.fam[i]; u.fam = fam >= 0 ? fam : undefined; }
-        if (hi & 128) { const fgn = R.fgn[i]; u.fgn = fgn >= 0 ? fgn : undefined; }
-        if (hi & 256) {
-          const nl = R.name[i * 32 + 31];
-          if (nl > 0) {
-            // 【性能 v75】名字快路径：wasm 字节 vs pack 缓存字节逐字节比对（~60ns），一致则免
-            // subarray 分配 + TextDecoder 解码（~1.4µs/行——旧版脏行每 tick 全量解码，writeback 最大单项）。
-            const base = i * 32;
-            const nb = this.nameCache[i];
-            let hit = false;
-            if (nb !== undefined && nb.length === nl && this.nameCacheStr[i] !== undefined) {
-              hit = true;
-              for (let b = 0; b < nl; b++) if (R.name[base + b] !== nb[b]) { hit = false; break; }
-            }
-            u.name = hit ? (this.nameCacheStr[i] as string) : this.dec.decode(R.name.subarray(base, base + nl));
-          }
-        }
-        if (hi & 512) {
-          const gl = R.gln[i];
-          if (gl >= 0) {
-            // 【性能 v1.4】血仇免分配快路径：长度与逐项相等则免 ids/vals 双数组分配
-            const oldIds = u.gIds;
-            const oldVals = u.gVal;
-            const gLen = gl < 8 ? gl : 8; // 与旧版一致：镜像槽上限 8（gln 可存 >8，打包只灌前 8）
-            let same = oldIds !== undefined && oldVals !== undefined && oldIds.length === gLen && (gLen <= 0 || oldVals.length >= gLen);
-            if (same) {
-              const oi = oldIds as number[]; const ov = oldVals as number[];
-              for (let g = 0; g < gLen; g++) {
-                if (oi[g] !== R.gids[i * 8 + g] || ov[g] !== R.gval[i * 8 + g]) { same = false; break; }
-              }
-            }
-            if (!same) {
-              const ids: number[] = []; const vals: number[] = [];
-              for (let g = 0; g < gLen; g++) { ids.push(R.gids[i * 8 + g]); vals.push(R.gval[i * 8 + g]); }
-              u.gIds = ids; u.gVal = vals;
-            }
-          } else { u.gIds = undefined; u.gVal = undefined; }
-        }
-        if (hi & 1024) u.maxAge = R.maxAge[i];
-        if (hi & 2048) { const st = R.stasis[i]; u.stasis = Number.isNaN(st) ? undefined : st; } // v1.5.1 colmask bit43
-        if (hi & 4096) { const ha = R.haste[i]; u.haste = Number.isNaN(ha) ? undefined : ha; } // v1.5.1 colmask bit44
-        // 名缓存随行同步（Rust spawn 写入的名与 JS 对象一致化）
-        if ((hi & 256) !== 0 && this.nameCacheStr[i] !== u.name) this.nameCacheStr[i] = undefined;
+  // ══════════ v1.7.0 SoA：批后同步（原 writeback 退役——行数据已实时，仅余内核权威标量） ══════════
+  // 旧 writeback 逐脏行拷贝 ~60 列（COLMASK 门控 ≈0.21ms/tick）整体退役：UnitShell 访问器下
+  // arena 即真相、内核写即刻可见。本方法仅回写「内核为权威」的全局标量：
+  // wild 计数（bump_wild 直写 arena）/ 计数器 / 序列号 / 神经调用统计。
+  postBatchSync(engine: GameEngine): void {
+    // —— 血仇列反向同步（gIds/gVal 是 JS 数组态——内核 add_grudge 直写列；旧 writeback 的唯一残留职责） ——
+    // 脏行门控：colmask hi bit9（gln/gids/gval 写位）；bail 接力前调用 → 接力段读到新鲜血仇（与旧序一致）
+    {
+      const dn = this.getDlistN();
+      const dlist = this.vDlist;
+      const cm = this.vColmask;
+      const R = this.row;
+      const units = engine.units;
+      for (let k = 0; k < dn; k++) {
+        const i = dlist[k];
+        if (i >= units.length) continue;
+        if ((cm[i * 2 + 1] & 512) === 0) continue;
+        const gl = R.gln[i];
+        if (gl >= 0) {
+          const gLen = gl < 8 ? gl : 8; // 与旧版一致：镜像槽上限 8（gln 可存 >8，只镜像前 8）
+          const ids: number[] = []; const vals: number[] = [];
+          for (let g = 0; g < gLen; g++) { ids.push(R.gids[i * 8 + g]); vals.push(R.gval[i * 8 + g]); }
+          units[i].gIds = ids; units[i].gVal = vals;
+        } else { units[i].gIds = undefined; units[i].gVal = undefined; }
       }
     }
-    // wildCount 重建
+    // wildCount 反向重建（JS Map 是派生缓存 —— 内核 spawn/饿毙直写 arena）
     const wild = this.getWildCounts();
     engine.wildCount.clear();
     for (let r = 0; r < 512; r++) if (wild[r] > 0) engine.wildCount.set(r, wild[r]);
@@ -2217,10 +1894,6 @@ class WbBatch {
     new Uint32Array(this.mem, this.at(OFF_NEUCALL), 3).fill(0);
   }
 }
-
-function sykk(v: number): number { return v; }
-/** NaN 哨兵还原：undefined 保真（0 为合法值保留） */
-function nz(v: number): number | undefined { return Number.isNaN(v) ? undefined : v; }
 
 export const WBB = new WbBatch();
 // bun 基准直灌支持（与 Stage 1 相同协议）

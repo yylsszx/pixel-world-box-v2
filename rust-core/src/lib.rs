@@ -295,6 +295,12 @@ pub const OFF_UHASTE: u32 = 176; // f64 × MAX_UNITS（时之奔流充能——�
 pub const OFF_UGRAB: u32 = 177; // u8 × MAX_UNITS（神之手指抓取/掷飞/眩晕——bail 让位 JS 完整飞行状态机）
 pub const OFF_DANGN: u32 = 178; // u32 × 1（夜患名册计数）
 pub const OFF_DANG: u32 = 179; // f64 × 4 × 512（夜患名册：x/y/civ/pred——sleepTick 每 4 tick 重灌，两侧同 stale 窗口）
+// v1.7.0 SoA 终局：单位热/meta 列 Rust 常驻——JS 访问器直读写 arena，以下四列为「JS 真相列」
+//（内核不读，仅为 JS 侧字段落位 wasm 内存；pack2 热列/meta 段与 writeback 随之整体退役）
+pub const OFF_UBOATR: u32 = 180; // u8 × MAX_UNITS（真实船旗标——JS u.boat 真相；内核视图 OFF_UBOAT=真||虚拟船 由 setter 维护）
+pub const OFF_UGRABN: u32 = 181; // f64 × MAX_UNITS（抓取/掷飞倒计时——JS u.grab 真相；内核门 OFF_UGRAB u8 由 setter 派生）
+pub const OFF_UTHRT: u32 = 182; // f64 × MAX_UNITS（投掷飞行态倒计时——JS u.thrT 真相；软分离 USEP 派生输入）
+pub const OFF_UCVN2: u32 = 183; // f64 × MAX_UNITS（商队身份——JS u.caravan 真相；软分离 USEP 派生输入）
 pub const TRACEP_CAP: usize = 16384;
 static mut TRACEP_N: usize = 0;
 pub fn trace_push_post(slot: u32, x: f64, y: f64) {
@@ -341,7 +347,7 @@ pub fn trace_push_scan(slot: u32, enemy: i32, d: f64) {
     }
 }
 
-pub const N_REGIONS: usize = 180; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链（末尾追加，旧偏移不变）
+pub const N_REGIONS: usize = 184; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链；v1.7.0 +180-183 SoA 真相列（末尾追加，旧偏移不变）
 
 // —— v0.99 A3 物理内核段 ——
 pub const OFF_USEP: u32 = 152; // u8 × MAX_UNITS（可分离标志，hot）
@@ -771,10 +777,8 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    10 // v1.6.1：家族表扩容 MAX_FAM 256→512（v1.5.1 时代 wasm 路径家族表溢出：ACT_FAM_NEW 重放缺
-    //        js newFamily 的 pruneFamilies LRU 修剪 → 家族数涨过 256 → 内核 new_family 失败 →
-    //        出生 6% 分支多耗 1 draw——t633 狼群猎杀首裂根因；段尺寸 FMID/FMRACE/FMNUM/FMNAME
-    //        随 MAX_FAM 成对扩容，后续段偏移 +6KB，TS 侧成对更新）
+    11 // v1.7.0 SoA 终局：四条 JS 真相列段（UBOATR/UGRABN/UTHRT/UCVN2 @180..183，后续段偏移
+    //        +~74KB，TS 侧成对更新）；单位热/meta 列 Rust 常驻——pack2 行段与 writeback 退役
 }
 
 /// v1.5 诊断仪器：开启/关闭逐 draw 追踪（开启时清零两流计数；关闭保留数据供读取）
@@ -1222,6 +1226,15 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     place!(OFF_DANGN, 4);
     align8!();
     place!(OFF_DANG, 512 * 4 * 8);
+    align8!();
+    // v1.7.0 SoA 真相列（纯 JS 读写，内核零逻辑——段注册即全部）
+    place!(OFF_UBOATR, MAX_UNITS as usize);
+    align8!();
+    place!(OFF_UGRABN, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_UTHRT, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_UCVN2, MAX_UNITS as usize * 8);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1

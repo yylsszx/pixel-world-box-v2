@@ -443,6 +443,8 @@ export const TIERABLE = new Set<number>([BUILD_KINDS.FARM, BUILD_KINDS.MARKET, B
 export const CAPTURABLE = new Set<number>([BUILD_KINDS.HOUSE, BUILD_KINDS.FARM, BUILD_KINDS.MARKET, BUILD_KINDS.BARRACKS, BUILD_KINDS.PORT, BUILD_KINDS.FISHERY]);
 
 export interface Unit {
+  /** SoA arena 槽位（v1.7.0：= units 数组下标；出生分配，收尸换行随行搬移。UnitShell 实现携带；旧测试桩对象可缺省） */
+  slot?: number;
   id: number;
   race: number;
   civ: number; // civilization index or -1

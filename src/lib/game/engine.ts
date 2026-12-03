@@ -29,7 +29,12 @@ import {
   collectDecision, collectKill, collectUnitDead, collectFleeEnd, collectEnemyGone,
 } from './online/collector';
 import { WB, WBB, WP_WAR, WP_CIV, WP_FAM, WP_ITEM, WP_SCAL, WP_HOT, WP_META, WB_MAX_DYN_TRAITS, FX_MINOR_KINDS } from '../wasm/wbspatial';
-import { makeUnitShell, normalizeUnitShell } from './unit-shell';
+import { makeUnitShell, normalizeUnitShell, unitSnapshot, syncGrudgeOf } from './unit-shell';
+import {
+  snapLxly, UX as USTORE_X, UY as USTORE_Y, UDEAD as USTORE_DEAD, UHURT as USTORE_HURT,
+  ULX as USTORE_LX, ULY as USTORE_LY, UBOATR as USTORE_BOATR, URACE as USTORE_RACE,
+  UFLIP as USTORE_FLIP, UCIV as USTORE_CIV,
+} from '@/lib/wasm/unit-store'; // v1.7.0 SoA：列直读（桶重建/快照/四热循环/敌意谓词）
 import { getCreation, parseCreationTool, addCreation, patchCreation, type SpeciesCreation } from './creations';
 import {
   onlineSnapshot, setOnline, setIntensity, setFrozen, rollback as onlineRollback, resetToOffline,
@@ -440,19 +445,24 @@ export class GameEngine {
     const wet = this.wet;
     const fps = this.footprints;
     let push = 0;
+    // v1.7.0 SoA：门控列直读（死亡/船/位移四列 typed 读——绝大多数单位三读即continue，零 getter 派发）
+    const FX = USTORE_X; const FY = USTORE_Y; const FLX = USTORE_LX; const FLY = USTORE_LY;
+    const FD = USTORE_DEAD; const FB = USTORE_BOATR; const FR = USTORE_RACE; const FF = USTORE_FLIP;
     for (let k = 0; k < this.units.length; k++) {
       const u = this.units[k];
-      if (u.dead || u.boat) continue;
-      const def = RACES[u.race];
+      if (FD[k] !== 0 || FB[k] !== 0) continue;
+      const def = RACES[FR[k]];
       if (def.aquatic || def.flying) continue;
-      const dx = u.x - (u.lx ?? u.x);
-      const dy = u.y - (u.ly ?? u.y);
+      const px = FX[k]; const py = FY[k];
+      const lxv = FLX[k]; const lyv = FLY[k];
+      const dx = px - (lxv === lxv ? lxv : px);
+      const dy = py - (lyv === lyv ? lyv : py);
       if (dx * dx + dy * dy < 0.018) continue; // 本 tick 没有实际位移
-      const i = (u.y | 0) * W + (u.x | 0);
+      const i = (py | 0) * W + (px | 0);
       const t = this.terrain[i];
       const isWet = wet.has(i);
       if (t !== T.SNOW && t !== T.SAND && t !== T.ICE && !isWet) continue;
-      fps.push({ x: u.x, y: u.y, f: u.flip ? 1 : 0, age: 0, t: t === T.ICE ? T.ICE : isWet && t !== T.SNOW && t !== T.SAND ? -1 : t });
+      fps.push({ x: px, y: py, f: FF[k] ? 1 : 0, age: 0, t: t === T.ICE ? T.ICE : isWet && t !== T.SNOW && t !== T.SAND ? -1 : t });
       push++;
     }
     if (push > 0 && fps.length > GameEngine.FP_CAP) fps.splice(0, fps.length - GameEngine.FP_CAP);
@@ -899,7 +909,6 @@ export class GameEngine {
   generate(seed: number, params?: WorldGenParams) {
     this.seed = seed;
     this.rngA = (seed ^ 0x9e3779b9) >>> 0;
-    WBB.touchMeta(); // Stage 3 保险带：新世界 / HMR 热重建时 units 全量重排 —— 强制下 tick 全表重灌（哨兵兜底前的主动防线）
     const gen = generateWorld(seed, params);
     this.terrain = gen.terrain;
     this.variant = gen.variant;
@@ -955,7 +964,6 @@ export class GameEngine {
     this.lastGovEventTick.clear();
     // 进化 / 生态状态重置（亚种基线与历史曲线不跨世界）
     this.speciesBase.clear();
-    WBB.markSpb(); // v1.4 表化：清零收口（空表也必须重灌——否则镜像残留旧世界基线）
     this.speciesHist.clear();
     this.lastEcoPop.clear();
     this.ecoState = 'balanced';
@@ -1033,7 +1041,7 @@ export class GameEngine {
     this.unitById.clear();
     // 深度打磨缓存重置：野生动物计数 / 地缘摩擦 / 宣战节奏阀
     this.wildCount.clear();
-    WBB.markWild(); // v1.4 表化：清零收口（空表也必须重灌——否则镜像残留旧世界计数）
+    WBB.resetArenaTables(this); // v1.7.0 SoA：arena 表初灌窗口重开（下次 packTables 全量重灌）
     this.tension.clear();
     this.lastDeclareAt.clear();
     this.civs = [];
@@ -1228,7 +1236,7 @@ export class GameEngine {
     const n = (this.wildCount.get(race) ?? 0) + d;
     if (n > 0) this.wildCount.set(race, n);
     else this.wildCount.delete(race);
-    WBB.markWild(); // v1.4 表化：JS 侧变异收口——下次 pack2 重灌 wild 表
+    WBB.writeWild(this, race, n > 0 ? n : 0); // v1.7.0 SoA：arena 写透（SET 语义幂等；Map 为 JS 侧缓存，postBatchSync 反向重建）
   }
 
   /** 当前在世野生动物总数（O(物种数) ≈ O(30)：由 wildCount 增量维护） */
@@ -1326,6 +1334,7 @@ export class GameEngine {
       ids.push(killer.id);
       vals.push(v);
     }
+    syncGrudgeOf(w); // v1.7.0 SoA：血仇列写透（JS 数组原地变异的唯一收口面）
   }
 
   /** 目睹死亡广播（击杀结算处单点调用）：半径 6 内同族目击者 —— 恐慌上涌 + 血仇记账（一次遍历双产出）
@@ -1497,7 +1506,7 @@ export class GameEngine {
     const maxHp = Math.round(def.hp * (td?.hpMul ?? 1) * (jd?.hpMul ?? 1) * tH * (gene?.h ?? 1));
     // 【性能 v1.4】shell 定型出生（90 槽全定型，见 makeUnitShell 注释）——
     // 赋值顺序与旧字面量的求值顺序逐字一致（maxAge rng → flip rng → uniqueName rng → breath rng），RNG 流位不变。
-    const u = makeUnitShell();
+    const u = makeUnitShell(this.units.length); // v1.7.0 SoA：slot = 目标下标（访问器直写 arena 行）
     u.id = this.unitSeq++;
     u.race = race;
     u.civ = civ;
@@ -1532,8 +1541,7 @@ export class GameEngine {
       u.speed *= 1.45;
       u.dmg *= 1.2;
     }
-    this.units.push(u);
-    WBB.touchRow(this.units.length - 1); // Stage 3+：新行 meta 列行级增量灌入
+    this.units.push(u); // v1.7.0 SoA：行已由访问器实时写入（allocRow 初始化 + 赋值即达），无重灌
     this.unitById.set(u.id, u);
     if (civ >= 0 && this.civs[civ]) this.civs[civ].pop++;
     if (!def.isCiv && !GameEngine.MIL_RACES.has(race)) this.bumpWild(race, 1); // 野生动物分种族计数（O(1) 预算检查；军用载具不入生态账本）
@@ -1654,7 +1662,6 @@ export class GameEngine {
 
   /** 转职：相对调整属性（保留当前生命百分比语义：按倍率同扩 maxHp 与 hp） */
   setJob(u: Unit, job: number) {
-    WBB.touchMeta(); // Stage 3：job 列 JS 写点收口
     if (!RACES[u.race].isCiv || job < 0 || job >= JOBS.length) return;
     const old = JOBS[u.job ?? 0];
     const nw = JOBS[job];
@@ -1850,7 +1857,6 @@ export class GameEngine {
     if (!civ.alive || u.dead || u.civ !== civ.id || !RACES[u.race].isCiv) return;
     if (u.king && civ.kingId === u.id) return; // 已在位
     u.king = true;
-    WBB.touchMeta(); // job/king 列写点收口
     this.setJob(u, JOB_KEY.king);
     civ.kingId = u.id;
     civ.kingName = u.name;
@@ -2685,7 +2691,7 @@ export class GameEngine {
       this.wildCount.delete(R.WARSHIP);
       this.wildCount.delete(R.CARRIER);
       this.wildCount.delete(R.BOMBER);
-      WBB.markWild(); // v1.4 表化：生态账本清理收口
+      WBB.writeWild(this, R.WARSHIP, 0); WBB.writeWild(this, R.CARRIER, 0); WBB.writeWild(this, R.BOMBER, 0); // v1.7.0 SoA 写透
       this._milWildCleaned = true;
     }
     const air: Unit[] = [];
@@ -3547,8 +3553,14 @@ export class GameEngine {
 
   /** isEnemy 快速通道（updateUnit 桶扫描专用）：野生 vs 野生命中 LUT，其余回退原判定 */
   isEnemyFast(a: Unit, b: Unit): boolean {
-    if (a.civ < 0 && b.civ < 0) {
-      const key = a.race * 65536 + b.race;
+    // v1.7.0 SoA：civ/race 列直读（访问器税最大户——nearestFoe/物理/JS 扫描环共用谓词）
+    const as = a.slot; const bs = b.slot;
+    const ac = as !== undefined ? USTORE_CIV[as] : a.civ;
+    const bc = bs !== undefined ? USTORE_CIV[bs] : b.civ;
+    if (ac < 0 && bc < 0) {
+      const ar = as !== undefined ? USTORE_RACE[as] : a.race;
+      const br = bs !== undefined ? USTORE_RACE[bs] : b.race;
+      const key = ar * 65536 + br;
       const hit = this.enemyLut.get(key);
       if (hit !== undefined) return hit;
       const v = this.isEnemy(a, b);
@@ -3796,7 +3808,6 @@ export class GameEngine {
     for (const u of this.units) {
       if (!u.dead && u.civ === gone.id) u.civ = keep.id;
     }
-    WBB.touchMeta(); // Stage 3：civ 列 JS 写点收口（王国融合的全民改籍）
     const keepArmies = this.armies.filter((x) => x.civ === keep.id).length;
     let mergedArmies = 0;
     for (const ar of [...this.armies]) {
@@ -4035,11 +4046,9 @@ export class GameEngine {
     const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
     this.tickCount++;
     // 渲染插值快照：记录本 tick 起始位置 → 渲染帧在 lx→x 间插值（WorldBox 式丝滑移动）
+    // v1.7.0 SoA：列直拷单趟（ULX[i]=UX[i]——免 n×4 访问器调用）
     const tS = t0;
-    for (const u of this.units) {
-      u.lx = u.x;
-      u.ly = u.y;
-    }
+    snapLxly(this.units.length);
     // 军旗插值快照（Task 48-B3）：行军发生在 civsTick（每 5 tick），帧间以 lax→x 插值补滑
     for (const a of this.armies) {
       a.lax = a.x;
@@ -4183,7 +4192,7 @@ export class GameEngine {
     // —— 深时引擎：群系漂移（每 600 tick：气候期望 vs 现状持续错配才迁移）——
     if (this.tickCount % 600 === 53) this.worldsim.biomeTick();
     // —— v40：Agent 法则结算（每 120 tick：神谕书写的活机制触发器×动作）——
-    if (this.tickCount % 120 === 57) { WBB.touchMeta(); this.agentLaws.tick(); } // Stage 3：神谕法则可能改单位（保守收口）
+    if (this.tickCount % 120 === 57) { this.agentLaws.tick(); } // v1.7.0 SoA：法则改单位即写 arena（漏斗退役）
     this.shake *= 0.88;
     // tick 耗时统计（EMA，开发者面板展示）+ 性能仪表（同口径镜像 simMs；500ms 窗口结算 simUps）
     if (t0) {
@@ -4897,19 +4906,21 @@ export class GameEngine {
     const st = this.bucketStampArr;
     for (let ci = 0; ci < buckets.length; ci++) buckets[ci].length = 0;
     st.fill(cur);
-    // 索引循环 + 局部量（bw/bh/buckets 提出循环，避免逐单位属性链访问；热路径每 tick 全量重排）
+    // v1.7.0 SoA：列直读单趟（UX/UY typed array —— 免逐单位属性链/访问器调用，~3-4× 提速；
+    // 值与 calc_cell 逐位同源 —— 桶内容与内核 counting-sort 网格按构造一致）
     const units = this.units;
+    const n = units.length;
     const bw = this.bw;
     const bh = this.bh;
     const maxY = bh - 1;
     const maxX = bw - 1;
-    for (let i = 0; i < units.length; i++) {
-      const u = units[i];
-      let cx = (u.x / 4) | 0;
-      let cy = (u.y / 4) | 0;
+    const UX = USTORE_X; const UY = USTORE_Y;
+    for (let i = 0; i < n; i++) {
+      let cx = (UX[i] / 4) | 0;
+      let cy = (UY[i] / 4) | 0;
       if (cx > maxX) cx = maxX; else if (cx < 0) cx = 0;
       if (cy > maxY) cy = maxY; else if (cy < 0) cy = 0;
-      buckets[cy * bw + cx].push(u);
+      buckets[cy * bw + cx].push(units[i]);
     }
     // WASM 空间内核镜像打包（Task 45-a：SoA 镜像 + counting-sort 网格；扫描环位精确替代）
     if (WB.active() && !WBB.batchReady) WB.pack(this); // 批内核就绪后由 pack2 全量接管（Stage 1 扫描镜像停更）
@@ -5008,11 +5019,13 @@ export class GameEngine {
     // —— ② 受击击退：本 tick 新受重击（hurt 高 + 击退冷却完）且近旁有敌 → 沿敌向位移 ——
     const units2 = this.units; // 收尸后重取（数组已压缩；新生单位含在内）
     const n2 = units2.length;
+    // v1.7.0 SoA：击退门列直读（UDEAD/UHURT typed 读替代双访问器——全量扫描零 getter 派发）
+    const RD = USTORE_DEAD; const RH = USTORE_HURT;
     for (let i = 0; i < n2; i++) {
       const u = units2[i];
-      if (u.dead) continue;
+      if (RD[i] !== 0) continue;
       if ((u.kbCd ?? 0) > 0) { u.kbCd = (u.kbCd ?? 0) - 1; continue; }
-      if ((u.hurt ?? 0) < 18) continue; // 新重击（近战 20 / 犰砸 24；旧伤衰减到 18 以下不再击）
+      if (RH[i] < 18) continue; // 新重击（近战 20 / 犰砸 24；旧伤衰减到 18 以下不再击）
       const def = RACES[u.race];
       if (!def || def.flying || u.boat || (u.grab ?? 0) > 0 || (u.thrT ?? 0) > 0) continue;
       // 近旁最近的敌对者（桶查 3×3）—— 即攻击向近似（确定性：同状态同结果）
@@ -5059,8 +5072,11 @@ export class GameEngine {
     const buckets = this.buckets;
     const bw = this.bw;
     const bh = this.bh;
-    let cx = (u.x / 4) | 0;
-    let cy = (u.y / 4) | 0;
+    // v1.7.0 SoA：候选位置列直读（UX/UY typed 读替代逐候选访问器）
+    const UX2 = USTORE_X; const UY2 = USTORE_Y; const RD2 = USTORE_DEAD;
+    const ux2 = u.x; const uy2 = u.y;
+    let cx = (ux2 / 4) | 0;
+    let cy = (uy2 / 4) | 0;
     if (cx > bw - 1) cx = bw - 1; else if (cx < 0) cx = 0;
     if (cy > bh - 1) cy = bh - 1; else if (cy < 0) cy = 0;
     let best: Unit | null = null;
@@ -5074,11 +5090,12 @@ export class GameEngine {
         const cell = buckets[yy * bw + xx];
         for (let k = 0; k < cell.length; k++) {
           const o = cell[k];
-          if (o === u || o.dead) continue;
+          const os = o.slot;
+          if (o === u || (os !== undefined && RD2[os] !== 0)) continue;
           // 双向敌意：受击者找「谁在打我」—— 攻击者是把我当猎物/敌人的一方（isEnemy 有向）
           if (!this.isEnemyFast(u, o) && !this.isEnemyFast(o, u)) continue;
-          const dx = o.x - u.x;
-          const dy = o.y - u.y;
+          const dx = UX2[os!] - ux2;
+          const dy = UY2[os!] - uy2;
           const d2 = dx * dx + dy * dy;
           if (d2 < bestD2 && d2 < 6.25) { bestD2 = d2; best = o; } // 限 2.5 tile 内
         }
@@ -5142,7 +5159,7 @@ export class GameEngine {
             WBB.replayActions(this);
             replayAcc += performance.now() - tR0;
             const tW0 = performance.now();
-            WBB.writeback(this);
+            WBB.postBatchSync(this); // v1.7.0 SoA：行数据实时，仅余标量回写
             this.rngA = WBB.getRng();
             const u = this.units[r.slot];
             // —— Task 50：接力前快照爆炸面特征（建筑/文明/家族表长度）—— 接力后按 bail 类型 + 实测爆炸面分级选择重打包截面 ——
@@ -5199,7 +5216,7 @@ export class GameEngine {
         WBB.replayActions(this);
         replayAcc += performance.now() - tR1;
         const tW1 = performance.now();
-        WBB.writeback(this);
+        WBB.postBatchSync(this); // v1.7.0 SoA：行数据实时，仅余标量回写
         this.rngA = WBB.getRng();
         // 【v0.99 A3】软分离内核接管（storm 尾部与 reap 之前 —— 镜像现位 + 槽位与 pack 行严格对齐：
         // 尾部 JS 接力会移动剩余槽位且 reap 会换位数组，那之后回写清单会错位/回退）
@@ -5366,9 +5383,11 @@ export class GameEngine {
   }
 
   unitsReap() {
+    // v1.7.0 SoA：死亡扫描列直读（UDEAD typed 读替代全量 u.dead 访问器——收尸税 -60%）
+    const RD = USTORE_DEAD;
     for (let i = this.units.length - 1; i >= 0; i--) {
+      if (RD[i] === 0) continue;
       const u = this.units[i];
-      if (!u.dead) continue;
       // —— 僵尸病毒（世界法则，旧档缺字段按 true）：瘟疫致死 35% 尸变（复用 zombify 原地转化）——
       if (u.infected && this.laws.zombieVirus !== false && !RACES[u.race].undead && !RACES[u.race].aquatic && !RACES[u.race].flying && this.rng() < 0.35) {
         u.infected = false;
@@ -5388,7 +5407,7 @@ export class GameEngine {
         this.unitById.delete(u.id);
         this.bumpWild(u.race, -1); // 野生动物计数同步（重生 spawn 时会 +1）
         const last = this.units.pop()!;
-        if (i < this.units.length) { this.units[i] = last; WBB.touchRow(i); }
+        if (i < this.units.length) { this.units[i] = last; WBB.moveRow(i, last.slot ?? i); last.slot = i; } // v1.7.0 SoA：arena 行原子搬移
         continue;
       }
       if (u.race === R.PHOENIX) {
@@ -5423,7 +5442,7 @@ export class GameEngine {
             this.unitById.delete(u.id);
             this.bumpWild(u.race, -1); // 母体计数 -1（幼蛇 spawn 各自 +1）
             const last = this.units.pop()!;
-            if (i < this.units.length) { this.units[i] = last; WBB.touchRow(i); }
+            if (i < this.units.length) { this.units[i] = last; WBB.moveRow(i, last.slot ?? i); last.slot = i; } // v1.7.0 SoA：arena 行原子搬移
             continue;
           }
           // 上限满 → 分裂失败，落入常规收尸（传说的尽头：头颅再也长不出来）
@@ -5537,7 +5556,7 @@ export class GameEngine {
       this.unitById.delete(u.id);
       if (!RACES[u.race].isCiv && !GameEngine.MIL_RACES.has(u.race)) this.bumpWild(u.race, -1); // 野生动物计数同步（O(1)；军用载具不入生态账本）
       const last = this.units.pop()!;
-      if (i < this.units.length) { this.units[i] = last; WBB.touchRow(i); } // Stage 3+：移位行行级重灌（末尾 pop 无需）
+      if (i < this.units.length) { this.units[i] = last; WBB.moveRow(i, last.slot ?? i); last.slot = i; } // v1.7.0 SoA：arena 行原子搬移 // Stage 3+：移位行行级重灌（末尾 pop 无需）
     }
   }
 
@@ -5614,6 +5633,7 @@ export class GameEngine {
         } else alive = true;
       }
       if (!alive) { u.gIds = undefined; u.gVal = undefined; }
+      syncGrudgeOf(u); // v1.7.0 SoA：血仇列写透
     }
     {
       // 平方距离替代 Math.hypot（纯阈值比较，避免热点三角函数与中间精度开销）
@@ -5945,7 +5965,6 @@ export class GameEngine {
               enemy.dead = true;
               WB.syncDead(enemy); // WASM 镜像：后续扫描即刻跳过亡者
               enemy.boat = 0;
-              WBB.touchMeta(); // v1.3.2 收口：沉船 boat 列直写（卫生性——亡者行波及面小但零成本）
               this.fx('explosion', enemy.x, enemy.y, 16, { r: 1.6 });
               this.fx('wreck', enemy.x, enemy.y, 380, { src: enemy.civ }); // 沉船残骸（拖入深渊的视觉余韵）
               this.addEvent('shipwreck', `「${enemy.name}」的航船被克拉肯拖入了深渊`, { x: enemy.x, y: enemy.y });
@@ -6080,6 +6099,7 @@ export class GameEngine {
                   u.gIds.splice(rgi, 1);
                   u.gVal?.splice(rgi, 1);
                   if (!u.gIds.length) { u.gIds = undefined; u.gVal = undefined; }
+                  syncGrudgeOf(u); // v1.7.0 SoA：血仇列写透
                   if (this.rng() < 0.12) this.addEvent('revenge', `「${u.name}」手刃仇敌「${enemy.name}」，血仇得报`, { x: u.x, y: u.y });
                 }
               }
@@ -6286,7 +6306,6 @@ export class GameEngine {
         const mi = pc && pc.alive ? this.marketIdx.get(u.caravan!) : undefined;
         if (mi == null) {
           u.caravan = 0; // 伙伴亡国/市场尽毁 → 就地转为行商
-          WBB.touchMeta(); // Task 50：caravan 列 JS 写点收口（bail 轻重打包依赖漏斗，防镜像漂移）
         } else {
           u.tx = (mi % W) + 0.5;
           u.ty = ((mi / W) | 0) + 0.5;
@@ -6487,7 +6506,6 @@ export class GameEngine {
     }
   }
   zombify(u: Unit) {
-    WBB.touchMeta(); // Stage 3：race/装备等 meta 列 JS 写点收口
     // 国王尸变：王位等同驾崩（纪事+稳定度+继承）
     if (u.king && u.civ >= 0) this.onKingDeath(u);
     if (u.civ >= 0 && this.civs[u.civ]) this.civs[u.civ].pop--;
@@ -6974,7 +6992,6 @@ export class GameEngine {
   // ---------------- 国际贸易（深度打磨：市场驱动的商队网络） ----------------
   /** 每年一次：和平且拥有市场的文明向伙伴派出实体商队（交战国停摆） */
   tradeTick() {
-    WBB.touchMeta(); // Stage 3：商队 spawn 后 caravan/maxAge 赋值收口
     // —— 商路随护：己方军舰在海上商船 14 格内则周期重瞄随行（护航舰闻商而动）——
     //    与护航拦截（navalWarfare 私掠分支）首尾相接成完整防线：随行 → 私掠舰近身 → 转攻护航舰 → 商船趁隙突围
     //    纯瞬态重瞄（tx/ty 不入档零兼容风险）；溃退/接战中舰队不打断——护航不误征战；
@@ -7071,7 +7088,6 @@ export class GameEngine {
   /** 商队/商船抵达伙伴市场：双方入账 + 偶发知识流通 + 外交升温 + 种族亲善；行商转为客居商人
    *  sea=true 商船抵港（海上货值更厚——远洋贸易的风险溢价） */
   caravanArrive(u: Unit, sea = false) {
-    WBB.touchMeta(); // Stage 3：caravan/job 列 JS 写点收口
     const home = u.civ >= 0 ? this.civs[u.civ] : null;
     const partner = this.civs[u.caravan!];
     // —— 联盟互连：盟内商路免税互市，收益 ×1.25 ——
@@ -7100,7 +7116,6 @@ export class GameEngine {
     }
     u.caravan = 0;
     u.job = 5;
-    WBB.touchMeta(); // v1.3 收口补漏：行商转客居直写 job 列（哨兵曾在长途贸易世界报此漂移）
   }
 
   /** 该国首座港口的 tile（无港口返回 null——海上贸易的门槛：建港才有跨洋商路） */
@@ -7125,7 +7140,6 @@ export class GameEngine {
     if (this.units.length >= MAX_UNITS) return false;
     const u = this.spawnUnit(civ.race, (srcPort % W) + 0.5, ((srcPort / W) | 0) + 0.5, { civ: civ.id, silent: true, job: 5 });
     if (!u) return false;
-    WBB.touchMeta(); // Stage 3：新船入 boat/caravan 列收口
     u.boat = 1;
     u.boatTTL = 1000 + Math.floor(this.rng() * 400) + Math.floor(route.length * 0.9); // 航海寿命：基数 + 按航程余量；超时寻岸/海难兜底
     u.caravan = partner.id;
@@ -7547,7 +7561,6 @@ export class GameEngine {
         const s = this.nearestStandable(x + (this.rng() * 6 | 0) - 3, y + (this.rng() * 6 | 0) - 3);
         u.x = s.x + 0.5; u.y = s.y + 0.5; u.lx = u.x; u.ly = u.y;
         u.boat = 0; u.boatTTL = 0;
-        WBB.touchMeta(); // v1.3.2 收口：填海推离 boat 列直写（神力路径零频次——卫生性）
       }
     }
     this.setTerrain(j, T.SAND);
@@ -8045,7 +8058,6 @@ export class GameEngine {
         }
       }
       u[field] = it.kind as ItemKind;
-      WBB.touchMeta(); // Task 50：gear/dmg/maxHp/speed meta 写点收口（拾取换装 —— bail 轻重打包依赖）
       if (def.dmg) u.dmg += def.dmg;
       if (def.hp) { u.maxHp += def.hp; u.hp = Math.min(u.maxHp, u.hp + def.hp); }
       if (def.speedMul) u.speed *= def.speedMul;
@@ -8308,7 +8320,6 @@ export class GameEngine {
   // ---------------- 船只跨海殖民 ----------------
   /** 繁荣的文明周期性派出殖民船驶向无主之地（人口≥10、房屋≥2、冷却已过） */
   tryLaunchColonyShip(civ: Civ): boolean {
-    WBB.touchMeta(); // Stage 3：殖民船 boat 列收口
     // 无论成败先进入冷却，避免每 5 tick 重扫（600-1200 tick ≈ 15-30 年；航海科技缩短间隔）
     // —— 时代深化：港口阶位加速（石砌港 -15% / 蒸汽港 -30%）+ 大灯塔竣工 -40%（航海文明的殖民脉搏）——
     const portCnt = this.civBuildCounts.get(civ.id)?.[BUILD_KINDS.PORT] ?? 0;
@@ -8532,7 +8543,6 @@ export class GameEngine {
     if (Math.hypot(u.tx - u.x, u.ty - u.y) < 2.5 && (!onLeg || docking)) {
       const dock = this.findLandNear(u.x, u.y, 2);
       if (dock) {
-        WBB.touchMeta(); // Stage 3：下船 boat 列收口
         u.boat = 0;
         u.boatTTL = 0;
         u.wps = undefined;
@@ -8545,7 +8555,6 @@ export class GameEngine {
         if (docking) {
           u.caravan = 0;
           u.job = 5;
-          WBB.touchMeta(); // v1.3 收口补漏：靠岸转客居直写 job 列
           this.fx('spawn', u.x, u.y, 20);
         } else {
           this.caravanArrive(u, true); // 抵港卸货：入账+外交升温+行商转客居（海上货值更厚）
@@ -8579,7 +8588,6 @@ export class GameEngine {
       }
     }
     if (best == null) return false;
-    WBB.touchMeta(); // Stage 3：下船 boat 列收口（Task 50：仅成功路径 —— 靠岸失败不再触发全表 meta 重灌）
     const lx = this.tileX(best) + 0.5;
     const ly = this.tileY(best) + 0.5;
     const wasColonist = bestScore === 3;
@@ -8684,7 +8692,6 @@ export class GameEngine {
     if (fleet >= 3) {
       this.addEvent('war', `「${this.civs[u.civ]?.name ?? ''}」的一支舰队（${fleet} 艘战船）跨海远征`, { colorHex: this.civs[u.civ]?.colorHex, x: u.x, y: u.y });
     }
-    WBB.touchMeta(); // Stage 3：战争登船 boat 列收口（【v0.99 C】仅实际登船时 —— 编队 ≤4 行的 boat 列变化）
     return true;
   }
 
@@ -9248,7 +9255,6 @@ export class GameEngine {
 
   /** 组建军团：从王都周边集结战士/弓手成方阵（需处于战争状态） */
   tryFormArmy(civ: Civ, targetCiv?: number): Army | null {
-    WBB.touchMeta(); // Stage 3：军团编入 army 列收口
     if (!civ.alive || civ.pop < 10) return null;
     if (this.tickCount < (civ.armyCd ?? 0)) return null;
     const armyCap = Math.max(1, Math.round(((this.activeDirective(civ.id, 'legion') ? Math.max(3, this.activeDirective(civ.id, 'legion')!.param) : 2) + this.techModsOf(civ.id).armyMax + (this.govOf(civ.id) === 4 ? 1 : 0)) * (0.75 + (RACES[civ.race]?.aggr ?? 0.5) * 0.5)));
@@ -9602,7 +9608,6 @@ export class GameEngine {
   }
 
   armyMarch(a: Army, civ: Civ) {
-    WBB.touchMeta(); // Stage 3：行军涉水登船 boat 列收口
     // —— 林间伏击：行军于森林的军团进入潜伏（接战首击士气加成）——
     const hereTile = this.terrain[idx(Math.floor(a.x), Math.floor(a.y))];
     a.ambush = hereTile === T.FOREST;
@@ -9737,19 +9742,18 @@ export class GameEngine {
       u.tx = fx; u.ty = fy;
       if (a.naval) {
         const inWater = isWater(this.terrain[idx(Math.floor(u.x), Math.floor(u.y))]);
-        if (!u.boat && inWater) { u.boat = 1; u.boatTTL = 1600; WBB.touchMeta(); }
+        if (!u.boat && inWater) { u.boat = 1; u.boatTTL = 1600; }
         if (u.boat) {
           u.boatTTL = Math.max(u.boatTTL ?? 0, 200); // 舰队补给：不海难
           // 落后的旱鸭子跳上旗舰（距旗 < 3 直接登船）
           if (!inWater && Math.hypot(u.x - a.x, u.y - a.y) < 3) {
             const w = this.findWaterNear(a.x, a.y, 3);
-            if (w) { u.boat = 1; u.boatTTL = 1600; u.x = w.x; u.y = w.y; u.lx = w.x; u.ly = w.y; WBB.touchMeta(); }
+            if (w) { u.boat = 1; u.boatTTL = 1600; u.x = w.x; u.y = w.y; u.lx = w.x; u.ly = w.y; }
           }
         }
       } else if (u.boat && Math.hypot(u.x - a.x, u.y - a.y) < 4) {
         // 已转陆路但仍有成员漂着 → 靠岸归队
         u.boat = 0; u.boatTTL = 0;
-        WBB.touchMeta();
         const s = this.nearestStandable(Math.floor(u.x), Math.floor(u.y));
         u.x = s.x; u.y = s.y; u.lx = s.x; u.ly = s.y;
       }
@@ -10136,7 +10140,6 @@ export class GameEngine {
 
   /** 舰队渡海：军旗与成员转航海模式 */
   armyEmbark(a: Army) {
-    WBB.touchMeta(); // Stage 3：舰队登船 boat 列收口
     a.naval = true;
     const w = this.findWaterNear(a.x, a.y, 3);
     if (w) { a.x = w.x; a.y = w.y; }
@@ -10162,7 +10165,6 @@ export class GameEngine {
 
   /** 舰队登陆：全员弃船上岸 */
   armyDisembark(a: Army) {
-    WBB.touchMeta(); // v1.3.2 哨兵漂移收口：全员 boat=0 直写 meta 列（旧版未收口——登陆潮后镜像长期残留 boat=1）
     // 弃船点先留一具空壳残骸（无主无旗：被丢弃的登陆舰在海面上渐渐沉没）
     if (isWater(this.terrain[idx(Math.floor(a.x), Math.floor(a.y))])) {
       this.fx('wreck', a.x, a.y, 340, { src: a.civ });
@@ -10400,7 +10402,6 @@ export class GameEngine {
 
   /** 解散军团（quiet = 残部/国灭静默解散；false = 归营总结纪事） */
   disbandArmy(a: Army, quiet: boolean) {
-    WBB.touchMeta(); // Stage 3：解散 army/boat 列收口
     const civ = this.civs[a.civ];
     for (const id of a.members) {
       const u = this.unitById.get(id);
@@ -11545,7 +11546,6 @@ export class GameEngine {
   }
 
   warTick() {
-    WBB.touchMeta(); // Stage 3：战争体系写 army 等 meta 列收口（保守）
     for (const key of this.met) {
       const v = this.rel.get(key) ?? 0;
       if (v < -20) {
@@ -12120,7 +12120,6 @@ export class GameEngine {
 
   /** 大战主循环（每 30 tick）：终局判定 → 停战到期重启 → 战端重燃 → 现代武器部署 */
   worldWarTick() {
-    WBB.touchMeta(); // Stage 3：终局战争写 meta 列收口（保守）
     const ww = this.worldWar;
     // —— 自然引燃（Task 34 去虚务实）：火器时代以后，多国长期混战有概率失控升级为世界大战 ——
     //    核弹/轰炸机/轨道炮不再只活在开发者面板：文明自己会走到这一步（连年混战 + 军备竞赛）
@@ -14826,7 +14825,6 @@ export class GameEngine {
 
   /** 唤雨术：甘霖云浇灭火焰、洗净辐射、复苏焦土（游荡云系，与天灾对称的善意力量） */
   rainCloud(x: number, y: number, r: number, ttl = 200) {
-    WBB.touchMeta(); // Stage 3：雨云 bless/curse 列收口
     const rr = Math.max(4, Math.min(14, r));
     const count = this.effects.filter((e) => e.kind === 'rainstorm').length;
     if (count >= 6) return; // 上限防刷屏
@@ -15275,10 +15273,9 @@ export class GameEngine {
     }
     // v1.3.2 哨兵漂移收口（斑马漂移根因）：种化批量改写 race + recomputeStats 的
     // maxHp/dmg/speed 均为 meta 列 —— 未收口时镜像长期滞留旧值（全量写回时代甚至静默回滚种化）
-    WBB.touchMeta();
     // —— 独立基因池（新物种基线 = 母种漂移均值，代数清零重新棘轮） ——
     this.speciesBase.set(id, { gene: { ...avg }, gen: 0 });
-    WBB.markSpb(); // v1.4 表化：种化登记——新物种基线入镜
+    WBB.writeSpb(this, id, avg); // v1.7.0 SoA 写透
     this.lastEcoPop.set(id, converted);
     const hist = this.speciesHist.get(race) ?? [];
     this.speciesHist.set(id, hist.slice(-8).map(() => 0));
@@ -15418,7 +15415,6 @@ export class GameEngine {
       }
     };
     for (const u of this.units) tryConvert(u);
-    WBB.touchMeta(); // Stage 3：race 列 JS 写点收口（Task 50 漏斗惯例——bail 轻重打包依赖）
     // —— 独立基因池：双亲种群均值的再融合（杂交重组的遗传学直觉）——
     const fusedGene: Gene = {
       s: Math.max(0.5, Math.min(2, (sa.avg.s + sb.avg.s) / 2 * 1.04)),
@@ -15427,7 +15423,7 @@ export class GameEngine {
       r: Math.max(0.5, Math.min(2, (sa.avg.r + sb.avg.r) / 2 * 1.04)),
     };
     this.speciesBase.set(id, { gene: fusedGene, gen: 0 });
-    WBB.markSpb(); // v1.4 表化：融合种登记
+    WBB.writeSpb(this, id, fusedGene); // v1.7.0 SoA 写透
     this.lastEcoPop.set(id, converted);
     const hist = this.speciesHist.get(a) ?? [];
     this.speciesHist.set(id, hist.slice(-8).map(() => 0));
@@ -15577,7 +15573,7 @@ export class GameEngine {
     this.dynRaces.set(id, { parent: anchor, bornYear: Math.floor(this.yearF), eco: wild ? eco : undefined, cap: wild ? cap : undefined });
     noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
     this.speciesBase.set(id, { gene: { s: 1, d: 1, h: 1, r: 1 }, gen: 0 });
-    WBB.markSpb(); // v1.4 表化：新种族默认基线登记
+    WBB.writeSpb(this, id, { s: 1, d: 1, h: 1, r: 1 }); // v1.7.0 SoA 写透
     this.lastEcoPop.set(id, 0);
     this.speciesHist.set(id, [0]);
     if (!wild) CIV_RACES.push(id);
@@ -15593,7 +15589,6 @@ export class GameEngine {
       if (this.placeRace(id, sx, sy, k > 0)) spawned++;
     }
     this.lastEcoPop.set(id, spawned);
-    WBB.touchMeta(); // 新种族首代 spawn 收口（保守：isCiv 单位可能已自动建国）
     // —— 图谱 + 纪事（parent = null：与预设物种同级的新根源）——
     const node: EvoNode = {
       id: this.evoSeq++, kind: 'species', name, parent: null, year: Math.floor(this.yearF), colorHex: tint,
@@ -15665,7 +15660,7 @@ export class GameEngine {
     this.dynRaces.set(id, { parent: anchor, bornYear: Math.floor(this.yearF), uid: entry.uid, eco, cap: entry.wild ? entry.cap : undefined });
     noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
     this.speciesBase.set(id, { gene: { s: 1, d: 1, h: 1, r: 1 }, gen: 0 });
-    WBB.markSpb(); // v1.4 表化：新种族默认基线登记
+    WBB.writeSpb(this, id, { s: 1, d: 1, h: 1, r: 1 }); // v1.7.0 SoA 写透
     this.lastEcoPop.set(id, 0);
     this.speciesHist.set(id, [0]);
     if (!entry.wild && !CIV_RACES.includes(id)) CIV_RACES.push(id);
@@ -15694,7 +15689,6 @@ export class GameEngine {
       if (this.placeRace(id, px, py, k > 0)) spawned++;
     }
     if (spawned > 0) {
-      WBB.touchMeta(); // 新种族首代收口
       this.toast(`图鉴造物「${entry.name}」降临 ×${spawned}`, 'good');
     }
     // H 巡检注记：spawned=0 时无需兜底 toast——循环 k=0 恒以 quiet=false 调 placeRace，首只失败必已弹出具体原因（落点类或预算帽类），此处再弹即双重提示
@@ -15802,7 +15796,6 @@ export class GameEngine {
           u.speed = d.speed;
           u.maxAge = d.maxAge;
         }
-        WBB.touchMeta(); // 单位属性列重灌
       }
     }
     this.toast(`「${d.name}」形态已改写`, 'good', true); // 神力编辑回执：不惊动岁月沙漏
@@ -15876,7 +15869,6 @@ export class GameEngine {
       u.speed = orig.speed;
       u.maxAge = orig.maxAge;
     }
-    WBB.touchMeta();
     this.toast(`「${orig.name}」已恢复出厂形态`, 'good', true);
     return RACES[raceId];
   }
@@ -15967,7 +15959,7 @@ export class GameEngine {
         const sub = this.subspeciesName(race, maxDim, maxDrift > 0);
         base.sub = sub;
         this.speciesBase.set(race, base);
-        WBB.markSpb(); // v1.4 表化：亚种基线更新
+        WBB.writeSpb(this, race, base.gene); // v1.7.0 SoA 写透
         const pct = Math.round(maxDrift * 100);
         const dir = maxDrift > 0 ? '强化' : '退化';
         const evo = `${RACES[race].name}演化出新亚种——「${sub}」（第 ${base.gen} 代：${DIM_NAME[maxDim]}${dir} ${Math.abs(pct)}%）`;
@@ -15976,7 +15968,7 @@ export class GameEngine {
         this.speciate(race, base, avg, n);
       } else if (beh !== base.beh) {
         this.speciesBase.set(race, base);
-        WBB.markSpb(); // v1.4 表化：行为列更新
+        WBB.writeSpb(this, race, base.gene); // v1.7.0 SoA 写透
       }
     }
     // —— v3：文明种族进化（人类/精灵/…及其动态亚种全量接入：棘轮 + 王国种族分化种化） ——
@@ -16006,7 +15998,7 @@ export class GameEngine {
         }
         base.gen++;
         this.speciesBase.set(race, base);
-        WBB.markSpb(); // v1.4 表化：代数棘轮
+        WBB.writeSpb(this, race, base.gene); // v1.7.0 SoA 写透
         const pct = Math.round(maxDrift * 100);
         const dir = maxDrift > 0 ? '强化' : '退化';
         this.addEvent('evolve', `${def.name}全族演化——${DIM_NAME[maxDim]}${dir} ${Math.abs(pct)}%（第 ${base.gen} 代族脉，性状已写入血脉）`, { colorHex: '#6fd66f' });
@@ -16112,7 +16104,6 @@ export class GameEngine {
 
   /** 成就评估（每 600 tick）：条件达成 → 解锁 + 纪事播报；未解锁 → 进度缓存 */
   achievementsTick() {
-    WBB.touchMeta(); // Stage 3：成就奖励可能发装备/特质（保守）
     // 进度缓存（未解锁的进度型成就，面板进度条实时展示）
     const prog: Record<string, number> = {};
     for (const a of ACHIEVEMENTS) {
@@ -16270,7 +16261,6 @@ export class GameEngine {
 
   /** 军备工坊（每 240 tick）：国库出钱，按军备等级自动武装无武器国民（可视武器+战力绑定） */
   armoryTick() {
-    WBB.touchMeta(); // Stage 3：军备工坊写 gear×7 列收口
     const WEAPON_BY_TIER = ['wood_club', 'sword1', 'sword2', 'sword3', 'musket', 'rifle', 'laser_rifle'] as const;
     const ARMOR_BY_TIER = ['', 'armor1', 'armor1', 'armor2', 'armor2', 'iron_plate', 'energy_shield'] as const;
     for (const civ of this.civs) {
@@ -16844,8 +16834,12 @@ export class GameEngine {
       }
       return list;
     };
-    for (const u of this.units) {
-      if (u.dead) continue;
+    // v1.7.0 SoA：主过滤列直读（UDEAD typed 读替代全量 dead 访问器；水生 Minority 走原路径）
+    const BAD = USTORE_DEAD;
+    const unitsA = this.units;
+    for (let ai = 0; ai < unitsA.length; ai++) {
+      const u = unitsA[ai];
+      if (BAD[ai] !== 0) continue;
       if ((this.ufl(u) & 1) === 0) continue;
       const ti = idx(Math.floor(u.x), Math.floor(u.y));
       if (isWater(this.terrain[ti])) {
@@ -19065,7 +19059,7 @@ export class GameEngine {
     if (!u) return null;
     const jobDef = u.job != null ? JOBS[u.job] : null;
     return {
-      ...u,
+      ...unitSnapshot(u) as unknown as Unit, // v1.7.0 SoA：访问器字段不在 own keys —— 显式快照（{...u} 会漏）
       raceName: RACES[u.race].name,
       civName: u.civ >= 0 && this.civs[u.civ] ? this.civs[u.civ].name : null,
       civColor: u.civ >= 0 && this.civs[u.civ] ? this.civs[u.civ].colorHex : null,
@@ -19725,7 +19719,6 @@ export class GameEngine {
 
   /** 开发者：给单位全套神装 */
   devEquipUnit(id: number): boolean {
-    WBB.touchMeta(); // Stage 3：神装/特质写入收口
     const u = this.unitById.get(id);
     if (!u || u.dead) return false;
     this.devEquip(u);
@@ -19984,7 +19977,6 @@ export class GameEngine {
   /** 读档：恢复世界状态并全量重绘。数据损坏时抛错（由调用方捕获后 toast 提示）
    *  兼容 v1（base64 平铺）与 v2（RLE 压缩）两种格式 */
   applySave(data: SaveData): void {
-    WBB.touchMeta(); // Stage 3：读档后全部行重建
     const version = data.v;
     if (version !== 1 && version !== 2) throw new Error(`不支持的存档版本: ${version}`);
     if (!Array.isArray(data.units) || !Array.isArray(data.civs) || !Array.isArray(data.buildings)) {
@@ -20101,12 +20093,17 @@ export class GameEngine {
     // 恢复实体列表与索引（v2 列式 u 优先，回退 v1 units；boat/colonizeCd 为可选字段补默认值）
     const savedUnits = data.v === 2 && Array.isArray(data.u) && data.u.length > 1 ? rowsToUnits(data.u) : data.units;
     if (!Array.isArray(savedUnits) || savedUnits.some((u) => typeof u.id !== 'number' || typeof u.race !== 'number')) throw new Error('存档单位数据损坏');
-    this.units = savedUnits.map((u) => normalizeUnitShell(u)); // 【性能 v1.4】shell 定型归一（未知字段剔除 + boat/boatTTL 补 0 语义保持）
+    this.units = savedUnits.map((u, i) => normalizeUnitShell(u, i)); // v1.7.0 SoA：slot = 数组下标（访问器直写 arena 行）
     // 存档兼容护栏：丢弃未知种族单位（跨版本枚举变更 / 动态种化失联 —— 否则 RACES[id] 越界崩溃）
     const unknownRace = this.units.filter((u) => !RACES[u.race]);
     if (unknownRace.length > 0) {
       console.warn(`[applySave] 丢弃 ${unknownRace.length} 个未知种族单位（id: ${[...new Set(unknownRace.map((u) => u.race))].join(',')}）—— 存档来自不同版本的种族枚举`);
       this.units = this.units.filter((u) => !!RACES[u.race]);
+      // v1.7.0 SoA：过滤收缩数组 → 槽位重排（arena 行随行搬移，units[i].slot === i 不变量恢复）
+      for (let i = 0; i < this.units.length; i++) {
+        const u = this.units[i];
+        if (u.slot !== i) { WBB.moveRow(i, u.slot!); u.slot = i; }
+      }
     }
     // 旧档迁移：trk 饰品槽 → bts/rng；job 缺省 0（平民）
     for (const u of this.units) this.migrateLegacyGear(u);
@@ -20114,7 +20111,7 @@ export class GameEngine {
     for (const u of this.units) this.unitById.set(u.id, u);
     // 野生动物分种族计数重建（增量维护的缓存：读档后一次性全量重算）
     this.wildCount.clear();
-    WBB.markWild(); // v1.4 表化：清零收口（零野生动物的档也必须重灌——否则镜像残留旧计数）
+    WBB.resetArenaTables(this); // v1.7.0 SoA：读档后 arena 表全量重灌
     for (const u of this.units) if (!u.dead && !RACES[u.race].isCiv) this.bumpWild(u.race, 1);
     this.civs = data.civs.map((c) => ({
       ...c,
@@ -20207,7 +20204,6 @@ export class GameEngine {
     this.dirSeq = data.dirSeq ?? (this.directives.reduce((m, d) => Math.max(m, d.id), 0) + 1);
     // 物种进化棘轮基线恢复（旧档缺省 → 空 Map，全 1.0 基线自然回填；第 7 列亚种名/第 8 列涌现特质兼容缺省）
     this.speciesBase.clear();
-    WBB.markSpb(); // v1.4 表化：清零收口（旧档无 speciesBase 段也必须重灌——否则镜像残留）
     for (const row of data.speciesBase ?? []) {
       if (!Array.isArray(row) || row.length < 6) continue;
       this.speciesBase.set(row[0] | 0, {
