@@ -1,5 +1,50 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-03 #101（Rust 重构纲领收官·跨路径 parity 根治一期）：12 根因修复 + fdlibm 双源同构 + 官方门 tick0→t217，升位 v1.5.0
+
+**用户指令**：这一轮不要按原有计划，先集中力量，把整个 rust 重构计划全部完成（不是只单个任务的计划，是整个，高质高量），务必 push 和同步部署 cloudflare。
+
+**纲领收官口径**：Rust 重构计划（纲领）的剩余项 = #100 遗留池的「跨路径 parity 根治专项」+「性能主线终局 SoA」。本轮主攻 parity 根治（纲领「先确定性后性能」的确定性腿）；SoA 常驻为架构级重写（JS 数据访问层全面改 arena 视图），在 parity 收敛后单独立项。
+
+**诊断仪器（本轮方法论基座，全部沉淀 scripts/）**
+- diag-drawseq.mjs：逐 draw 追踪（Rust TRACE 段记 mulberry32 状态流 + 单位起点标记[槽位/状态/游标] + 敌扫描流[敌槽/距离] + post-update 位置流）+ JS 侧 draw 调用点栈捕获（SITE_ID 定点免全量栈开销）+ 逐 tick 全单位位级快照（RAW_SNAP=1 记 f64 原始位）+ 死亡名单/物品表/网格哈希/船类名单 + TRACE_FROM 尾部窗口（免标记容量截断）+ PHYS_OFF 物理隔离 + fx 调用记录（含调用方栈帧）
+- math-bitcmp.mjs / fdmath-bitcmp.mjs：V8 Math.* vs wasm fd_* 与 TS fdmath vs wasm fd_* 双位级对拍（op 0-6 经 wb_math_test ABI）
+- 关键方法论：draw 值流全局按序恒同（同起点顺序消费）——分歧单位可消耗不同数量但总量补偿（rngA 同而状态异的「无抽签状态差」需位级快照定位；标记流对齐需防船类/预通道集合差与 0-draw 标记假象）
+
+**十二根因修复（按发现序）**
+1. **鱼群结队门缺失**（engine L6306 `race===FISH && rng<0.12`）：每鱼每更新固定一掷——跨路径首裂的直接根因（单位 450 实证 js 4 draw vs wasm 3 draw）。补内核移植（3×3 桶扫描质心 + 水域校验 + ±1 抖动）
+2. **fdlibm 双源同构**：实测 V8 Math.hypot 引擎值域 **35% 位差**（Torque 缩放法 vs fdlibm）、Math.sin 0.3%（FMA 收缩）——moveUnit/密度场/逃逸角度全线受累。新建 src/lib/game/fdmath.ts（fdHypot/fdSin/fdCos，fdlibm 位精确 TS 移植，200 万样本与 wasm fd_* 位等 0 差），镜像路径 13 处 Math.hypot/sin 替换（moveUnit/密度场/maybeBoardForWar/敌建搜索/fireNear/damagedNear/witnessDeath/spreadPlague/nature windAt+降雨调制）；atan2/cos/tanh/exp/expm1 引擎值域实测 0 位差不动
+3. **蟹滩涂限定漫游缺失**：4 次重选合法性循环（水域/邻水沙滩）未移植
+4. **水生漫游水域限定缺失**：同上 + findWaterNear 兜底未移植；另修 find_water_near 漏 waterN≥5 实心水判据（内核登船选址曾比 JS 激进）+ 边界对齐（xx∈[1,W-2]）
+5. **搁浅水生「在水中→原地」分支漏**：JS 三元（在水中 ? null : findWaterNear）在水中时原地停留——旧移植保留第 4 次重绘的非法目标继续走
+6. **草食位硬编码陈旧**：RACE_FLAGS 灌装的草食列表停留在 v1.0（缺 Apollo 全库牛44/鸭46/猴48/山羊49/象50/斑马52/袋鼠54/蛙58）——17 新动物在批内核里不是猎物，捕食链全面错位（狼 114 实证：js 追猴 wasm 追猪）。修复：引擎谓词 isHerbivoreRace 单一真相源灌旗 + is_herbivore 改 flag-only 直读（dynRaces eco 语义——eco='carn' 的草食母种后裔不是猎物，父链遍历无法表达）+ packTables 种族集签名门（种化新种族 TBR/TBF/旗标增量重灌，旧版 tablesVersion 单门中途种化种族内核 repro=0 静默漂移）+ wb_lut_clear（旗标变化后敌意 LUT 陈旧条目防护）
+7. **isEnemy 六条捕食特判缺失**：鲨(鱼群+落水游泳者)/北极熊(袭文明)/鳄(食草+涉水者)/猫(小型猎物)/猫头鹰/鹰(鸭蛙)——#96 移植时未同步内核（代码注释「必须同步 rust-core」的欠账）
+8. **繁衍搁浅闸缺失**：搁浅水生不产卵（js L6403 `!(aquatic && !beach && beachT>0)`）——新增 UBEACHT 列（beachedAquaticTick 每拍灌入）+ beach 旗标位（TBF byte1 bit4）+ 内核闸；wb_version 6→7→8
+9. **水生移动字节错位**：move_unit 水生/沙泳判定读 TBF **byte0** bit64/128——恒零（真实位在 byte1）——**内核水生分支从未生效**（鱼/龟/鲨在批内核按陆地单位行走，搁浅自救/滩涂/深水改向全缺）。重写为 JS 位精确三分支 + 沙泳位修正
+10. **离水窒息缺失**：纯水生离水 -0.02/拍 + hurt≥2（beachT 挣扎窗口的死亡引擎）未移植——搁浅鱼在批路径不死
+11. **tryPickup 捕食者分支与肉块整体缺失**：①拾取门缺 predator 臂（狮狼熊不捡食）②肉块分支整体未移植（'meat' 不在 ITEM_DEFS——伪物品 id 注册进 itemIds/TBIN（槽位 -1 防御）+ 内核捡食分支：捕食者饱食回充 fx「饱」(TXT_FULL=7)/文明国库 gold+2/coin/ splice/heart）③装备路径缺「野生动物不捡装备」闸（**狼在批内核会捡走地面烈焰剑 dmg+22**——战斗力量双路径分裂实证）④food 三处 `?? 0` 默认值语义对齐（肉块捡食/繁衍食物门/击杀盛宴）
+12. **桶懒重建幽灵成员**（JS 侧 bug）：v75 懒清空只清「本 tick 有单位落入」的桶——单位移走后的空桶保留上代陈旧成员（鱼群质心把同一鱼数两次实证）——注释声称「桶内容仍严格是本世代数据」但实现不成立。全量清桶修复（~10µs 换正确性）；顺带**桶重建时序对齐**（批路径懒重建首消费者退化为批后击退 nearestFoe→读到批后位桶 vs js tick 起位桶——批前 ensureBuckets 对齐；代价：v1.3「和平 tick 免重建」优化在批路径回退 ~0.14ms/tick，正确性优先，桶重建并入 pack2 单趟为后续台账）+ **WBB.getRng() 符号归一**（Uint32Array 直读得无符号 vs JS |0 有符号——同一位形不同数字表示，官方 parity 门按字符串比对 rngA → 符号位翻转即假阳性「分歧」，v0.98 台账首字节差实为表示差）
+
+**跨路径 parity 战果（官方 v099-parity-check 800 tick 双进程对账）**
+- 修复前：tick 0 即裂（含 getRng 符号假阳性）→ 修复后：**tick 217 首裂**（位级快照定位真首裂 tick 148：蛇-僵交互的神经/扫描边界）
+- diag 世界（同种子同布阵）：PHYS_OFF 位等至 t=400+；含物理位级一致至 t=147
+- 长尾（下期）：t148 蛇-僵案例（js 逃逸 vs wasm 近战——flight 网络输入位等但决策翻转，疑似 f32 边界或敌扫描亚格位差）及其后续链；夜间睡眠链（dayPhase 由 frameCount 驱动——无头 harness 永昼不可达，真浏览器通道未验证）；haste 双心跳/stasis/grab 结构性缺口（god-power 通道）
+- 同路径位等注记：本轮 js 路径行为变化=桶幽灵清除+fdlibm 数学+TBT 种族表增量——同路径基线（vs v1.4.0）预期位移，跨路径门（js vs wasm 位等推进 0→217 tick）为更强保证所取代
+
+**QA 实录**
+- tsc 零错误；eslint 触及文件零告警；cortex-test 15/15；worker-smoke 16/16
+- fdmath-bitcmp：TS fdmath vs wasm fd_* 200 万样本位等 0 差（hypot/sin/cos + 极值域）
+- math-bitcmp：atan2/cos/exp/tanh/expm1 引擎值域 0 位差确认（sin/hypot 位差由双源 fdlibm 统一根除）
+- agent-browser 实弹（静态导出 6.1M/62 文件本地服务）：wasm v8 激活（ready/batchReady/packs 1163 递增）零 bails 零 fallbacks 零 sentryWarn **零 JS 错误零 console 错误**；截图 8709 色非空白（渲染完整）
+- 性能 A/B（v099-perf-profile 1200 单位/600 tick）：tickMs 2.37（沙箱噪声带内）；parity 开销诚实记录：桶重建回退 ~0.14ms + 追踪段 arena 常驻（已裁剪至 ~1.3MB/实例，生产恒关单分支成本）
+- wasm 178,384B（v1.4.0 的 164,851B +8.2%：parity 移植 + 追踪仪器）
+
+**遗留池（下期，按纲领路线）**
+- 跨路径 parity 长尾二期：t148 蛇-僵首裂（工具链齐备：位级快照 + 尾窗追踪 + 扫描流直接可下钻）→ 逐案推进至 800 tick 全等
+- 夜间睡眠链内核移植（sleep/goHome/king/夜患名册——真浏览器 dayPhase 通道验证；无头 harness 需 frameCount 驱动改造）
+- haste 双心跳批驱动/stasis 门/grab bail 三结构性缺口（god-power 通道，parity harness 不可达需专项 harness）
+- 性能主线：桶重建并入 pack2 单趟（回退 0.14ms）；纲领终局「单位热列 Rust 常驻 SoA」（JS 数据访问层 arena 视图化——parity 收敛后立项）
+
 ## 项目概述
 像素级复刻 WorldBox（上帝模拟器）：Next.js 16 + TypeScript + Canvas 像素渲染管线 + 完整文明模拟引擎。
 

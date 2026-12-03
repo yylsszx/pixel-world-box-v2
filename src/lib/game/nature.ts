@@ -7,6 +7,7 @@
 //      气旋=暖洋热能+风场孕育 → 登陆肆虐→遇山抬升触发龙卷；
 //      干旱=雨影区长期缺湿 → 沙暴=沙漠+大风；暴雪=极地冬季风暴；洪水=持续暴雨。
 import type { GameEngine } from './engine';
+import { fdHypot } from './fdmath'; // v1.5 跨路径 parity：windAt/降雨与内核 wind_at 同源 fdlibm
 import type { Cyclone, NatureSnapshot } from './types';
 import { W, H } from './constants';
 import { T, R } from './types';
@@ -390,7 +391,7 @@ export class NatureSystem {
     for (const ps of this.pSystems) {
       const dx = cx - ps.x / CELL;
       const dy = cy - ps.y / CELL;
-      const d = Math.hypot(dx, dy);
+      const d = fdHypot(dx, dy);
       if (d < 7 && d > 0.3) {
         const nh = lat < 0.5 ? 1 : -1; // 科氏符号（半球）
         const sw = (ps.str * 1.35) / (d * 0.8 + 1);
@@ -405,7 +406,7 @@ export class NatureSystem {
       const sy = st.y / CELL;
       const dx = cx - sx;
       const dy = cy - sy;
-      const d = Math.hypot(dx, dy);
+      const d = fdHypot(dx, dy);
       if (d < 5 && d > 0.4) {
         const pull = (st.strength * 1.6) / (d * d + 1) * 0.8;
         u += (-dy / d) * pull;
@@ -655,7 +656,7 @@ export class NatureSystem {
         // 气压调制：低压抬升致雨 / 高压下沉压制
         for (const ps of this.pSystems) {
           if (Math.abs(cx - ps.x / CELL) < 4 && Math.abs(cy - ps.y / CELL) < 4) {
-            const d = Math.hypot(cx - ps.x / CELL, cy - ps.y / CELL);
+            const d = fdHypot(cx - ps.x / CELL, cy - ps.y / CELL);
             if (d < 4) rain *= ps.kind === 0 ? 1 + ps.str * (1 - d / 4) * 0.9 : 1 - ps.str * (1 - d / 4) * 0.55;
           }
         }

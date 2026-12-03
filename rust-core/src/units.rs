@@ -66,6 +66,7 @@ pub const TXT_POISON: u8 = 3;   // 毒
 pub const TXT_MISS: u8 = 4;     // 闪
 pub const TXT_NUM: u8 = 5;      // (暴)-N（f0=dmg, f1=crit?1:0）
 pub const TXT_ITEM: u8 = 6;     // 物品名（arg=itemDefId）
+pub const TXT_FULL: u8 = 7;    // 饱（v1.5：肉块捡食——js fx('dmg', {text:'饱'})）
 
 // EVT kind 注册
 pub const EVT_SHIPWRECK: u8 = 1;
@@ -207,6 +208,9 @@ fn rng_next() -> f64 {
     let mut a = u32_at(OFF_RNGS, 0);
     let v = mulberry32_next(&mut a);
     set_u32_at(OFF_RNGS, 0, a);
+    if crate::trace_enabled() {
+        crate::trace_push_draw(a);
+    }
     v
 }
 
@@ -603,6 +607,9 @@ fn u_has_food(s: usize) -> bool { !u_f64!(OFF_UFD, s).is_nan() }
 fn u_food0(s: usize) -> f64 { let v = u_f64!(OFF_UFD, s); if v.is_nan() { 70.0 } else { v } }
 #[inline(always)]
 fn u_caravan0(s: usize) -> f64 { let v = u_f64!(OFF_UCVN, s); if v.is_nan() { 0.0 } else { v } }
+/// v1.5 parity：js 的 (u.food ?? 0) 语义（肉块捡食/繁衍食物门/击杀盛宴——区别于 ?? 70 的饥饿递减） */
+#[inline(always)]
+fn u_food_or0(s: usize) -> f64 { let v = u_f64!(OFF_UFD, s); if v.is_nan() { 0.0 } else { v } }
 #[inline(always)]
 fn u_job0(s: usize) -> i32 { let j = i32_at(OFF_UJOB, s); if j < 0 { 0 } else { j } }
 
@@ -1551,6 +1558,8 @@ fn find_land_near(x: f64, y: f64, r: i32) -> (bool, f64, f64) {
 }
 
 fn find_water_near(x: f64, y: f64, r: i32) -> (bool, f64, f64) {
+    // v1.5 parity 对齐：JS findWaterNear（L8310）要求 ≥5 邻水的实心水格 —— 旧版漏 waterN 门
+    //   （内核登船选址比 JS 激进：任意水格即可锭泊，跨路径分歧源）；返回 (found, x, y)
     let cx = x.floor() as i32;
     let cy = y.floor() as i32;
     for ring in 1..=r {
@@ -1564,12 +1573,33 @@ fn find_water_near(x: f64, y: f64, r: i32) -> (bool, f64, f64) {
                 }
                 let xx = cx + dx;
                 let yy = cy + dy;
-                if xx < 0 || yy < 0 || xx >= W || yy >= H {
+                // v1.5 边界对齐 JS findWaterNear：xx ∈ [1, W-2]（地图边缘格不参与——与旧版 [0, W-1] 不同）
+                if xx < 1 || yy < 1 || xx >= W - 1 || yy >= H - 1 {
                     dx += 1;
                     continue;
                 }
                 if t_is_water(u8_at(OFF_TERR, idx(xx, yy))) {
-                    return (true, xx as f64 + 0.5, yy as f64 + 0.5);
+                    let mut water_n = 0i32;
+                    let mut ny = -1;
+                    while ny <= 1 {
+                        let mut nx = -1;
+                        while nx <= 1 {
+                            if nx == 0 && ny == 0 {
+                                nx += 1;
+                                continue;
+                            }
+                            let ax = xx + nx;
+                            let ay = yy + ny;
+                            if ax >= 0 && ay >= 0 && ax < W && ay < H && t_is_water(u8_at(OFF_TERR, idx(ax, ay))) {
+                                water_n += 1;
+                            }
+                            nx += 1;
+                        }
+                        ny += 1;
+                    }
+                    if water_n >= 5 {
+                        return (true, xx as f64 + 0.5, yy as f64 + 0.5);
+                    }
                 }
                 dx += 1;
             }
@@ -1690,6 +1720,14 @@ fn move_unit(ctx: &mut Ctx, s: usize, mul: f64) {
         return;
     }
     let mut step = f64_at(OFF_USPEED, s) * 2.0 * mul * (if truthy_f(u_f64!(OFF_UCHILL, s)) { 0.55 } else { 1.0 }) * (if truthy_f(u_f64!(OFF_UCURSE, s)) { 0.75 } else { 1.0 });
+    // v1.5 parity 根因十号修复：沼泽泥泞（×0.6）与冷血冬滞（×0.6）——js moveUnit L8709/8711 两段
+    let cur_tile = u8_at(OFF_TERR, idx(ux.floor() as i32, uy.floor() as i32));
+    if cur_tile == T_SWAMP {
+        step *= 0.6;
+    }
+    if u8_at(OFF_TBF, race * 2 + 1) & 8 != 0 && f64_at(OFF_SEASON, 0) == 3.0 {
+        step *= 0.6;
+    }
     if u8_at(OFF_ROAD, idx(ux.floor() as i32, uy.floor() as i32)) > 0 {
         step *= 1.45;
     }
@@ -1708,20 +1746,31 @@ fn move_unit(ctx: &mut Ctx, s: usize, mul: f64) {
         return;
     }
     let cur = u8_at(OFF_TERR, idx(ux.floor() as i32, uy.floor() as i32));
-    if u8_at(OFF_TBF, race * 2) & 64 != 0 {
-        // aquatic
+    // 【v1.5 parity 根因六号修复】水生/沙泳位读 TBF byte0 bit64/128 —— 恒零（真实位在 byte1），
+    //   旧版水生分支从未生效：鱼/龟/鲨在批内核里按陆地单位行走（搁浅自救/滩涂/深水改向全缺）。
+    //   byte0 bit32（飞行移动位）是 packTables 特意灌的 —— 保持不动。
+    if race_aquatic(race) {
+        // aquatic（JS L8729 位精确：滩涂直行 / 搁浅蹒跚 / 深水改向三分支）
         let nt = u8_at(OFF_TERR, idx(nx.floor() as i32, ny.floor() as i32));
-        if nt == T_DEEP || nt == T_WATER {
+        if nt == T_DEEP || nt == T_WATER || (u8_at(OFF_TBF, race * 2 + 1) & 4 != 0 && nt == T_SAND) {
             set_f64_at(OFF_UX, s, nx);
             set_f64_at(OFF_UY, s, ny);
+        } else if !t_is_water(cur) && u8_at(OFF_TBF, race * 2 + 1) & 4 == 0 {
+            // 搁浅自救（洪水/海啸退潮遗留）：离水的纯水生单位在陆上蹦跳（×0.7 蹒跚仍快于窒息线），
+            // 踏任何地表直奔目标（目标已被漫游限定为最近水域）—— 回海后恢复常态水游
+            let f = 0.7;
+            set_f64_at(OFF_UX, s, js_max(0.5, js_min(W as f64 - 0.5, ux + (nx - ux) * f)));
+            set_f64_at(OFF_UY, s, js_max(0.5, js_min(H as f64 - 0.5, uy + (ny - uy) * f)));
+            set_u8_at(OFF_UFLIP, s, (dx < 0.0) as u8);
         } else {
+            // 留在深水：随机改向游动
             set_f64_at(OFF_UTX, s, js_max(1.0, js_min(W as f64 - 2.0, ux + (rng_next() * 2.0 - 1.0) * 8.0)));
             set_f64_at(OFF_UTY, s, js_max(1.0, js_min(H as f64 - 2.0, uy + (rng_next() * 2.0 - 1.0) * 8.0)));
         }
         dirty(s);
         return;
     }
-    if u8_at(OFF_TBF, race * 2) & 128 != 0 {
+    if u8_at(OFF_TBF, race * 2 + 1) & 128 != 0 {
         // sandswim
         let nt = u8_at(OFF_TERR, idx(nx.floor() as i32, ny.floor() as i32));
         if nt == T_SAND || nt == T_GRASS || nt == T_BURNT {
@@ -2374,9 +2423,15 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
         set_f64_at(OFF_UHP, s, f64_at(OFF_UHP, s) - 15.0);
         set_f64_at(OFF_UHURT, s, 20.0);
     }
-    if race_flag(race) & 32 == 0 /* !flying */ && u8_at(OFF_TBF, race * 2) & 64 == 0 /* !aquatic */ && race != R_WHITEWALKER && t_is_water(u8_at(OFF_TERR, ti)) {
+    if race_flag(race) & 32 == 0 /* !flying */ && !race_aquatic(race) && race != R_WHITEWALKER && t_is_water(u8_at(OFF_TERR, ti)) {
         set_f64_at(OFF_UHP, s, f64_at(OFF_UHP, s) - 4.0);
         set_f64_at(OFF_UHURT, s, 20.0);
+    }
+    // v1.5 parity 根因五号修复：离水窒息（L2461——纯水生离水后缓慢缺氧，beachT 挣扎窗口的死亡引擎；
+    //   旧内核未移植 → 搁浅鱼在批路径不死，hp/hurt 双漂移）
+    if race_aquatic(race) && !(u8_at(OFF_TBF, race * 2 + 1) & 4 != 0) && !t_is_water(u8_at(OFF_TERR, ti)) {
+        set_f64_at(OFF_UHP, s, f64_at(OFF_UHP, s) - 0.02);
+        set_f64_at(OFF_UHURT, s, js_max(f64_at(OFF_UHURT, s), 2.0));
     }
     // 感染（L2454）
     if u8_at(OFF_UINF, s) != 0 {
@@ -2458,6 +2513,9 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
     let cx = js_min(ctx.bw as f64 - 1.0, js_max(0.0, (ux / 4.0).floor())) as i32;
     let cy = js_min(ctx.bh as f64 - 1.0, js_max(0.0, (uy / 4.0).floor())) as i32;
     let sc = bucket_scan(ctx, s, contagious, cx, cy, ux, uy);
+    if crate::trace_enabled() {
+        crate::trace_push_scan(s as u32, sc.enemy, sc.enemy_d);
+    }
     let enemy = if sc.enemy >= 0 { sc.enemy as usize } else { usize::MAX };
     let best_d = sc.best_d;
     let enemy_d = sc.enemy_d;
@@ -2903,7 +2961,7 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                         }
                         // 捕食者进食（L2846）
                         if is_predator(race) && !is_undead(race) {
-                            set_f64_at(OFF_UFD, s, js_min(160.0, u_food0(s) + 55.0 + js_round(f64_at(OFF_UMAXHP, enemy) * 0.5)));
+                            set_f64_at(OFF_UFD, s, js_min(160.0, u_food_or0(s) + 55.0 + js_round(f64_at(OFF_UMAXHP, enemy) * 0.5))); // v1.5：?? 0 语义（js L6063）
                         }
                         // 屠龙计数（L2848）
                         if erace == R_DRAGON {
@@ -3241,6 +3299,70 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
             }
         }
     }
+    // 鱼群结队（L3024：5-10 群游 —— 偶尔向邻近同类鱼的重心靠拢；v1.5 parity 补齐，此前批内核缺此块
+    //   —— 每次更新每鱼固定消耗一掷 0.12 门，是跨路径首裂的根因（单位 450 实证：js 4 draw vs wasm 3 draw））
+    if race == R_FISH && rng_next() < 0.12 {
+        let hx = js_min(ctx.bw as f64 - 1.0, js_max(0.0, (f64_at(OFF_UX, s) / 4.0).floor())) as i32;
+        let hy = js_min(ctx.bh as f64 - 1.0, js_max(0.0, (f64_at(OFF_UY, s) / 4.0).floor())) as i32;
+        let mut ax = 0f64;
+        let mut ay = 0f64;
+        let mut n2 = 0i32;
+        let st = state();
+        let cs3 = st.offs[OFF_CELL_START as usize] as usize;
+        let ci3 = st.offs[OFF_CELL_ITEMS as usize] as usize;
+        let mut by = hy - 1;
+        while by <= hy + 1 {
+            if by < 0 || by >= ctx.bh {
+                by += 1;
+                continue;
+            }
+            let mut bx = hx - 1;
+            while bx <= hx + 1 {
+                if bx < 0 || bx >= ctx.bw {
+                    bx += 1;
+                    continue;
+                }
+                let cell = (by * ctx.bw + bx) as usize;
+                let (s0, s1) = unsafe {
+                    let p1 = st.arena.as_ptr().add(cs3 + cell * 4) as *const u32;
+                    let p2 = st.arena.as_ptr().add(cs3 + (cell + 1) * 4) as *const u32;
+                    (p1.read_unaligned(), p2.read_unaligned())
+                };
+                let mut k = s0;
+                while k < s1 {
+                    let o = unsafe {
+                        let p = st.arena.as_ptr().add(ci3 + k as usize * 4) as *const u32;
+                        p.read_unaligned()
+                    } as usize;
+                    k += 1;
+                    if o == s || u8_at(OFF_UDEAD, o) != 0 || u32_at(OFF_URACE, o) != R_FISH as u32 {
+                        continue;
+                    }
+                    let dx2 = f64_at(OFF_UX, o) - f64_at(OFF_UX, s);
+                    let dy2 = f64_at(OFF_UY, o) - f64_at(OFF_UY, s);
+                    if dx2 * dx2 + dy2 * dy2 > 36.0 {
+                        continue;
+                    }
+                    ax += f64_at(OFF_UX, o);
+                    ay += f64_at(OFF_UY, o);
+                    n2 += 1;
+                }
+                bx += 1;
+            }
+            by += 1;
+        }
+        if n2 >= 2 {
+            let gx2 = ax / n2 as f64;
+            let gy2 = ay / n2 as f64;
+            // 鱼群中心必须是水域：拐浅个体会把同群目标拽上岸
+            let ccx = js_max(0.0, js_min(W as f64 - 1.0, gx2.floor())) as i32;
+            let ccy = js_max(0.0, js_min(H as f64 - 1.0, gy2.floor())) as i32;
+            if t_is_water(u8_at(OFF_TERR, (ccy * W + ccx) as usize)) {
+                set_f64_at(OFF_UTX, s, js_max(1.0, js_min(W as f64 - 2.0, gx2 + (rng_next() - 0.5) * 2.0)));
+                set_f64_at(OFF_UTY, s, js_max(1.0, js_min(H as f64 - 2.0, gy2 + (rng_next() - 0.5) * 2.0)));
+            }
+        }
+    }
     // 随机漫游（L3074）
     {
         let ndx = f64_at(OFF_UTX, s) - f64_at(OFF_UX, s);
@@ -3262,6 +3384,71 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                     }
                 }
             }
+            // 蟹：滩涂限定（L3050 —— v1.5 parity 补齐：目标须为水域或邻水沙滩；4 次重选仍不合法则原地停留）
+            if race == R_CRAB {
+                let mut ok = false;
+                for _k in 0..4 {
+                    if ok {
+                        break;
+                    }
+                    let cx2 = js_max(0.0, js_min(W as f64 - 1.0, wx.floor())) as i32;
+                    let cy2 = js_max(0.0, js_min(H as f64 - 1.0, wy.floor())) as i32;
+                    let cj = (cy2 * W + cx2) as usize;
+                    let ct = u8_at(OFF_TERR, cj);
+                    if t_is_water(ct) {
+                        ok = true;
+                    } else if ct == T_SAND {
+                        ok = (cx2 > 0 && t_is_water(u8_at(OFF_TERR, cj - 1)))
+                            || (cx2 < W - 1 && t_is_water(u8_at(OFF_TERR, cj + 1)))
+                            || (cy2 > 0 && t_is_water(u8_at(OFF_TERR, cj - W as usize)))
+                            || (cy2 < H - 1 && t_is_water(u8_at(OFF_TERR, cj + W as usize)));
+                    }
+                    if !ok {
+                        wx = f64_at(OFF_UX, s) + (rng_next() * 2.0 - 1.0) * r;
+                        wy = f64_at(OFF_UY, s) + (rng_next() * 2.0 - 1.0) * r;
+                    }
+                }
+                if !ok {
+                    wx = f64_at(OFF_UX, s);
+                    wy = f64_at(OFF_UY, s);
+                }
+            }
+            // 纯水生（鱼/龟/鲨）：游荡目标必须为水域（L3068 —— v1.5 parity 补齐：拐浅封锁 + 最近水域导向自救）
+            else if race_flag2(race) & 64 != 0 {
+                let mut ok = false;
+                for _k in 0..4 {
+                    if ok {
+                        break;
+                    }
+                    let cx2 = js_max(0.0, js_min(W as f64 - 1.0, wx.floor())) as i32;
+                    let cy2 = js_max(0.0, js_min(H as f64 - 1.0, wy.floor())) as i32;
+                    if t_is_water(u8_at(OFF_TERR, (cy2 * W + cx2) as usize)) {
+                        ok = true;
+                    } else {
+                        wx = f64_at(OFF_UX, s) + (rng_next() * 2.0 - 1.0) * r;
+                        wy = f64_at(OFF_UY, s) + (rng_next() * 2.0 - 1.0) * r;
+                    }
+                }
+                if !ok {
+                    // JS 语义（L3077）：w = 在水中 ? null : findWaterNear(14) —— 在水中或未找到都原地停留。
+                    // 【v1.5 修复】旧移植漏「在水中→原地」分支：保留第 4 次重绘的非法目标继续走（位差源）
+                    let ti2 = idx(f64_at(OFF_UX, s).floor() as i32, f64_at(OFF_UY, s).floor() as i32);
+                    let in_w = ti2 < TILES && t_is_water(u8_at(OFF_TERR, ti2));
+                    let mut went = false;
+                    if !in_w {
+                        let (fw, wx2, wy2) = find_water_near(f64_at(OFF_UX, s), f64_at(OFF_UY, s), 14);
+                        if fw {
+                            wx = wx2;
+                            wy = wy2;
+                            went = true;
+                        }
+                    }
+                    if !went {
+                        wx = f64_at(OFF_UX, s);
+                        wy = f64_at(OFF_UY, s);
+                    }
+                }
+            }
             set_f64_at(OFF_UTX, s, js_max(1.0, js_min(W as f64 - 2.0, wx)));
             set_f64_at(OFF_UTY, s, js_max(1.0, js_min(H as f64 - 2.0, wy)));
         }
@@ -3269,14 +3456,18 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
     }
     } // —— skip_tail 守卫结束（POST 对敌我两路径开放）——
 
-    // 拾取（L3097）
-    if i32_at(OFF_ITMN, 0) > 0 && (is_civ(race) || race == R_BANDIT) {
+    // 拾取（L3097）——【v1.5 parity 根因七号修复】捕食者分支补齐（js L6393: isCiv || BANDIT
+    //   || (predator && !undead)——狮狼熊会捡食地面肉块；旧内核缺此臂，捕食者从不拾取）
+    if i32_at(OFF_ITMN, 0) > 0 && (is_civ(race) || race == R_BANDIT || (is_predator(race) && !is_undead(race))) {
         try_pickup(ctx, s);
     }
     // 繁衍（L3102-3146）
     if laws & LAW_REPRO != 0 {
         let repro = f64_at(OFF_TBR, race * 12 + RB_REPRO);
-        if repro > 0.0 && rng_next() < repro {
+        // v1.5 parity 根因四号修复：搁浅的水生个体失去繁衍能力（离水濒死不产卵——js L6403 的
+        //   !(def.aquatic && !def.beach && beachT > 0) 闸；beachT 由 beachedAquaticTick 每拍灌入 UBEACHT）
+        let stranded = race_aquatic(race) && !(u8_at(OFF_TBF, race * 2 + 1) & 4 != 0) && f64_at(OFF_UBEACHT, s) > 0.0;
+        if !stranded && repro > 0.0 && rng_next() < repro {
             let mut boost = 1.0f64;
             if is_civ(race) && uciv >= 0 && u8_at(OFF_CVDIR, uciv as usize) & 1 != 0 {
                 boost *= 1.8;
@@ -3306,7 +3497,7 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                 boost *= 1.6 + js_min(1.4, js_max(0.0, (u_food0(s) - 40.0) / 85.0));
             }
             boost *= ep(EP_REPRO);
-            let food_ok = !is_predator(race) || u_food0(s) > 40.0;
+            let food_ok = !is_predator(race) || u_food_or0(s) > 40.0; // v1.5：?? 0 语义（js L6421）
             if food_ok && rng_next() < boost {
                 if is_civ(race) {
                     let civ_alive = uciv >= 0 && (uciv as usize) < MAX_CIVS && u8_at(OFF_CVAL, uciv as usize) != 0;
@@ -3456,6 +3647,45 @@ fn try_pickup(ctx: &mut Ctx, s: usize) {
             i -= 1;
             continue;
         }
+        // —— 肉：捕食链的地面食物（拾取即食；v1.5 parity 根因七号补齐——js L7979 肉块分支整体缺失）——
+        //   捕食者饥饿捡食回充（fx 饱 + heart）；文明单位入国库（coin + gold+2）；splice + ACT_ITEM_DEL
+        let meat_id = i32_at(OFF_MISC, 3);
+        if meat_id >= 0 && kind == meat_id {
+            let race = u32_at(OFF_URACE, s) as usize;
+            if is_predator(race) && !is_undead(race) {
+                set_f64_at(OFF_UFD, s, js_min(160.0, u_food_or0(s) + 45.0));
+                if fxp & FXP_DMGNUM != 0 {
+                    fx(ctx, FX_DMG, f64_at(OFF_UX, s), f64_at(OFF_UY, s) - 1.0, 22.0, 1.0, 0.0, 0.0, 0.0, -1, false, TXT_FULL, 0, false);
+                }
+            } else if i32_at(OFF_UCIV, s) >= 0 && (i32_at(OFF_UCIV, s) as usize) < i32_at(OFF_CIVN, 0).max(0) as usize {
+                civ_delta(ctx, 2, i32_at(OFF_UCIV, s), 2.0);
+                fx(ctx, FX_COIN, f64_at(OFF_UX, s), f64_at(OFF_UY, s) - 1.0, 20.0, 1.0, 0.0, 0.0, 0.0, -1, false, TXT_NONE, 0, false);
+            }
+            // splice(i)（倒序前移删除 —— 与装备路径同款）
+            let total = i32_at(OFF_ITMN, 0);
+            let mut k2 = i;
+            while k2 + 1 < total {
+                set_i32_at(OFF_ITMK, k2 as usize, i32_at(OFF_ITMK, k2 as usize + 1));
+                set_f64_at(OFF_ITMXY, k2 as usize * 2, f64_at(OFF_ITMXY, k2 as usize * 2 + 2));
+                set_f64_at(OFF_ITMXY, k2 as usize * 2 + 1, f64_at(OFF_ITMXY, k2 as usize * 2 + 3));
+                k2 += 1;
+            }
+            set_i32_at(OFF_ITMN, 0, total - 1);
+            if let Some(p) = ctx.act_reserve(16) {
+                ctx.act_u8(p, ACT_ITEM_DEL);
+                ctx.act_i32(p + 4, i);
+            }
+            fx(ctx, FX_HEART, f64_at(OFF_UX, s), f64_at(OFF_UY, s) - 0.8, 18.0, 1.0, 0.0, 0.0, 0.0, -1, false, TXT_NONE, 0, false);
+            i -= 1;
+            continue;
+        }
+        // 野生动物不捡装备（js L7993）——【v1.5 parity 根因八号修复】旧内核缺此闸：
+        //   狼/熊在批路径会捡走地面武器（实测狼拾烈焰剑 dmg+22，战斗力量双路径分裂）
+        let prace = u32_at(OFF_URACE, s) as usize;
+        if !is_civ(prace) && prace != R_BANDIT {
+            i -= 1;
+            continue;
+        }
         let d = kind as usize;
         let slot = f64_at(OFF_TBI, d * 12 + IT_SLOT) as usize;
         if slot > 6 {
@@ -3578,8 +3808,16 @@ pub extern "C" fn wb_units_batch(from: u32, limit: u32) -> u32 {
         }
         if u8_at(OFF_UPAR, i) == parity && u8_at(OFF_UDEAD, i) == 0 {
             processed += 1;
+            if crate::trace_enabled() {
+                crate::trace_push_mark(i as u32, crate::rng_state_now());
+            }
+            let trace_on = crate::trace_enabled();
             match update_unit(&mut ctx, i) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if trace_on {
+                        crate::trace_push_post(i as u32, f64_at(OFF_UX, i), f64_at(OFF_UY, i));
+                    }
+                }
                 Err(kind) => {
                     // BAIL 登记
                     set_u32_at(OFF_BAILK, 0, kind);

@@ -62,6 +62,20 @@ pub const R_SANDWORM: usize = 26;
 pub const R_BASILISK: usize = 27;
 pub const R_BANDIT: usize = 4;
 pub const R_SHEEP: usize = 6;
+// v1.5 跨路径 parity 补齐：鱼群结队/蟹滩涂/水生重绘（engine.ts L3024-3100 位精确）
+pub const R_FISH: usize = 37;
+pub const R_CRAB: usize = 38;
+// v1.5 parity 补齐：#96 Apollo 动物捕食特判所需常量（JS isEnemy L3590-3601 位精确）
+pub const R_EAGLE: usize = 42;
+pub const R_CAT: usize = 45;
+pub const R_DUCK: usize = 46;
+pub const R_CROCODILE: usize = 47;
+pub const R_SHARK: usize = 40;
+pub const R_POLAR_BEAR: usize = 53;
+pub const R_OWL: usize = 55;
+pub const R_FROG: usize = 57;
+pub const R_RABBIT2: usize = 35;
+pub const R_CHICKEN: usize = 33;
 
 // 地形枚举（constants.ts T）
 pub const T_DEEP: u8 = 0;
@@ -75,6 +89,7 @@ pub const T_SNOW: u8 = 7;
 pub const T_LAVA: u8 = 8;
 pub const T_BURNT: u8 = 9;
 pub const T_ICE: u8 = 10;
+pub const T_SWAMP: u8 = 11; // v1.5 parity 根因十号：沼泽（types.ts T.SWAMP——旧 TBT 表漏注册）
 
 pub const W: i32 = 256;
 pub const H: i32 = 160;
@@ -260,7 +275,66 @@ pub const OFF_TBHP: u32 = 149; // f64 × 16（BUILDING_DEFS hp/kind 索引）
 pub const OFF_GUNBM: u32 = 150; // u32 × 4（物品 gun 位图 128 位）
 pub const OFF_BEAMBM: u32 = 151; // u32 × 4（物品 beam 位图）
 
-pub const N_REGIONS: usize = 168; // v0.99：152+ 新增物理/大气内核段（末尾追加，旧偏移不变）；v1.4 +166/167 脏格清单+计数草稿
+// v1.5 跨路径 parity 专项：逐 draw 追踪段（诊断仪器 —— wb_trace_ctrl(1) 开启后
+// rng_next 每次把推进后的 mulberry32 状态 u32 追加进 TRACE；批驱动每单位起点写 TRACEM 标记
+// （slot, state 双 u32）。生产路径恒关（TRACE_ON=0 单分支预测零成本），仅供 diag-drawseq 诊断）。
+pub const OFF_TRACE: u32 = 168; // u32 × TRACE_CAP（draw 状态流）
+pub const OFF_TRACEM: u32 = 169; // u32 × 3 × TRACEM_CAP（单位起点标记流）
+// v1.5 parity 根因四号：搁浅计数列（beachedAquaticTick 每拍维护；繁衍门「搁浅水生不产卵」闸的内核侧输入）
+pub const OFF_UBEACHT: u32 = 170; // f64 × MAX_UNITS
+// v1.5 诊断仪器 2：扫描结果流（每桶扫描记 [slot, enemy_slot, d_lo, d_hi]——diag 索敌对比）
+pub const OFF_TRACES: u32 = 171; // u32 × 4 × TRACES_CAP
+// v1.5 诊断仪器 3：post-update 位置流（批驱动每单位 update 后记 [slot, x, y] 双 f64）
+pub const OFF_TRACEP: u32 = 172; // u32 × 5 × TRACEP_CAP（slot + x(2) + y(2)）
+// v1.5 parity 根因十号：季节标量（冷血冬滞判据——moveUnit 的 coldBlood && season===3 → ×0.6）
+pub const OFF_SEASON: u32 = 173; // f64 × 1
+pub const TRACEP_CAP: usize = 16384;
+static mut TRACEP_N: usize = 0;
+pub fn trace_push_post(slot: u32, x: f64, y: f64) {
+    let st = state();
+    let n = unsafe { let p = &raw const TRACEP_N; *p };
+    if n >= TRACEP_CAP { return; }
+    let off = st.offs[OFF_TRACEP as usize] as usize + n * 20;
+    unsafe {
+        let p = st.arena.as_mut_ptr().add(off) as *mut u32;
+        p.write_unaligned(slot);
+        let xb = x.to_bits();
+        let q = p.add(1);
+        q.write_unaligned(xb as u32);
+        let r = p.add(2);
+        r.write_unaligned((xb >> 32) as u32);
+        let yb = y.to_bits();
+        let s2 = p.add(3);
+        s2.write_unaligned(yb as u32);
+        let t = p.add(4);
+        t.write_unaligned((yb >> 32) as u32);
+        let w = &raw mut TRACEP_N;
+        *w = n + 1;
+    }
+}
+pub const TRACES_CAP: usize = 16384;
+static mut TRACES_N: usize = 0;
+pub fn trace_push_scan(slot: u32, enemy: i32, d: f64) {
+    let st = state();
+    let n = unsafe { let p = &raw const TRACES_N; *p };
+    if n >= TRACES_CAP { return; }
+    let off = st.offs[OFF_TRACES as usize] as usize + n * 16;
+    unsafe {
+        let p = st.arena.as_mut_ptr().add(off) as *mut u32;
+        p.write_unaligned(slot);
+        let q = p.add(1);
+        q.write_unaligned(enemy as u32);
+        let db = d.to_bits();
+        let r = p.add(2);
+        r.write_unaligned(db as u32);
+        let t = p.add(3);
+        t.write_unaligned((db >> 32) as u32);
+        let w = &raw mut TRACES_N;
+        *w = n + 1;
+    }
+}
+
+pub const N_REGIONS: usize = 174; // v0.99：152+ 新增物理/大气内核段（末尾追加，旧偏移不变）；v1.4 +166/167 脏格清单+计数草稿；v1.5 +168/169 追踪段 +170 搁浅列
 
 // —— v0.99 A3 物理内核段 ——
 pub const OFF_USEP: u32 = 152; // u8 × MAX_UNITS（可分离标志，hot）
@@ -291,6 +365,72 @@ pub const OFF_CELLCNT: u32 = 167;
 pub const MAX_ATM_CELLS: usize = 4096;
 /** 软分离移动清单容量（互推对数远小于单位数；溢出退化全量同步） */
 pub const MAX_PHY_LIST: usize = 8192;
+/** 追踪容量：draw 流 128K / 标记流 16K（诊断小世界一 tick 足量；满则停记 —— 容量护栏） */
+pub const TRACE_CAP: usize = 131072;
+pub const TRACEM_CAP: usize = 16384;
+
+// ---------------- 逐 draw 追踪（v1.5 跨路径 parity 诊断仪器） ----------------
+static mut TRACE_ON: u32 = 0;
+static mut TRACE_N: usize = 0;
+static mut TRACEM_N: usize = 0;
+
+#[inline]
+pub fn trace_enabled() -> bool {
+    unsafe {
+        let p = &raw const TRACE_ON;
+        *p != 0
+    }
+}
+/// 追加一次 draw（rng_next 内部调用 —— 推进后的状态 u32）
+pub fn trace_push_draw(state_v: u32) {
+    let st = state();
+    let n = unsafe {
+        let p = &raw const TRACE_N;
+        *p
+    };
+    if n >= TRACE_CAP {
+        return;
+    }
+    let off = st.offs[OFF_TRACE as usize] as usize + n * 4;
+    unsafe {
+        let p = st.arena.as_mut_ptr().add(off) as *mut u32;
+        p.write_unaligned(state_v);
+        let q = &raw mut TRACE_N;
+        *q = n + 1;
+    }
+}
+/// 追加一个单位起点标记（wb_units_batch 每单位调用）—— [slot, rng_state, draw_cursor] 三字
+pub fn trace_push_mark(slot: u32, state_v: u32) {
+    let st = state();
+    let n = unsafe {
+        let p = &raw const TRACEM_N;
+        *p
+    };
+    if n >= TRACEM_CAP {
+        return;
+    }
+    let draw_n = unsafe {
+        let p = &raw const TRACE_N;
+        *p as u32
+    };
+    let off = st.offs[OFF_TRACEM as usize] as usize + n * 12;
+    unsafe {
+        let p = st.arena.as_mut_ptr().add(off) as *mut u32;
+        p.write_unaligned(slot);
+        let q = p.add(1);
+        q.write_unaligned(state_v);
+        let r = p.add(2);
+        r.write_unaligned(draw_n);
+        let t = &raw mut TRACEM_N;
+        *t = n + 1;
+    }
+}
+
+/// 读取当前 RNG 状态（标记用 —— 不推进）
+#[inline]
+pub fn rng_state_now() -> u32 {
+    u32_at(OFF_RNGS, 0)
+}
 
 // ---------------- 状态 ----------------
 pub struct State {
@@ -459,18 +599,45 @@ pub fn i16_at(id: u32, idx: usize) -> i16 {
 }
 
 // ---------------- 敌意判定（Stage 1 原样，改为新访问器） ----------------
-pub fn is_herbivore(mut r: u32) -> bool {
-    for _ in 0..32 {
-        if u8_at(OFF_RACE_FLAGS, r as usize) & F_HERBIVORE != 0 {
-            return true;
-        }
-        let p = i32_at(OFF_DYN_PARENT, r as usize);
-        if p < 0 {
-            return false;
-        }
-        r = p as u32;
+pub fn is_herbivore(r: u32) -> bool {
+    // 【v1.5 parity 根因二号修复】flag-only 直读：TS 侧以 engine.isHerbivoreRace(id) 解析全链
+    //   （含 Apollo 食草层 + dynRaces eco 语义：eco='carn' 的草食母种后裔不是猎物——父链遍历无法表达）
+    //   后灌 RACE_FLAGS——此位即完全真相，无需内核再走父链。种族集变化时 TS 重灌 + 清 LUT。
+    u8_at(OFF_RACE_FLAGS, r as usize) & F_HERBIVORE != 0
+}
+
+/// v1.5：清敌意 LUT（种族旗标变化后陈旧条目防护 —— TS 在种族表重灌时调用）
+#[no_mangle]
+pub extern "C" fn wb_lut_clear() {
+    let st = state();
+    let lut;
+    unsafe {
+        lut = *(&raw const LUT_OFF);
     }
-    false
+    for i in 0..MAX_RACES * MAX_RACES {
+        st.arena[lut + i] = 0;
+    }
+}
+
+/// TBF byte1 位：水生（64）/ 飞行（32）—— 真实种族旗标（区别于 f1 bit32 的「飞行|水生」水域豁免合成位）
+#[inline(always)]
+pub fn race_aquatic(r: usize) -> bool {
+    u8_at(OFF_TBF, r * 2 + 1) & 64 != 0
+}
+#[inline(always)]
+pub fn race_flying(r: usize) -> bool {
+    u8_at(OFF_TBF, r * 2 + 1) & 32 != 0
+}
+/// 单位当前脚下是否水域（JS isEnemy 鲨/鳄分支：isWater(terrain[idx(floor(b.x), floor(b.y)))——越界按 undefined→false）
+#[inline(always)]
+pub fn slot_in_water(b: usize) -> bool {
+    let x = f64_at(OFF_UX, b).floor() as i32;
+    let y = f64_at(OFF_UY, b).floor() as i32;
+    if x < 0 || y < 0 || x >= W || y >= H {
+        return false;
+    }
+    let t = u8_at(OFF_TERR, (y * W + x) as usize);
+    t == T_DEEP || t == T_WATER
 }
 
 pub fn is_enemy_full(a: usize, b: usize) -> bool {
@@ -523,6 +690,31 @@ pub fn is_enemy_full(a: usize, b: usize) -> bool {
     if ra == R_SNAKE && (is_herbivore(rb as u32) || rb == R_SCORPION) {
         return true;
     }
+    // —— v1.5 parity 补齐：#96 Apollo 动物捕食特判（JS isEnemy L3590-3601 位精确；顺序一致）——
+    // 鲨鱼：捕食鱼群（isHerbivoreRace 含鱼）与落水的游泳单位（陆行种族在水里就是猎物）
+    if ra == R_SHARK && (rb == R_FISH || (!race_aquatic(rb) && !race_flying(rb) && slot_in_water(b))) {
+        return true;
+    }
+    // 北极熊与熊同权：饥饿时也会袭击文明生物（雪原霸主的威慑）
+    if fa & F_PREDATOR != 0 && ra == R_POLAR_BEAR && fb & F_CIV != 0 {
+        return true;
+    }
+    // 鳄：水域伏击者——猎物链食草层 + 涉水的文明生物都是它的菜单
+    if ra == R_CROCODILE && (is_herbivore(rb as u32) || (!race_aquatic(rb) && !race_flying(rb) && slot_in_water(b))) {
+        return true;
+    }
+    // 猫：只猎小型猎物（兔/鸡/鸭/蛙/鱼），不碰牛象等大块头
+    if ra == R_CAT && matches!(rb, R_RABBIT2 | R_CHICKEN | R_DUCK | R_FROG | R_FISH) {
+        return true;
+    }
+    // 猫头鹰：夜行猛禽菜单（兔/蛙/鸭/鸡）
+    if ra == R_OWL && matches!(rb, R_RABBIT2 | R_FROG | R_DUCK | R_CHICKEN) {
+        return true;
+    }
+    // 鹰菜单扩容：Apollo 小型猎物入谱（鸭/蛙）
+    if ra == R_EAGLE && matches!(rb, R_DUCK | R_FROG) {
+        return true;
+    }
     let ca = i32_at(OFF_UCIV, a);
     let cb = i32_at(OFF_UCIV, b);
     if ca >= 0 && cb >= 0 && ca != cb {
@@ -570,7 +762,58 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    5 // v1.3.2：列级脏位表（Rust 写入点打位 + TS writeback 按位门控——两侧必须同版本成对更新）
+    8 // v1.5：+SWAMP 地形位/冷血位/季节标量（v1.3.2 列级脏位表语义不变——TS 侧成对更新）
+}
+
+/// v1.5 诊断仪器：开启/关闭逐 draw 追踪（开启时清零两流计数；关闭保留数据供读取）
+#[no_mangle]
+pub extern "C" fn wb_trace_ctrl(on: u32) {
+    unsafe {
+        let p = &raw mut TRACE_ON;
+        *p = on;
+        if on != 0 {
+            let a = &raw mut TRACE_N;
+            *a = 0;
+            let b = &raw mut TRACEM_N;
+            *b = 0;
+            let c = &raw mut TRACES_N;
+            *c = 0;
+            let d = &raw mut TRACEP_N;
+            *d = 0;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wb_trace_len() -> u32 {
+    unsafe {
+        let p = &raw const TRACE_N;
+        *p as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wb_tracem_len() -> u32 {
+    unsafe {
+        let p = &raw const TRACEM_N;
+        *p as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wb_traces_len() -> u32 {
+    unsafe {
+        let p = &raw const TRACES_N;
+        *p as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wb_tracep_len() -> u32 {
+    unsafe {
+        let p = &raw const TRACEP_N;
+        *p as u32
+    }
 }
 
 #[no_mangle]
@@ -937,6 +1180,23 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     place!(OFF_CELLDIRTY, cells * 4);
     align8!();
     place!(OFF_CELLCNT, cells * 4);
+    // v1.5：逐 draw 追踪段（诊断仪器 —— 生产恒关；wb_init 只置偏移不初始化内容）
+    align8!();
+    place!(OFF_TRACE, TRACE_CAP * 4);
+    align8!();
+    place!(OFF_TRACEM, TRACEM_CAP * 12);
+    // v1.5 parity：搁浅计数列（繁衍闸输入；beachedAquaticTick 每拍灌入）
+    align8!();
+    place!(OFF_UBEACHT, nu * 8);
+    // v1.5：扫描结果流（诊断仪器）
+    align8!();
+    place!(OFF_TRACES, TRACES_CAP * 16);
+    // v1.5：post-update 位置流（诊断仪器）
+    align8!();
+    place!(OFF_TRACEP, TRACEP_CAP * 20);
+    // v1.5 parity：季节标量
+    align8!();
+    place!(OFF_SEASON, 8);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1

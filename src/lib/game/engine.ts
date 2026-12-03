@@ -12,6 +12,7 @@ import {
 import { generateWorld, type WorldGenParams } from './worldgen';
 import { APOLLO_KINDS } from './art/apollo/registry';
 import { mulberry32, hash2 } from './noise';
+import { fdHypot, fdSin, fdCos } from './fdmath'; // v1.5 跨路径 parity：镜像路径与 Rust 内核同源 fdlibm（V8 Math.hypot/sin 有末位位差）
 
 /** 合法 Apollo 营造 kind 集（读档校验用） */
 const APOLLO_DECOR_KINDS = new Set<string>(APOLLO_KINDS.map((k) => k.kind));
@@ -1336,7 +1337,7 @@ export class GameEngine {
     if (victim.king && victim.civ >= 0) {
       for (const w of this.units) {
         if (w.dead || w.civ !== victim.civ) continue;
-        if (Math.hypot(w.x - victim.x, w.y - victim.y) > 14) continue; // 疆内闻讯（全域同悲）
+        if (fdHypot(w.x - victim.x, w.y - victim.y) > 14) continue; // 疆内闻讯（全域同悲）【v1.5 fdlibm：与内核 witness 同源】
         w.panic = Math.min(1, (w.panic ?? 0) + 0.5);
       }
       const kc = killer.civ >= 0 ? this.civs[killer.civ] : null;
@@ -1357,7 +1358,7 @@ export class GameEngine {
           if (w.dead || w === killer || w === victim) continue;
           const kin = victim.civ >= 0 ? w.civ === victim.civ : w.race === victim.race;
           if (!kin) continue;
-          if (Math.hypot(w.x - victim.x, w.y - victim.y) > 6) continue;
+          if (fdHypot(w.x - victim.x, w.y - victim.y) > 6) continue;
           const wd = RACES[w.race];
           if (!wd || wd.undead) continue; // 亡灵不知恐惧，不记恩仇
           // —— 恐慌记账：基础 0.32 + 威慑 + 血亲之殇；狂暴特质/巨怪减震 ×0.35，军纪 ×0.4 ——
@@ -4884,10 +4885,14 @@ export class GameEngine {
   // ---------------- units sim ----------------
   rebuildBuckets() {
     const buckets = this.buckets;
-    // Rust 重构 Stage 3（懒清空）：世代戳递增 → 仅本 tick 实际有单位落入的桶才清空。
-    // 4096 桶全清 → 按需 ~N 清（N=存活单位数）；桶内容仍严格是本世代数据，消费者零改动。
+    // 【v1.5 parity 根因九号修复：全量清桶】旧懒清空（v75）只清「本 tick 有单位落入」的桶——
+    //   单位移走后的空桶保留上代陈旧成员（幽灵单位：旧位置上的双重计数——鱼群质心实证同一鱼×2，
+    //   敌扫描/物理同受累；注释声称「桶内容仍严格是本世代数据」但实现不成立）。
+    //   内核 counting-sort 网格每世代干净重建（无幽灵）→ 跨路径位差。懒清空收益 ~10µs，正确性优先。
     const cur = (this.bucketStamp = (this.bucketStamp + 1) | 0);
     const st = this.bucketStampArr;
+    for (let ci = 0; ci < buckets.length; ci++) buckets[ci].length = 0;
+    st.fill(cur);
     // 索引循环 + 局部量（bw/bh/buckets 提出循环，避免逐单位属性链访问；热路径每 tick 全量重排）
     const units = this.units;
     const bw = this.bw;
@@ -4900,9 +4905,7 @@ export class GameEngine {
       let cy = (u.y / 4) | 0;
       if (cx > maxX) cx = maxX; else if (cx < 0) cx = 0;
       if (cy > maxY) cy = maxY; else if (cy < 0) cy = 0;
-      const ci = cy * bw + cx;
-      if (st[ci] !== cur) { buckets[ci].length = 0; st[ci] = cur; }
-      buckets[ci].push(u);
+      buckets[cy * bw + cx].push(u);
     }
     // WASM 空间内核镜像打包（Task 45-a：SoA 镜像 + counting-sort 网格；扫描环位精确替代）
     if (WB.active() && !WBB.batchReady) WB.pack(this); // 批内核就绪后由 pack2 全量接管（Stage 1 扫描镜像停更）
@@ -5101,6 +5104,13 @@ export class GameEngine {
     // 避免长会话（海军/商队风暴一次触发）永久跌回慢速 JS 路径（实测吞吐直接砍半）
     if (WBB.active() || WBB.retryDue(this.tickCount)) {
       const uT0 = performance.now();
+      // 【v1.5 parity 根因十一号修复】批路径桶对齐重建：js 路径的桶在主循环首单位 rebuild（tick 起点位），
+      //   批路径无 JS 主循环——懒重建的首消费者退化为批后 pass（击退 nearestFoe）→ 读到批后位桶
+      //   （js 读 tick 起位桶）→ 击退方向亚格位差被后续 draw 放大（官方门 t4 首裂根因）。
+      //   批前对齐重建：与 js 首单位同时点（预通道后、批前），两侧桶代际恒同。
+      //   代价：v1.3「和平 tick 免重建」优化在批路径回退（~0.14ms/tick）——正确性优先；
+      //   后续可将桶重建并入 pack2 单趟（worklog 台账）。
+      this.ensureBuckets();
       WBB.pack2(this); // 首次 pack 建立镜像并置 batchReady；失败则回退 JS
       const uT1 = performance.now();
       if (WBB.active() && WBB.batchReady) {
@@ -5763,8 +5773,8 @@ export class GameEngine {
       }
       if (!guarded) {
         const ang = Math.atan2(u.y - enemy.y, u.x - enemy.x);
-        u.tx = Math.max(1, Math.min(W - 2, u.x + Math.cos(ang) * 4));
-        u.ty = Math.max(1, Math.min(H - 2, u.y + Math.sin(ang) * 4));
+        u.tx = Math.max(1, Math.min(W - 2, u.x + fdCos(ang) * 4));
+        u.ty = Math.max(1, Math.min(H - 2, u.y + fdSin(ang) * 4));
         this.moveUnit(u, 1.15); // 逃命加成
       }
       return;
@@ -5774,8 +5784,8 @@ export class GameEngine {
     // 恐慌溃逃者狂奔加速（1.18 → 1.32：夺路而逃顾不上队形）
     if (enemy && (u.fleeT ?? 0) > 0) {
       const ang = Math.atan2(u.y - enemy.y, u.x - enemy.x);
-      u.tx = Math.max(1, Math.min(W - 2, u.x + Math.cos(ang) * 5));
-      u.ty = Math.max(1, Math.min(H - 2, u.y + Math.sin(ang) * 5));
+      u.tx = Math.max(1, Math.min(W - 2, u.x + fdCos(ang) * 5));
+      u.ty = Math.max(1, Math.min(H - 2, u.y + fdSin(ang) * 5));
       this.moveUnit(u, (u.panic ?? 0) >= 0.5 ? 1.32 : 1.18);
       return;
     }
@@ -5785,8 +5795,8 @@ export class GameEngine {
     if (enemy && (u.panic ?? 0) >= ep('social.panicRout') && u.army == null && !def.undead) {
       u.fleeT = 60;
       const ang = Math.atan2(u.y - enemy.y, u.x - enemy.x);
-      u.tx = Math.max(1, Math.min(W - 2, u.x + Math.cos(ang) * 5));
-      u.ty = Math.max(1, Math.min(H - 2, u.y + Math.sin(ang) * 5));
+      u.tx = Math.max(1, Math.min(W - 2, u.x + fdCos(ang) * 5));
+      u.ty = Math.max(1, Math.min(H - 2, u.y + fdSin(ang) * 5));
       this.moveUnit(u, 1.3); // 夺路狂奔
       return;
     }
@@ -5817,8 +5827,8 @@ export class GameEngine {
       if (flAct === 1) {
         u.fleeT = 40; // 20 次更新内脱离接触
         const ang = Math.atan2(u.y - enemy.y, u.x - enemy.x);
-        u.tx = Math.max(1, Math.min(W - 2, u.x + Math.cos(ang) * 5));
-        u.ty = Math.max(1, Math.min(H - 2, u.y + Math.sin(ang) * 5));
+        u.tx = Math.max(1, Math.min(W - 2, u.x + fdCos(ang) * 5));
+        u.ty = Math.max(1, Math.min(H - 2, u.y + fdSin(ang) * 5));
         this.moveUnit(u, 1.2);
         return;
       }
@@ -5854,8 +5864,8 @@ export class GameEngine {
         // 伤重脱离：劣势散兵撤出战斗保全性命（撤离期间 fleeT 冷却，脱离接触）
         u.fleeT = 50;
         const ang = Math.atan2(u.y - enemy.y, u.x - enemy.x);
-        u.tx = Math.max(1, Math.min(W - 2, u.x + Math.cos(ang) * 6));
-        u.ty = Math.max(1, Math.min(H - 2, u.y + Math.sin(ang) * 6));
+        u.tx = Math.max(1, Math.min(W - 2, u.x + fdCos(ang) * 6));
+        u.ty = Math.max(1, Math.min(H - 2, u.y + fdSin(ang) * 6));
         this.moveUnit(u, 1.15);
         return;
       }
@@ -5869,8 +5879,8 @@ export class GameEngine {
         if (stance === 2) {
           // 风筝带（0.7×射程）内且战且退；带外站桩吟唱（旧版无条件后撤会自行退出射程 —— 震荡根治）
           const ang = Math.atan2(u.y - enemy.y, u.x - enemy.x);
-          u.tx = Math.max(1, Math.min(W - 2, u.x + Math.cos(ang) * 3));
-          u.ty = Math.max(1, Math.min(H - 2, u.y + Math.sin(ang) * 3));
+          u.tx = Math.max(1, Math.min(W - 2, u.x + fdCos(ang) * 3));
+          u.ty = Math.max(1, Math.min(H - 2, u.y + fdSin(ang) * 3));
           this.moveUnit(u, 0.6);
         }
       } else if (bowRange > 0 && enemyD > 1.4 && enemyD <= bowRange) {
@@ -5890,8 +5900,8 @@ export class GameEngine {
         if (stance === 2) {
           // 近距风筝带（0.45×射程）内拉开距离 —— 网络连续判定替代硬阈值
           const ang = Math.atan2(u.y - enemy.y, u.x - enemy.x);
-          u.tx = Math.max(1, Math.min(W - 2, u.x + Math.cos(ang) * 3));
-          u.ty = Math.max(1, Math.min(H - 2, u.y + Math.sin(ang) * 3));
+          u.tx = Math.max(1, Math.min(W - 2, u.x + fdCos(ang) * 3));
+          u.ty = Math.max(1, Math.min(H - 2, u.y + fdSin(ang) * 3));
           this.moveUnit(u, 0.7);
         }
       } else if (enemyD < (def.reach ?? 0.9)) {
@@ -6083,8 +6093,8 @@ export class GameEngine {
       } else if (stance === 2 && (rd || bowRange > 0)) {
         // 射程死区（近到无法开火、远于触及）：网络判定拉开距离恢复射程（旧版会一头撞进近战）
         const ang = Math.atan2(u.y - enemy.y, u.x - enemy.x);
-        u.tx = Math.max(1, Math.min(W - 2, u.x + Math.cos(ang) * 3));
-        u.ty = Math.max(1, Math.min(H - 2, u.y + Math.sin(ang) * 3));
+        u.tx = Math.max(1, Math.min(W - 2, u.x + fdCos(ang) * 3));
+        u.ty = Math.max(1, Math.min(H - 2, u.y + fdSin(ang) * 3));
         this.moveUnit(u, 0.8);
       } else {
         if (!u.detour) { u.tx = enemy.x; u.ty = enemy.y; } // 绕行期间不覆写（卡死自愈）
@@ -6288,7 +6298,7 @@ export class GameEngine {
             for (let cx2 = Math.max(0, gx - 3); cx2 <= Math.min(31, gx + 3); cx2++) {
               const c = this.preyGrid[cy2 * 32 + cx2];
               if (c <= 0) continue;
-              const d = Math.hypot(cx2 - gx, cy2 - gy);
+              const d = fdHypot(cx2 - gx, cy2 - gy);
               if (d < 0.9) continue; // 本区已有猎（在嗅觉内却没扫到 —— 等下一轮）
               const score = c / (1 + d * 0.8);
               if (score > bestScore) { bestScore = score; bestCell = cy2 * 32 + cx2; }
@@ -6548,7 +6558,7 @@ export class GameEngine {
         const b = this.buildings[this.bIdx.get(i) ?? -1];
         if (!b || b.civ === u.civ) continue;
         if (u.civ >= 0 && !this.atWar(u.civ, b.civ)) continue;
-        const d = Math.hypot(xx - u.x, yy - u.y);
+        const d = fdHypot(xx - u.x, yy - u.y);
         if (d < bestD) { bestD = d; best = i; }
       }
     }
@@ -6562,7 +6572,7 @@ export class GameEngine {
     for (const b of this.buildings) {
       if (b.civ === u.civ) continue;
       if (u.civ < 0 || !this.atWar(u.civ, b.civ)) continue;
-      const d = Math.hypot(b.x - u.x, b.y - u.y);
+      const d = fdHypot(b.x - u.x, b.y - u.y);
       if (d < bestD) { bestD = d; best = b; }
     }
     return best;
@@ -6574,7 +6584,7 @@ export class GameEngine {
     let bestD = Infinity;
     for (const b of this.buildings) {
       if (b.civ !== u.civ || b.kind !== kind) continue;
-      const d = Math.hypot(b.x - u.x, b.y - u.y);
+      const d = fdHypot(b.x - u.x, b.y - u.y);
       if (d < bestD) { bestD = d; best = b; }
     }
     return best;
@@ -6718,7 +6728,7 @@ export class GameEngine {
         if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
         const i = idx(xx, yy);
         if (this.fire[i] <= 0) continue;
-        const d = Math.hypot(xx + 0.5 - u.x, yy + 0.5 - u.y);
+        const d = fdHypot(xx + 0.5 - u.x, yy + 0.5 - u.y);
         if (d >= bestD) continue;
         // 响应条件：火烧本国领土 / 烧本国建筑 / 贴身自保（<2.2 格）
         const own = u.civ >= 0 && (this.owner[i] === u.civ || (this.building[i] > 0 && this.buildings[this.bIdx.get(i) ?? -1]?.civ === u.civ));
@@ -6752,7 +6762,7 @@ export class GameEngine {
     for (const i of this.damagedSet) {
       const b = this.buildings[this.bIdx.get(i) ?? -1];
       if (!b || b.civ !== u.civ) continue;
-      const d = Math.hypot(b.x + 0.5 - u.x, b.y + 0.5 - u.y);
+      const d = fdHypot(b.x + 0.5 - u.x, b.y + 0.5 - u.y);
       if (d < bestD) { bestD = d; best = i; }
     }
     return best;
@@ -8603,7 +8613,7 @@ export class GameEngine {
     if (u.civ < 0 || !this.civAtWar(u.civ)) return false;
     const dx = u.tx - u.x;
     const dy = u.ty - u.y;
-    const d = Math.hypot(dx, dy);
+    const d = fdHypot(dx, dy);
     if (d < 8) return false; // 近距离目标正常行军
     // 直线跨水采样：水面占比 ≥ 45% → 视为隔海（山阻不是跨海）
     let water = 0;
@@ -8639,7 +8649,7 @@ export class GameEngine {
       if (o === u || o.dead || o.boat || o.civ !== u.civ) continue;
       const ojob = o.job ?? 0;
       if (ojob !== 2 && ojob !== 3) continue;
-      if (Math.hypot(o.x - u.x, o.y - u.y) > 6) continue;
+      if (fdHypot(o.x - u.x, o.y - u.y) > 6) continue;
       // 同编队：目标一致（驶向同一敌国建筑 → 抵达后自然汇合攻城）
       board(o);
       fleet++;
@@ -8701,7 +8711,7 @@ export class GameEngine {
     const def = RACES[u.race];
     const dx = u.tx - u.x;
     const dy = u.ty - u.y;
-    const d = Math.hypot(dx, dy);
+    const d = fdHypot(dx, dy); // v1.5 fdlibm：与内核 move_unit 同源（Math.hypot 的 V8 缩放法有 35% 末位位差——跨路径位等根因）
     if (d < 0.05) return;
     // 寒冻（暴风雪）：移速锐减的踱步；诅咒：紫霾缠身寸步难行
     let step = u.speed * 2 * mul * (u.chill ? 0.55 : 1) * (u.curse ? 0.75 : 1);
@@ -15743,6 +15753,7 @@ export class GameEngine {
     // WASM 敌我标志缓存失效 + JS 敌意 LUT 清空（hostile/isCiv 变化波及敌我判定）
     if (d.hostile !== before.hostile || d.isCiv !== before.isCiv) {
       WB.invalidateRaceFlags();
+      WBB.invalidateRaceTables(); // v1.5：批内核种族表同步失效（旗标重灌 + LUT 清理）
       this.enemyLut.clear();
     }
     // 图鉴联动：该种族源自图鉴 → 库内属性同步（编辑处处生效）
@@ -15821,6 +15832,7 @@ export class GameEngine {
     }
     if (before.hostile !== orig.hostile || before.isCiv !== orig.isCiv) {
       WB.invalidateRaceFlags();
+      WBB.invalidateRaceTables(); // v1.5：批内核种族表同步失效（旗标重灌 + LUT 清理）
       this.enemyLut.clear();
     }
     for (const [uid, rid] of this.creationRaceIds) {
@@ -15878,6 +15890,7 @@ export class GameEngine {
     }
     this.itemMods.clear();
     WB.invalidateRaceFlags();
+      WBB.invalidateRaceTables(); // v1.5：批内核种族表同步失效（旗标重灌 + LUT 清理）
     this.enemyLut.clear();
   }
 
@@ -16694,7 +16707,7 @@ export class GameEngine {
       if (o === u || o.infected || o.dead) continue;
       if (RACES[o.race].undead) continue;
       if (o.trait && TRAITS[o.trait]?.immune) continue; // 免疫特质者不染疫
-      if (Math.hypot(o.x - u.x, o.y - u.y) < 1.8) {
+      if (fdHypot(o.x - u.x, o.y - u.y) < 1.8) {
         // 医学科技：文明国民的瘟疫抗性（医士隔离染疫者）
         if (o.civ >= 0 && this.rng() < this.techModsOf(o.civ).plague) {
           o.infected = true;
@@ -20529,6 +20542,7 @@ export class GameEngine {
       }
       if (rmodsSave.length > 0) {
         WB.invalidateRaceFlags();
+      WBB.invalidateRaceTables(); // v1.5：批内核种族表同步失效（旗标重灌 + LUT 清理）
         this.enemyLut.clear();
       }
     }

@@ -169,6 +169,7 @@ class WbSpatial {
     this.raceCount = -1;
   }
 
+
   private ensureWorld(engine: GameEngine): boolean {
     if (!this.active() || !this.ex) return false;
     if (this.bw === engine.bw && this.bh === engine.bh && this.nu > 0) return true;
@@ -237,7 +238,9 @@ class WbSpatial {
         if (d.isCiv) f |= F_CIV;
         if (d.undead) f |= F_UNDEAD;
         if (d.predator) f |= F_PREDATOR;
-        if (id === 6 || id === 10 || id === 11 || id === 12 || id === 33 || id === 34 || id === 35 || id === 37) f |= F_HERBIVORE; // SHEEP/DEER/PENGUIN/CAMEL + CHICKEN/PIG/RABBIT/FISH
+        // 【v1.5 parity 根因二号修复】草食位以引擎谓词为单一真相源 —— 旧硬编码列表缺 Apollo 全库食草层
+        //   （牛44/鸭46/猴48/山羊49/象50/斑马52/袋鼠54/蛙58——17 新动物在内核里不是猎物，捕食链全面错位）
+        if (engine.isHerbivoreRace(id)) f |= F_HERBIVORE;
         if (d.flying) f |= 32; // 飞行位：rust 地形伤害豁免读 f1 bit32（units.rs 水伤害检查）—— 之前漏写导致巨龙/天使在批内核下被“溺水”
         this.vRaceFlags[id] = f;
       }
@@ -615,6 +618,14 @@ class WbBatch {
   private bootPromise: Promise<boolean> | null = null;
   private bw = -1; private bh = -1; private nu = 0;
   private tablesVersion = -1;
+  /** v1.5：种族集签名（RACES 键数:dynRaces 数）—— 变化即重灌种族表（种化增量） */
+  private raceSig = '';
+
+  /** v1.5 parity：种族旗标失效（工坊原地编辑 / eco 改写后调用 —— 与 WB.invalidateRaceFlags 成对）。
+   *  下次 packTables 强制重灌种族表 + 清敌意 LUT。 */
+  invalidateRaceTables(): void {
+    this.raceSig = '';
+  }
   private weightsVersion = -1;
   private traitsKeyCache = '';
   private firstPoolVersion = -1;
@@ -650,6 +661,8 @@ class WbBatch {
   private vUsep!: Uint8Array; private vUrad!: Float64Array;
   // v1.3.2 Phase 2：列脏位表视图（Uint32Array(2*NU)：[2i]=lo 热列 [2i+1]=hi meta 列）
   private vColmask!: Uint32Array;
+  // v1.5 parity：搁浅计数热列视图
+  private vBeachT!: Float64Array;
   private aCtl!: Float64Array; private aPs!: Float64Array; private aSt!: Float64Array;
   private aMoist!: Float32Array; private aAsh!: Float32Array; private aSst!: Float32Array; private aFlood!: Float32Array;
   private aRain!: Uint8Array; private aEff!: Uint32Array; private phyList!: Uint32Array;
@@ -667,7 +680,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 5) throw new Error('wbcore v5 mismatch'); // v1.3.2：列级脏位（旧 wasm 无 COLMASK 段不打位——必须成对更新）
+        if (ex.wb_version() !== 8) throw new Error('wbcore v8 mismatch'); // v1.5：+SWAMP 地形位/冷血/季节（成对更新）
         this.ex = ex;
         this.ready = true;
       } catch (e) {
@@ -741,6 +754,8 @@ class WbBatch {
     this.vUrad = new Float64Array(m, A(OFF_URAD), NU);
     // v1.3.2 Phase 2：列脏位表视图
     this.vColmask = new Uint32Array(m, A(OFF_COLMASK), NU * 2);
+    // v1.5 parity：搁浅计数列（OFF_UBEACHT=170）
+    this.vBeachT = new Float64Array(m, A(170), NU);
     this.aCtl = new Float64Array(m, A(OFF_ATMCTL), 16);
     this.aPs = new Float64Array(m, A(OFF_ATMPS), 32);
     this.aSt = new Float64Array(m, A(OFF_ATMST), 24);
@@ -809,7 +824,15 @@ class WbBatch {
         if (k === 'musket' || k === 'rifle') gunbm[i >> 5] |= 1 << (i & 31);
         if (k === 'laser_rifle') beambm[i >> 5] |= 1 << (i & 31);
       });
-      new Int32Array(m, A(OFF_TBIN), 1)[0] = keys.length;
+      // v1.5 parity 根因七号补齐：肉块伪物品注册（'meat' 不在 ITEM_DEFS——引擎直推裸 kind；
+      //   旧镜像 itK=-1 使内核捡食分支永不可达。伪 id 进 itemIds/TBIN；槽位 -1 防御性跳过装备路径）
+      if (!this.itemIdMap.has('meat') && keys.length < MAX_ITEMDEFS) {
+        const meatIdx = keys.length;
+        this.itemIdMap.set('meat', meatIdx);
+        this.itemIds[meatIdx] = 'meat';
+        tbi[meatIdx * 12 + 11] = -1; // 无槽：装备路径防御性跳过（肉块分支在其前）
+      }
+      new Int32Array(m, A(OFF_TBIN), 1)[0] = Math.min(MAX_ITEMDEFS, this.itemIdMap.size);
     }
     // —— FIRST 名池（静态：仅首灌；24B 定长条目 [len][bytes×23]）——
     if (this.firstPoolVersion !== 1) {
@@ -835,7 +858,12 @@ class WbBatch {
       this.firstPoolVersion = 1;
     }
     // —— 家族词表（FAM_PRE/POST 静态：私有静态成员经括号访问）——
-    if (this.tablesVersion !== 1) {
+    // 【v1.5 parity】种族集签名门：种化/造物新增种族后 TBR/TBF/RACE_FLAGS/WILDCAP 增量重灌
+    //   （旧版 tablesVersion 单门只在首灌执行 —— 中途种化的新种族在内核里 repro=0/TBF 全零，行为静默漂移）
+    const raceSig = Object.keys(RACES).length + ':' + engine.dynRaces.size;
+    const tableRefresh = this.tablesVersion !== 1 || this.raceSig !== raceSig;
+    if (tableRefresh) {
+      this.raceSig = raceSig;
       const GE = engine.constructor as unknown as Record<string, string[]>;
       const pre = GE['FAM_PRE'], post = GE['FAM_POST'];
       const famp = new Uint8Array(m, A(OFF_FAMP), 1024);
@@ -860,7 +888,8 @@ class WbBatch {
         if (d.isCiv) f1 |= 2;
         if (d.undead) f1 |= 4;
         if (d.predator) f1 |= 8;
-        if (id === 6 || id === 10 || id === 11 || id === 12 || id === 33 || id === 34 || id === 35 || id === 37) f1 |= 16; // SHEEP/DEER/PENGUIN/CAMEL + CHICKEN/PIG/RABBIT/FISH
+        // 【v1.5 parity 根因二号修复】同 Stage-1：引擎谓词单一真相源（含 Apollo 食草层 + dynRaces eco 链）
+        if (engine.isHerbivoreRace(id)) f1 |= 16;
         // 飞行位：与 Stage-1 语义一致（rust 水伤害豁免读 f1 bit32）——
         // 水生单位同样置位（部署版 wasm 的水伤害豁免只认此位：鱼/龟/鲨在水中被内核 -4/tick 溺杀的根因；
         // 移动约束在 tbf byte0 —— 不给水生置位，游动仍受限水域）
@@ -872,6 +901,8 @@ class WbBatch {
         if (d.flying) f2 |= 32;
         if (d.aquatic) f2 |= 64;
         if (d.sandswim) f2 |= 128;
+        if (d.beach) f2 |= 4; // v1.5 parity：滩栖位（繁衍搁浅闸「非滩栖」判据——蟹 exempt）
+        if (d.coldBlood) f2 |= 8; // v1.5 parity：冷血位（moveUnit 冬季减速 ×0.6——蝎/蛇/蜥蜴人等）
         tbf[id * 2 + 1] = f2;
         // 飞行移动位：rust moveUnit 的自由飞行分支读 TBF byte0 bit32（units.rs L1701）——
         // 之前漏写导致批内核下飞行单位（巨龙/天使）按"游泳 passTile"移动，与 JS 路径发散
@@ -884,8 +915,10 @@ class WbBatch {
         tbj[i * 5 + 3] = j.weight; tbj[i * 5 + 4] = j.ranged ?? 0;
       });
       // —— 地形掩码 TBT ——
+      // 【v1.5 parity 根因十号修复】SWAMP(11) 补注册——旧表只到 10，沼泽在内核里 bit0 未置
+      //   （不可通行：羊 924 实证 js 走 x / wasm 拦 x）；沼泽：可走·非水·不可燃·不可建（与 js 判据一致）
       const tbt = new Uint8Array(m, A(OFF_TBT), 16);
-      const TS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+      const TS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
       for (const t of TS) {
         let bits = 0;
         const water = t === 0 || t === 1;
@@ -921,7 +954,10 @@ class WbBatch {
       // （实测 1220 时总单位顶格 1219：鱼 280 + 龟 90 + 蟹 90 已 460，陆生繁衍被挤到贴边）
       const misc = new Int32Array(m, A(OFF_MISC), 32);
       misc[0] = 2400; misc[1] = 900 + 520;
+      misc[3] = this.itemIdMap.get('meat') ?? -1; // v1.5 parity：肉块物品 id（内核捡食分支）
       this.tablesVersion = 1;
+      // 旗标可能变化（eco 编辑/新种族继承链）：敌意 LUT 陈旧条目清理（256KB memset，种族集变化时偶发）
+      (this.ex as unknown as { wb_lut_clear?: () => void } | null)?.wb_lut_clear?.();
     }
     // 【用户钦定修复】野生生物繁殖倍率：种族表 repro 列每 tick 刷新（滑杆热生效）——
     // 非文明种族封顶 min(自身 repro, 倍率 × 繁殖基准数 civSlowestRepro())，文明种族原值直装。
@@ -1170,6 +1206,7 @@ class WbBatch {
       this.wildDirty = false;
     }
     this.cF64(OFF_GRASS, 1)[0] = engine.grassTiles;
+    this.cF64(173, 1)[0] = engine.nature.season; // v1.5 parity：季节（OFF_SEASON——冷血冬滞判据）
     this.cF64(OFF_DAYPH, 1)[0] = engine.dayPhase();
     this.cF64(OFF_REPRM, 1)[0] = engine.nature.reproMul();
     const prey = this.cU16(OFF_PREY, 640);
@@ -1221,6 +1258,7 @@ class WbBatch {
       R.fd[i] = u.food ?? NaN; R.breath[i] = u.breath;
       R.lx[i] = u.lx ?? NaN; R.ly[i] = u.ly ?? NaN;
       R.hurt[i] = u.hurt ?? 0; R.detour[i] = u.detour ?? NaN; // 瞬态列 NaN=undefined 哨兵（三态保真）
+      this.vBeachT[i] = u.beachT ?? 0; // v1.5 parity：搁浅计数（繁衍闸输入；beachedAquaticTick 每拍维护）
       R.inf[i] = u.infected ? 1 : 0; R.flip[i] = u.flip ? 1 : 0;
       R.chill[i] = u.chill ?? NaN;
       // v0.99 A3：软分离镜像列（可分离标志 + 碰撞半径 —— 与 engine.ts separable/bodyRadius 逐字同步；
@@ -1344,7 +1382,41 @@ class WbBatch {
   /** Task 50：上次 pack 时的单位数（packSail 一致性守卫 —— spawn 增行时退化到截面化 lite pack） */
   private lastPackN = -1;
 
-  getRng(): number { return this.vRng[0]; }
+  getRng(): number {
+    // 【v1.5 parity 根因十二号修复】归一有符号：JS 路径的 rngA 经 |0 恒为 [-2^31, 2^31)，
+    // 旧版直读 Uint32Array 得无符号值——同一位形不同数字表示（2944739406 vs -1350227890），
+    // 官方 parity 门按字符串比对 rngA → 符号位一翻转即假阳性「分歧」（v0.98 台账首字节差实为表示差）
+    return this.vRng[0] | 0;
+  }
+
+  // ═══════ v1.5 跨路径 parity 诊断仪器：逐 draw 追踪（生产恒关 —— 仅 diag-drawseq 使用）═══════
+  /** 开启/关闭追踪（开启即清零；wbcore v6 导出） */
+  traceCtrl(on: boolean): void {
+    const ex = this.ex as unknown as { wb_trace_ctrl?: (v: number) => void } | null;
+    ex?.wb_trace_ctrl?.(on ? 1 : 0);
+  }
+  /** 读取追踪流：draws=每 rng 推进后的状态 u32；marks=[slot, 起始状态, draw游标]×N；scans=敌扫描；posts=批后位置 */
+  traceDump(): { draws: Uint32Array; marks: Uint32Array; scans: Uint32Array; posts: Uint32Array } {
+    const ex = this.ex as unknown as {
+      wb_trace_len?: () => number;
+      wb_tracem_len?: () => number;
+      wb_off?: (id: number) => number;
+      wb_arena_ptr?: () => number;
+      memory: { buffer: ArrayBuffer };
+    } | null;
+    if (!ex || !ex.wb_trace_len || !ex.wb_tracem_len) return { draws: new Uint32Array(0), marks: new Uint32Array(0), scans: new Uint32Array(0), posts: new Uint32Array(0) };
+    const dn = ex.wb_trace_len();
+    const mn = ex.wb_tracem_len();
+    const base = ex.wb_arena_ptr!();
+    const mem = ex.memory.buffer;
+    const draws = new Uint32Array(mem, base + ex.wb_off!(168), dn).slice();
+    const marks = new Uint32Array(mem, base + ex.wb_off!(169), mn * 3).slice();
+    const scansLen = (ex as unknown as { wb_traces_len?: () => number }).wb_traces_len?.() ?? 0;
+    const scans = new Uint32Array(mem, base + ex.wb_off!(171), scansLen * 4).slice();
+    const postsLen = (ex as unknown as { wb_tracep_len?: () => number }).wb_tracep_len?.() ?? 0;
+    const posts = new Uint32Array(mem, base + ex.wb_off!(172), postsLen * 5).slice();
+    return { draws, marks, scans, posts };
+  }
 
   // ══════════ v0.99 A3：物理软分离内核（镜像网格 → 移动清单回写）══════════
   /** 本 tick 镜像是否已 pack（物理内核前置条件 —— grid/热列新鲜度） */
@@ -1442,6 +1514,7 @@ class WbBatch {
     R.fd[slot] = u.food ?? NaN; R.breath[slot] = u.breath;
     R.lx[slot] = u.lx ?? NaN; R.ly[slot] = u.ly ?? NaN;
     R.hurt[slot] = u.hurt ?? 0; R.detour[slot] = u.detour ?? NaN;
+    this.vBeachT[slot] = u.beachT ?? 0;
     R.inf[slot] = u.infected ? 1 : 0; R.flip[slot] = u.flip ? 1 : 0;
     R.chill[slot] = u.chill ?? NaN;
     let cx = (u.x / 4) | 0; let cy = (u.y / 4) | 0;
@@ -1642,6 +1715,7 @@ class WbBatch {
           else if (textOp === 4) opts.text = '闪';
           else if (textOp === 5) opts.text = (textArg ? '暴' : '') + '-' + Math.round(dmg);
           else if (textOp === 6) opts.text = this.itemIds[textArg] ?? '';
+          else if (textOp === 7) opts.text = '饱'; // v1.5 parity：肉块捡食饱食提示
           { // 【性能 v1.4】minor 出生即定型（与 fx() 同集合 FX_MINOR_KINDS）
             const ek = FX_KINDS[kind] as never;
             const eff: Effect = { kind: ek, x, y, x0: hasOpts ? x0 : x, y0: hasOpts ? y0 : y, r: 1, age: 0, ttl, seed: 0, dir: 0, ...(opts as object) };
