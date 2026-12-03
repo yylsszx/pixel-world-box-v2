@@ -484,6 +484,8 @@ const OFF_DIRTY = 126, OFF_DLIST = 127, OFF_DLISTN = 128, OFF_BATCHR = 129;
 const OFF_TBR = 130, OFF_TBF = 131, OFF_TBJ = 132, OFF_TBI = 133, OFF_TBIN = 134;
 const OFF_FRSTOFF = 135, OFF_FRSTN = 136, OFF_FRSTP = 137, OFF_FAMP = 138, OFF_TBT = 139, OFF_MLOOT = 140;
 const OFF_NEUCALL = 141, OFF_COLEN = 142, OFF_DMGL = 143, OFF_DMGN = 144, OFF_FIREN = 145;
+// v1.5.1 神力通道 + 睡眠链（wb_version 9 段表尾追加）
+const OFF_USLEEP = 174, OFF_USTASIS = 175, OFF_UHASTE = 176, OFF_UGRAB = 177, OFF_DANGN = 178, OFF_DANG = 179;
 const OFF_WILDCAP = 146, OFF_MONCAP = 147, OFF_MISC = 148, OFF_TBHP = 149, OFF_GUNBM = 150, OFF_BEAMBM = 151;
 // —— v0.99 性能内核段（与 rust-core/src/lib.rs 末尾追加段一一对应；旧段偏移不变） ——
 const OFF_USEP = 152, OFF_URAD = 153;
@@ -518,9 +520,9 @@ export const WP_ALL = 511;
 const ACT_FX = 1, ACT_FX_EVICT = 2, ACT_SND = 3, ACT_EVT = 4, ACT_TOAST = 5, ACT_TERRAIN = 6;
 const ACT_IGNITE = 7, ACT_FIRE_CLEAR = 8, ACT_BHP = 9, ACT_DMG_ADD = 10, ACT_DMG_DEL = 11, ACT_CIV = 12;
 const ACT_SPAWN = 13, ACT_FAM_NEW = 14, ACT_FAM_MILE = 15, ACT_FAM_ONKILL = 16, ACT_BATTLE = 17;
-const ACT_WARKILL = 18, ACT_ITEM_DEL = 19, ACT_CNT = 20, ACT_TELEM = 21, ACT_CORPSE = 22, ACT_BLOOD = 23;
+const ACT_WARKILL = 18, ACT_ITEM_DEL = 19, ACT_CNT = 20, ACT_TELEM = 21, ACT_CORPSE = 22, ACT_BLOOD = 23; const ACT_WAKE = 24;
 
-const FX_KINDS = ['', 'bless', 'curse', 'water', 'hammer', 'hit', 'spawn', 'skull', 'explosion', 'blood', 'dmg', 'heart', 'coin', 'dust', 'tsunami', 'fireball', 'arrow', 'bullet', 'laser'];
+const FX_KINDS = ['', 'bless', 'curse', 'water', 'hammer', 'hit', 'spawn', 'skull', 'explosion', 'blood', 'dmg', 'heart', 'coin', 'dust', 'tsunami', 'fireball', 'arrow', 'bullet', 'laser', 'frost']; // v1.5.1 +frost（凝滞冻尘）
 const TXTS = ['', '吞噬', '石化', '毒', '闪'];
 const EVTS: Record<number, (p: ActReader) => void> = {};
 const SNDS = ['', 'place', 'coin'];
@@ -554,7 +556,7 @@ interface WbUnitRowViews {
   chill: Float64Array; fleet: Float64Array; bless: Float64Array; curse: Float64Array; fert: Float64Array; detour: Float64Array; hurt: Float64Array;
   job: Int32Array; trait: Int32Array; inf: Uint8Array; flip: Uint8Array; par: Uint8Array; boat: Uint8Array;
   btl: Int32Array; cvn: Int32Array; army: Int32Array; gear: Int32Array; gene: Float64Array; fam: Int32Array; fgn: Int32Array;
-  name: Uint8Array; gln: Int32Array; gids: Int32Array; gval: Float64Array;
+  name: Uint8Array; gln: Int32Array; gids: Int32Array; gval: Float64Array;  stasis: Float64Array; haste: Float64Array;
 }
 
 export interface BatchResult {
@@ -663,6 +665,8 @@ class WbBatch {
   private vColmask!: Uint32Array;
   // v1.5 parity：搁浅计数热列视图
   private vBeachT!: Float64Array;
+  // v1.5.1 神力通道 + 睡眠链热列视图
+  private vUsleep!: Uint8Array; private vUgrab!: Uint8Array;
   private aCtl!: Float64Array; private aPs!: Float64Array; private aSt!: Float64Array;
   private aMoist!: Float32Array; private aAsh!: Float32Array; private aSst!: Float32Array; private aFlood!: Float32Array;
   private aRain!: Uint8Array; private aEff!: Uint32Array; private phyList!: Uint32Array;
@@ -680,7 +684,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 8) throw new Error('wbcore v8 mismatch'); // v1.5：+SWAMP 地形位/冷血/季节（成对更新）
+        if (ex.wb_version() !== 9) throw new Error('wbcore v9 mismatch'); // v1.5.1：TBJ 9 职（段偏移 +80B——成对更新）
         this.ex = ex;
         this.ready = true;
       } catch (e) {
@@ -741,7 +745,11 @@ class WbBatch {
       fgn: new Int32Array(m, A(OFF_UFGN), NU), name: new Uint8Array(m, A(OFF_UNAME), NU * 32),
       gln: new Int32Array(m, A(OFF_UGLN), NU), gids: new Int32Array(m, A(OFF_UGIDS), NU * 8),
       gval: new Float64Array(m, A(OFF_UGVAL), NU * 8),
+      stasis: new Float64Array(m, A(OFF_USTASIS), NU), // v1.5.1 神力通道（凝滞倒计时——内核自减写回）
+      haste: new Float64Array(m, A(OFF_UHASTE), NU), // v1.5.1（奔流充能——批内双心跳）
     };
+    this.vUsleep = new Uint8Array(m, A(OFF_USLEEP), NU);
+    this.vUgrab = new Uint8Array(m, A(OFF_UGRAB), NU);
     this.gTerr = new Uint8Array(m, A(OFF_TERR), TILES);
     this.gFire = new Uint8Array(m, A(OFF_FIREG), TILES);
     this.gRad = new Uint8Array(m, A(OFF_RAD), TILES);
@@ -909,7 +917,7 @@ class WbBatch {
         if (d.flying) tbf[id * 2] |= 32;
       }
       // —— 职业 TBJ ——
-      const tbj = new Float64Array(m, A(OFF_TBJ), 7 * 5);
+      const tbj = new Float64Array(m, A(OFF_TBJ), 9 * 5); // v1.5.1：9 职（贵族/国王入段——与内核 rollJob 0..9 同构）
       JOBS.forEach((j, i) => {
         tbj[i * 5 + 0] = j.hpMul; tbj[i * 5 + 1] = j.dmgMul; tbj[i * 5 + 2] = j.speedMul;
         tbj[i * 5 + 3] = j.weight; tbj[i * 5 + 4] = j.ranged ?? 0;
@@ -1259,6 +1267,11 @@ class WbBatch {
       R.lx[i] = u.lx ?? NaN; R.ly[i] = u.ly ?? NaN;
       R.hurt[i] = u.hurt ?? 0; R.detour[i] = u.detour ?? NaN; // 瞬态列 NaN=undefined 哨兵（三态保真）
       this.vBeachT[i] = u.beachT ?? 0; // v1.5 parity：搁浅计数（繁衍闸输入；beachedAquaticTick 每拍维护）
+      // v1.5.1 神力通道 + 睡眠链：熟睡/凝滞/奔流/抓取门输入列（内核早退门读——位等 js updateUnit 门）
+      this.vUsleep[i] = u.sleep ? 1 : 0;
+      R.stasis[i] = u.stasis ?? NaN;
+      R.haste[i] = u.haste ?? NaN;
+      this.vUgrab[i] = (u.grab ?? 0) > 0 ? 1 : 0;
       R.inf[i] = u.infected ? 1 : 0; R.flip[i] = u.flip ? 1 : 0;
       R.chill[i] = u.chill ?? NaN;
       // v0.99 A3：软分离镜像列（可分离标志 + 碰撞半径 —— 与 engine.ts separable/bodyRadius 逐字同步；
@@ -1425,6 +1438,20 @@ class WbBatch {
 
   /** 软分离一步：Rust 桶式两两互推 → 移动清单 x/y 拷回 JS 单位（在 unitsReap 之前调用 —— 槽位与 pack 行对齐）。
    *  返回互推对数；-1 = 内核不可用（调用方走 JS 原路径）。 */
+  /** v1.5.1 夜患名册灌包（sleepTick 每 4 tick 调用——白昼传空册即清零；内核睡眠门 dangerNear 读）。
+   *  条目布局：4×f64 = [x, y, civId(-2=野性敌意), predFlag]（与 units.rs dang_near 同构）。 */
+  packDang(dang: { x: number; y: number }[], dangCiv: number[], dangPred: boolean[]): void {
+    if (!this.ready || this.failed || !this.ex) return;
+    const n = Math.min(dang.length, 512);
+    const dn = this.cU32(OFF_DANGN, 1);
+    dn[0] = n;
+    const d = this.cF64(OFF_DANG, 512 * 4);
+    for (let k = 0; k < n; k++) {
+      d[k * 4] = dang[k].x; d[k * 4 + 1] = dang[k].y;
+      d[k * 4 + 2] = dangCiv[k] ?? -2; d[k * 4 + 3] = dangPred[k] ? 1 : 0;
+    }
+  }
+
   physicsTick(engine: GameEngine): number {
     if (!this.mirrorFresh(engine)) return -1;
     const pairs = this.ex!.wb_physics_tick();
@@ -2019,6 +2046,13 @@ class WbBatch {
           }
           break;
         }
+        case ACT_WAKE: { // 8B: uId@4 —— 睡眠门内核侧惊醒（v1.5.1）：JS 清 sleep/goHome/goHomeAt
+          const uId = dv.getInt32(p + 4, true);
+          cur += 8;
+          const wu = engine.unitById.get(uId);
+          if (wu) { wu.sleep = undefined; wu.goHome = undefined; wu.goHomeAt = undefined; }
+          break;
+        }
         default:
           cur = n; // 未知动作：防御性终止
           break;
@@ -2155,6 +2189,8 @@ class WbBatch {
           } else { u.gIds = undefined; u.gVal = undefined; }
         }
         if (hi & 1024) u.maxAge = R.maxAge[i];
+        if (hi & 2048) { const st = R.stasis[i]; u.stasis = Number.isNaN(st) ? undefined : st; } // v1.5.1 colmask bit43
+        if (hi & 4096) { const ha = R.haste[i]; u.haste = Number.isNaN(ha) ? undefined : ha; } // v1.5.1 colmask bit44
         // 名缓存随行同步（Rust spawn 写入的名与 JS 对象一致化）
         if ((hi & 256) !== 0 && this.nameCacheStr[i] !== u.name) this.nameCacheStr[i] = undefined;
       }

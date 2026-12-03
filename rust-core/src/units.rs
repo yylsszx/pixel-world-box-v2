@@ -32,6 +32,7 @@ pub const ACT_CNT: u8 = 20;
 pub const ACT_TELEM: u8 = 21;
 pub const ACT_CORPSE: u8 = 22;
 pub const ACT_BLOOD: u8 = 23;
+pub const ACT_WAKE: u8 = 24; // v1.5.1：熟睡惊醒（睡眠门内核侧唤醒——JS 清 sleep/goHome/goHomeAt）
 
 // fx kind 注册表（TS 桥接侧同表）
 pub const FX_BLESS: u8 = 1;
@@ -52,6 +53,7 @@ pub const FX_FIREBALL: u8 = 15;
 pub const FX_ARROW: u8 = 16;
 pub const FX_BULLET: u8 = 17;
 pub const FX_LASER: u8 = 18;
+pub const FX_FROST: u8 = 19; // v1.5.1：凝滞冻尘（stasis 门微粒——与 js fx('frost') 同源）
 
 #[inline(always)]
 fn fx_is_minor(kind: u8) -> bool {
@@ -100,6 +102,7 @@ pub const BAIL_ATTACK_DEST: u32 = 3;
 pub const BAIL_CARAVAN: u32 = 4;
 pub const BAIL_BOAT_SETTLE: u32 = 5;
 pub const BAIL_FXOVER: u32 = 6;
+pub const BAIL_GRAB: u32 = 7; // v1.5.1：神之手指抓取/掷飞/眩晕——完整飞行状态机让位 JS
 
 // ep 索引
 const EP_REPRO: usize = 0;
@@ -1923,13 +1926,15 @@ fn spawn_unit(ctx: &mut Ctx, race: usize, x: f64, y: f64, civ: i32, gene: Option
         if job >= 0 {
             job
         } else {
+            // v1.5.1：9 职全遍历（与 js rollJob 的 JOBS.length=9 同构——旧 0..7 漏贵族(7)/国王(8)，
+            // 总权重 99≠100：同抽签双侧职业映射分裂（t512 首裂：js 掷贵族内核掷商人 → 子代 hp 74 vs 59））
             let mut total = 0f64;
-            for i in 0..7 {
+            for i in 0..9 {
                 total += f64_at(OFF_TBJ, i * 5 + JB_W);
             }
             let mut r = rng_next() * total;
             let mut picked = 0usize;
-            for i in 0..7 {
+            for i in 0..9 {
                 r -= f64_at(OFF_TBJ, i * 5 + JB_W);
                 if r <= 0.0 {
                     picked = i;
@@ -2251,6 +2256,34 @@ fn disembark(ctx: &mut Ctx, s: usize) -> Result<bool, u32> {
     Ok(true)
 }
 
+/// 夜患名册邻近（v1.5.1 睡眠门唤醒判据——js dangerNear 位等）。
+/// 名册由 sleepTick 每 4 tick 重灌（OFF_DANG：每条 4×f64 = x/y/civ/pred）；
+/// 交战国兵锋只对交战对象危险（ATWAR 位图——与 js atWar 同源）；绝望捕食者惊醒半径 3（门前一跃）。
+fn dang_near(s: usize) -> bool {
+    let n = (u32_at(OFF_DANGN, 0) as usize).min(512);
+    if n == 0 {
+        return false;
+    }
+    let ux = f64_at(OFF_UX, s);
+    let uy = f64_at(OFF_UY, s);
+    let uciv = i32_at(OFF_UCIV, s);
+    for k in 0..n {
+        let b = k * 4;
+        let dc = f64_at(OFF_DANG, b + 2) as i32;
+        if dc >= 0 && dc < 64 && uciv >= 0 && u8_at(OFF_ATWAR, dc as usize * 64 + uciv as usize) == 0 {
+            continue; // 非交战对象的敌军不入梦乡惊醒
+        }
+        let pred = f64_at(OFF_DANG, b + 3) != 0.0;
+        let rr = if pred { 3.0 } else { 6.0 };
+        let dx = f64_at(OFF_DANG, b) - ux;
+        let dy = f64_at(OFF_DANG, b + 1) - uy;
+        if dx * dx + dy * dy < rr * rr {
+            return true;
+        }
+    }
+    false
+}
+
 // ---------------- updateUnit 主体（2370-3147 位精确移植） ----------------
 /// 返回 Err(bail) 时：BAIL 区已填好（含 slot），上层停止批处理
 fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
@@ -2271,6 +2304,29 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
         set_f64_at(OFF_UHURT, s, f64_at(OFF_UHURT, s) - 1.0);
     }
     dirty(s);
+
+    // —— 神力通道三门（v1.5.1 内核贯通——与 js updateUnit 早退门逐字对齐；parity harness 无神力不可达，
+    //    真浏览器行为修复：抓取单位不再地面 AI、凝滞单位真冻结、奔流单位批内双心跳）——
+    // grab：神之手指抓取/掷飞/眩晕——完整飞行状态机（抛物线/撞山坠落/落地伤害/尘土/震屏）留 JS，
+    //   内核 bail 让位（爆炸面 = 自身热列 + fx → 轻量单行重灌；船预通道已在 JS 侧跑过同门）
+    if u8_at(OFF_UGRAB, s) != 0 {
+        return Err(BAIL_GRAB);
+    }
+    // stasis：时之凝滞——完全静止（不老/不饿/不接战；js L5536 位等：倒计时自减 + 冻尘微粒）
+    if truthy_f(f64_at(OFF_USTASIS, s)) {
+        set_f64_at(OFF_USTASIS, s, f64_at(OFF_USTASIS, s) - 2.0);
+        if fxp & FXP_AMB != 0 && rng_next() < 0.04 {
+            fx(ctx, FX_FROST, f64_at(OFF_UX, s), f64_at(OFF_UY, s), 14.0, 1.0, 0.0, 0.0, 0.0, -1, false, TXT_NONE, 0, false);
+        }
+        return Ok(());
+    }
+    // haste 充能自然耗尽（js L5546：if (u.haste) u.haste -= 2 —— 真值语义：0/undefined/NaN 不减）
+    {
+        let h = f64_at(OFF_UHASTE, s);
+        if !h.is_nan() && h != 0.0 {
+            set_f64_at(OFF_UHASTE, s, h - 2.0);
+        }
+    }
 
     // age（L2378）
     let age = f64_at(OFF_UAGE, s) + 2.0 / 40.0;
@@ -2503,6 +2559,30 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
     if f64_at(OFF_UHP, s) <= 0.0 {
         set_u8_at(OFF_UDEAD, s, 1);
         return Ok(());
+    }
+
+    // —— 昼夜节律：熟睡早退门（v1.5.1 内核真停摆——js L5663-5680 位等；#20/#34 梦游根除）——
+    //    睡眠者跳过索敌/AI/移动（衰老/饥饿/环境伤害已在上段照常结算——与 js 早退位逐字一致：
+    //    火灾不放过熟睡者）；唤醒三条件 + 夜患名册（名册由 sleepTick 每 4 tick 重灌——
+    //    js 逐帧兜底读的也是同一名册，两侧同 stale 窗口位等）；惊醒后落入本拍常规 AI。
+    if is_civ(race) && i32_at(OFF_UCIV, s) >= 0 {
+        let dp = f64_at(OFF_DAYPH, 0);
+        let night = dp > 0.545 && dp < 0.865;
+        if u8_at(OFF_USLEEP, s) != 0 {
+            let wake = !night
+                || f64_at(OFF_UHURT, s) > 0.0
+                || u_panic0(s) > 0.2
+                || dang_near(s);
+            if wake {
+                // ACT_WAKE：JS 侧清 sleep/goHome/goHomeAt（与 js 写点同语义）
+                if let Some(p) = ctx.act_reserve(8) {
+                    ctx.act_u8(p, ACT_WAKE);
+                    ctx.act_i32(p + 4, u32_at(OFF_UID, s) as i32);
+                }
+            } else {
+                return Ok(()); // 熟睡：本拍不索敌不工作不移动
+            }
+        }
     }
 
     // —— 扫描（L2487-2549）——
@@ -3814,6 +3894,21 @@ pub extern "C" fn wb_units_batch(from: u32, limit: u32) -> u32 {
             let trace_on = crate::trace_enabled();
             match update_unit(&mut ctx, i) {
                 Ok(()) => {
+                    // v1.5.1 时之奔流批内双心跳（js 主循环同构：首跳后 haste>0 且存活 → 立即第二跳；
+                    // 首跳内 haste 已自减 2——剩 2 以下不跳，与 js (u.haste ?? 0) > 0 逐字一致）
+                    if f64_at(OFF_UHASTE, i) > 0.0 && u8_at(OFF_UDEAD, i) == 0 && u8_at(OFF_UBOAT, i) == 0 {
+                        match update_unit(&mut ctx, i) {
+                            Ok(()) => {}
+                            Err(kind) => {
+                                set_u32_at(OFF_BAILK, 0, kind);
+                                set_u32_at(OFF_BAILS, 0, i as u32);
+                                set_u32_at(OFF_BAILL, 0, kind);
+                                set_i32_at(OFF_ACTN, 0, ctx.act_cur as i32);
+                                set_u32_at(OFF_BATCHR, 0, 2);
+                                return 2;
+                            }
+                        }
+                    }
                     if trace_on {
                         crate::trace_push_post(i as u32, f64_at(OFF_UX, i), f64_at(OFF_UY, i));
                     }

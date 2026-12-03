@@ -4627,6 +4627,7 @@ export class GameEngine {
     if (!night) {
       // 白昼/黄昏/破晓：全员唤醒（只碰带 sleep/goHome 标记的少数单位——归途也作废，天亮回家睡觉没意义）
       this.bedCnt.clear(); // 白天无人卧床（渲染层据此熄灭床铺夜态）
+      WBB.packDang(this.nightDang, this.nightDangCiv, this.nightDangPred); // v1.5.1：空册清零（内核门读 0）
       for (const u of this.units) {
         if (u.sleep) u.sleep = undefined;
         if (u.goHome != null) { u.goHome = undefined; u.goHomeAt = undefined; }
@@ -4662,6 +4663,9 @@ export class GameEngine {
       }
     }
     const nd = dang.length;
+    // v1.5.1 睡眠链内核化：夜患名册灌包（内核睡眠门 dangerNear 的输入——每 4 tick 重灌，
+    //   与 js 逐帧兜底 dangerNear 读同一名册：两侧同 stale 窗口，位等）
+    WBB.packDang(dang, dangCiv, dangPred);
     const bucket = (this.tickCount >> 2) & 3;
     this.bedCnt.clear(); // 熟睡住户按户清点（顺主循环一趟，零额外遍历）
     for (const u of this.units) {
@@ -4954,8 +4958,7 @@ export class GameEngine {
     this.ensureBuckets(); // v1.3 懒重建：软分离/击退是桶消费者
     const units = this.units;
     const n = units.length;
-    if (n < 2) { this._physKernelDone = false; return; }
-    const physDone = this._physKernelDone;
+    const physDone = n >= 2 ? this._physKernelDone : false;
     this._physKernelDone = false;
     const buckets = this.buckets;
     const bw = this.bw;
@@ -4997,9 +5000,16 @@ export class GameEngine {
       }
     }
     } // —— JS 兜底软分离结束（内核路径已在上文 unitsTickCore 完成） ——
+    // 【v1.5.1 跨路径相位序统一】收尸统一点：分离后、击退前。旧序 js 路径「收尸→分离」/
+    //   内核路径「分离→收尸」—— 当拍死而复生单位（僵尸病毒尸变/凤凰涅槃）在 js 侧以活态
+    //   参与软分离、内核侧以死态（UDEAD=1）被跳过，两侧物理行为分裂（t148 蛇-僵首裂根因）。
+    //   现两路径恒同序：单位→分离→收尸→击退。收尸后 units 数组已压缩，击退段重取引用。
+    this.unitsReap();
     // —— ② 受击击退：本 tick 新受重击（hurt 高 + 击退冷却完）且近旁有敌 → 沿敌向位移 ——
-    for (let i = 0; i < n; i++) {
-      const u = units[i];
+    const units2 = this.units; // 收尸后重取（数组已压缩；新生单位含在内）
+    const n2 = units2.length;
+    for (let i = 0; i < n2; i++) {
+      const u = units2[i];
       if (u.dead) continue;
       if ((u.kbCd ?? 0) > 0) { u.kbCd = (u.kbCd ?? 0) - 1; continue; }
       if ((u.hurt ?? 0) < 18) continue; // 新重击（近战 20 / 犰砸 24；旧伤衰减到 18 以下不再击）
@@ -5148,6 +5158,10 @@ export class GameEngine {
             if (pureSail) {
               // 船纯航行：只有该船自身热列 + fx/标量变动 —— 单行重灌（~0.01ms；守卫内建退化路径）
               WBB.packSail(this, r.slot);
+            } else if (r.kind === 7) {
+              // v1.5.1 神之手指：飞行状态机爆炸面 = 自身热列（x/y/hp/hurt/grab）+ fx —— 单行重灌
+              // （落地死亡 u.dead 由收尸通道处理；尘土/伤害数字经动作流回放）
+              WBB.packSail(this, r.slot);
             } else if (r.kind === 1 && u && !wasBoat) {
               // Task 50：虚拟船（商队单位）—— 接力段跑了完整 updateUnit（攻击/拾取/繁衍/商队转向），
               // 爆炸面 = 文明/家族/物品/战争位图 + 行（网格/建筑不触及：建筑伤害经箭矢 fx 延迟结算）
@@ -5204,7 +5218,12 @@ export class GameEngine {
             }
           }
         }
-        this.unitsReap();
+        // 【v1.5.1 跨路径相位序统一】收尸移至 physicsTick 分离段与击退段之间（与 JS 路径同点）——
+        //   根因 t148 蛇-僵首裂：js 路径旧序「单位→收尸→分离」让当拍尸变复活的单位（僵尸病毒 35%/
+        //   凤凰涅槃）以活态参与软分离；内核路径旧序「单位→分离→收尸」同单位以死态（UDEAD=1）被跳过
+        //   —— 两侧物理行为分裂（蛇-僵对 js 推开 wasm 不推，位置链永久分歧）。统一为「单位→分离→
+        //   收尸→击退」：内核物理仍在收尸前（槽位与 pack 行对齐的回写清单契约不破坏），JS 兜底分离
+        //   同样先于收尸 —— 当拍死而复生单位两侧恒以死态跳过本拍分离，行为逐位一致。
         wbAcc += performance.now() - tW1;
         if (stormFrom < 0) WBB.noteGood(); // 【v74】本轮无 guard 触发 → 退避计数衰减（风暴轮不计）
         const UP = this.uprof;
@@ -5227,7 +5246,7 @@ export class GameEngine {
         if (wbOn) WB.syncAfterUpdate(u);
       }
     }
-    this.unitsReap();
+    // 【v1.5.1】收尸移至 physicsTick（分离后、击退前）—— 见内核路径同注：跨路径相位序统一
     this.uprof.js = this.uprof.js * 0.9 + (performance.now() - jsT0) * 0.1;
   }
 
@@ -5242,6 +5261,14 @@ export class GameEngine {
         // 实证 36 tick hurt 恒 25）；直接 JS 接管，updateUnit 执行唯一一次 hurt--，
         // Rust 的孤儿写会被下一次重打包热列覆盖 —— 与纯 JS 路径位等。
         this.updateUnit(u);
+        // v1.5.1 奔流双心跳（js 主循环同构：首跳后 haste>0 且存活 → 第二跳——接力段与主循环同语义）
+        if ((u.haste ?? 0) > 0 && !u.dead) this.updateUnit(u);
+        break;
+      }
+      case 7: {
+        // v1.5.1 神之手指：抓取/掷飞/眩晕 bail——完整飞行状态机 JS 接管（抛物线/撞山坠落/落地伤害/尘土/震屏）
+        this.updateUnit(u);
+        if ((u.haste ?? 0) > 0 && !u.dead) this.updateUnit(u);
         break;
       }
       case 2: {

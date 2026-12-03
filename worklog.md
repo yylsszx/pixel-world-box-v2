@@ -1,5 +1,46 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-03 #102（Rust 终极迁移·神力通道贯通 + 睡眠链内核化 + parity 双根因）：官方门 147→632，升位 v1.6.0
+
+**用户指令**：完成 rust 终极迁移所有内容，JS 和其他仅作为必要链接，rust 是主体以后所有都是（高质高量），务必 push 和同步部署 cloudflare。
+
+**纲领口径**：#101 遗留池四项——跨路径 parity 长尾二期 / 夜间睡眠链内核移植 / haste·stasis·grab 三结构性缺口 / 性能主线（桶重建并入 pack2 与 SoA 终局）。本轮交付前三项全量 + parity 双根因根治；SoA 终局按纲领「parity 收敛后单独立项」既定路线转下期（parity 632/800 未收敛，先确定性后性能的纪律不变）。
+
+**前置：沙箱回收全量重建**：仓库工作区再次被回收（仅 node_modules 幸存）——GitHub API tarball 恢复 + git fetch 对齐远程 HEAD f7ab233（v1.5.0）+ rustup/wasm32 重装 + bun 装依赖；**复现构建验证：新工具链重编 wasm 与仓库二进制逐字节一致（git status 干净实证）后才开工**。
+
+**交付一：跨路径 parity 双根因（官方门 tick 147 → 632 位级一致，4.3×）**
+- **根因 A（t147 蛇-僵首裂）——收尸相位序分歧**：js 路径旧序「单位→收尸→分离」vs 内核路径「单位→分离→收尸」——当拍死而复生单位（僵尸病毒 35% 尸变/凤凰涅槃）在 js 侧以活态参与软分离、内核侧以死态（UDEAD=1）被跳过。完整证据链：位级快照定位 t147 首裂（蛇 242/僵 1155 位置分歧）→ 决策遥测拦截（collector shim 双路径 9 特征位级对比——t147 决策流完全位等，排除网络翻转假说）→ 通道归属仪器（updateUnit/物理逐拍位移归属——js 每拍物理推挤、wasm t147 起停推）→ arena 段直读（t147 物理输入转储：僵 UDEAD=1/USEP=0——尸体行）→ 生死轨迹（race34 瘟疫致死→尸变 race5 时序还原：瘟疫 drain 死于 effectsTick（reap 之后）→ 次拍打包死态→内核物理跳过→reap 尸变复活——js 侧 reap 先跑物理见活僵尸）。修复：收尸统一点移入 physicsTick 分离段与击退段之间（双路径恒同序「单位→分离→收尸→击退」；内核物理仍在收尸前——槽位对齐契约不破坏；收尸后数组压缩击退段重取引用；PHYS_OFF 兜底同步收尸）
+- **根因 B（t512 新生儿首裂）——职业表缺两职**：JOBS 实为 9 职（+矿工6/贵族7/国王8），内核 rollJob 与 TBJ 段硬编码 7 职——总权重 99≠100，同抽签双侧职业映射分裂（实证：js 掷贵族(7)内核掷商人(5)→子代 hp 74 vs 59——贵族 hpMul 1.25 vs 商人 1.0）。母亲更新 23/23 抽签位等（排除 RNG 假说）+ 出生参数对比（hp 分歧但基因一致）+ 职业生命周期追踪（rollJob rngBefore/After 直读——掷出值落位不同）三重实锤。修复：TBJ 段 7×5→9×5 f64 + 内核 rollJob 0..7→0..9 + wb_version 8→9（段偏移 +80B 成对更新）
+- **修复后**：160 tick 双路径全部位等；800 tick 官方门首裂 t512→t632。t632 长尾（狼群猎杀战斗树——wasm 侧 -14.4 暴击击杀 vs js 存活，10 单位扫描流已存档）转下期：仪器链齐备（diag-f513 决策遥测 + 扫描流 + 通道归属），逐案推进即可
+
+**交付二：睡眠链内核化（#20 梦游根除——内核真停摆）**
+- USLEEP 热列（pack2 每拍灌 u.sleep）+ 内核熟睡早退门（js L5663-5680 位等移植：插入 hp<=0 死亡检查后、敌扫描前——衰老/饥饿/环境伤害已在上段照常结算「火灾不放过熟睡者」的语义逐字保留）
+- 唤醒四条件：天亮（DAYPH 标量）/受伤（UHURT）/恐慌（UPANIC>0.2）/夜患名册（**OFF_DANG 段：x/y/civ/pred × 512 条——sleepTick 每 4 tick 重灌，与 js 逐帧兜底 dangerNear 读同一名册：两侧同 stale 窗口位等**；交战国兵锋只对交战对象危险——ATWAR 位图同源判据；绝望捕食者惊醒半径 3 门前一跃）
+- 内核侧唤醒经 ACT_WAKE 动作同步 JS（清 sleep/goHome/goHomeAt——惊醒后落入本拍常规 AI 与 js 同点）；白昼空册清零；sleepTick 枕边锚定保留（bail/JS 路径单位仍需）
+- **专项 harness 实证（diag-divine-channels 四通道 × 双模式）**：睡眠 moved=0（此前内核梦游 3-5 格）+ aged 同步 + 双侧逐位一致
+
+**交付三：神力通道三缺口内核贯通（#101 遗留「haste 双心跳/stasis 门/grab bail」全清）**
+- **stasis 门**：USTASIS f64 列 + 内核门（hurt-- 后、aging 前——「不老不饿不接战」真冻结；倒计时自减 + colmask bit43 写回同步 + 冻尘微粒 FX_FROST 与 js fx('frost') 同源）。此前内核仅 chill ×0.55 减速假凝滞（衰老照跑）
+- **haste 批内双心跳**：UHASTE f64 列 + 批循环首跳后 `(haste>0 && !dead && !boat) → 立即第二跳`（js 主循环同构；首跳内 haste 已自减 2——剩 2 以下不跳逐字一致；bail 接力段 case1/7 与风暴尾同步补双跳）。此前内核单心跳（奔流单位半速）
+- **grab bail**：UGRAB u8 门（内核让位 BAIL_GRAB=7）→ JS 接力完整飞行状态机（抛物线/撞山坠落/落地伤害/尘土/震屏）+ 单行重灌（爆炸面=自身热列+fx）；此前内核单位被抓后照跑地面 AI
+- **实证**：专项 harness 四通道双模式逐位一致（凝滞 aged=0 真冻结/奔流衰老比恰 2.00/抓取飞 6.028 格落地 16 伤/bailKinds 7:8）；agent-browser 实弹 4854 tick 零 JS 错误（stasis120/haste80/grab 双掷自然耗尽——内核倒计时+写回全链工作，bail 35 次）
+
+**QA 实录**
+- 官方门 v099-parity-check 800 tick：首裂 t632（v1.5.0 的 t147 → 4.3×）；160 tick 窗口全位等
+- tsc 零错误；eslint 触及文件零告警；cortex-test 15/15；worker-smoke 16/16
+- 专项 harness：睡眠/凝滞/奔流/抓取四通道 × js/wasm 双模式行为逐位一致
+- agent-browser 实弹（静态导出 6.1M/62 文件本地服务）：wasm v9 激活（boot 即 active）→ 默认世界 4854 tick 长跑 + 四通道注入（凝滞×3/奔流×3/掷飞×2/入睡×4）→ **零 JS 错误零 console 错误**，bailKinds {7:35} 健康接力，截图 9010/12894 色非空白
+- wasm 180,139B（v1.5.0 的 178,384B +1.0%：四门 + 名册段 + 9 职表）；wb_version 8→9（TBJ 段偏移 +80B + 六新段——TS/Rust 成对更新，旧 wasm 版本门拒载）
+
+**新增工具（scripts/）**
+- ds-snapcmp.mjs（逐 tick 位级快照对账——免疫流错位的首裂定位）/ diag-flight147.mjs（决策遥测拦截：collector shim 双路径 9 特征位级对比 + 出生参数转储）/ diag-f147b.mjs（通道归属：updateUnit/物理/批处理逐拍位移归属）/ diag-f147c.mjs（内核物理输入转储：arena 段直读 USEP/URAD/UDEAD/CELL 成员）/ diag-f513.mjs（职业生命周期追踪：rollJob 抽签直读 + 出生/状态全量对比）/ diag-divine-channels.mjs（神力通道专项 harness：四通道 × 双模式行为验证——#101 钦定「专项 harness」落地）
+
+**遗留池（下期，按纲领路线）**
+- parity 长尾三期：t632 狼群猎杀案例（战斗树语义——扫描流已存 10 攻击者；仪器链就位逐案推进至 800 全等）→ 之后 parity 收敛即达 SoA 立项门槛
+- SoA 终局立项（纲领既定「parity 收敛后单独立项」）：单位热列 Rust 常驻——JS 数据访问层 arena 视图化，消除 p2hot 0.17 + writeback 0.21 + buckets 0.14 ≈ 0.52ms/tick（~25% tick 预算）；桶重建并入 pack2 为其先导步（JS 桶改读 arena cell 视图）
+- 性能小项：帧循环缺口画像（43ms/23fps vs 预算 27ms）；「继续旅程」自动档候选（#44 悬案）
+
+
 ## 2026-12-03 #101（Rust 重构纲领收官·跨路径 parity 根治一期）：12 根因修复 + fdlibm 双源同构 + 官方门 tick0→t217，升位 v1.5.0
 
 **用户指令**：这一轮不要按原有计划，先集中力量，把整个 rust 重构计划全部完成（不是只单个任务的计划，是整个，高质高量），务必 push 和同步部署 cloudflare。

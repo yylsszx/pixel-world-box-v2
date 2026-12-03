@@ -288,6 +288,13 @@ pub const OFF_TRACES: u32 = 171; // u32 × 4 × TRACES_CAP
 pub const OFF_TRACEP: u32 = 172; // u32 × 5 × TRACEP_CAP（slot + x(2) + y(2)）
 // v1.5 parity 根因十号：季节标量（冷血冬滞判据——moveUnit 的 coldBlood && season===3 → ×0.6）
 pub const OFF_SEASON: u32 = 173; // f64 × 1
+// v1.5.1 神力通道贯通 + 睡眠链内核化（js updateUnit 早退门位等移植）
+pub const OFF_USLEEP: u32 = 174; // u8 × MAX_UNITS（熟睡门输入——sleepTick 每 4 tick 维护）
+pub const OFF_USTASIS: u32 = 175; // f64 × MAX_UNITS（时之凝滞倒计时——内核自减写回，colmask bit43）
+pub const OFF_UHASTE: u32 = 176; // f64 × MAX_UNITS（时之奔流充能——内核自减写回 + 批内双心跳，colmask bit44）
+pub const OFF_UGRAB: u32 = 177; // u8 × MAX_UNITS（神之手指抓取/掷飞/眩晕——bail 让位 JS 完整飞行状态机）
+pub const OFF_DANGN: u32 = 178; // u32 × 1（夜患名册计数）
+pub const OFF_DANG: u32 = 179; // f64 × 4 × 512（夜患名册：x/y/civ/pred——sleepTick 每 4 tick 重灌，两侧同 stale 窗口）
 pub const TRACEP_CAP: usize = 16384;
 static mut TRACEP_N: usize = 0;
 pub fn trace_push_post(slot: u32, x: f64, y: f64) {
@@ -334,7 +341,7 @@ pub fn trace_push_scan(slot: u32, enemy: i32, d: f64) {
     }
 }
 
-pub const N_REGIONS: usize = 174; // v0.99：152+ 新增物理/大气内核段（末尾追加，旧偏移不变）；v1.4 +166/167 脏格清单+计数草稿；v1.5 +168/169 追踪段 +170 搁浅列
+pub const N_REGIONS: usize = 180; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链（末尾追加，旧偏移不变）
 
 // —— v0.99 A3 物理内核段 ——
 pub const OFF_USEP: u32 = 152; // u8 × MAX_UNITS（可分离标志，hot）
@@ -520,6 +527,8 @@ pub fn mark_col(id: u32, idx: usize) {
         OFF_UGLN => (idx, 1 << 41),
         OFF_UGIDS | OFF_UGVAL => (idx / 8, 1 << 41),
         OFF_UMAXAGE => (idx, 1 << 42),
+        OFF_USTASIS => (idx, 1 << 43), // v1.5.1：凝滞倒计时（内核自减——写回同步）
+        OFF_UHASTE => (idx, 1 << 44), // v1.5.1：奔流充能（内核自减——写回同步）
         _ => return,
     };
     let off = off_of(OFF_COLMASK) + row * 8;
@@ -762,7 +771,8 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    8 // v1.5：+SWAMP 地形位/冷血位/季节标量（v1.3.2 列级脏位表语义不变——TS 侧成对更新）
+    9 // v1.5.1：TBJ 职业表 7→9（贵族/国王缺席致内核 rollJob 总权重 99≠100——同抽签双侧职业映射分裂，
+    //        t512 首裂根因；段尺寸 7×5→9×5 f64，后续段偏移 +80B，TS 侧成对更新）
 }
 
 /// v1.5 诊断仪器：开启/关闭逐 draw 追踪（开启时清零两流计数；关闭保留数据供读取）
@@ -1107,7 +1117,7 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     align8!();
     place!(OFF_TBF, MAX_RACES * 2);
     align8!();
-    place!(OFF_TBJ, 7 * 5 * 8);
+    place!(OFF_TBJ, 9 * 5 * 8); // v1.5.1：9 职（+贵族/国王——旧 7 职段使内核 rollJob 掷出分裂）
     align8!();
     place!(OFF_TBI, MAX_ITEMDEFS * 12 * 8);
     align8!();
@@ -1197,6 +1207,19 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     // v1.5 parity：季节标量
     align8!();
     place!(OFF_SEASON, 8);
+    align8!();
+    // v1.5.1 神力通道 + 睡眠链
+    place!(OFF_USLEEP, MAX_UNITS as usize);
+    align8!();
+    place!(OFF_USTASIS, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_UHASTE, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_UGRAB, MAX_UNITS as usize);
+    align8!();
+    place!(OFF_DANGN, 4);
+    align8!();
+    place!(OFF_DANG, 512 * 4 * 8);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1

@@ -151,7 +151,11 @@ async function main() {
   // PHYS_OFF=1：双侧关闭物理推挤（js 物理方法 no-op + wasm 桥接返回 -1）——隔离运动学位差与物理位差
   if (process.env.PHYS_OFF === '1') {
     const physDesc = Object.getOwnPropertyDescriptor(GameEngine.prototype, 'physicsTick');
-    GameEngine.prototype.physicsTick = function () { this._physKernelDone = false; };
+    GameEngine.prototype.physicsTick = function () {
+      this._physKernelDone = false;
+      // v1.5.1：收尸已移入 physicsTick（分离段后）——PHYS_OFF 兜底分离可跳，收尸不可跳
+      this.unitsReap();
+    };
     void physDesc;
     const WBBx = wasmMod.WBB;
     WBBx.physicsTick = () => -1;
