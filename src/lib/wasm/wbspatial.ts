@@ -502,7 +502,7 @@ const MAX_ATM_CELLS = 4096;
 const MAX_PHY_LIST = 8192;
 
 const TILES = 40960;
-const MAX_FAM = 256, MAX_BLD = 1024, MAX_ITEMS2 = 256, MAX_TRAITS2 = 32, MAX_ITEMDEFS = 128;
+const MAX_FAM = 4096, MAX_BLD = 1024, MAX_ITEMS2 = 256, MAX_TRAITS2 = 32, MAX_ITEMDEFS = 128; // v1.6.1：家族表 256→4096（与 rust MAX_FAM 成对；段尺寸随扩——boom 世界 9.4k tick 实测 512 不够）
 /** 涌现特质注册预算：wasm 特质镜像表 MAX_TRAITS2(32) 槽 − 基础特质(types.ts 12 键)。
  *  历史上限 24 会让 TRAITS 总键数达 36 > 32 → packTables 溢出 → 批内核永久回退 JS 路径
  *  （实测 units 段 1.4ms → 6.2ms，吞吐 ×0.23 —— 长跑世界静默半速的根因）。
@@ -684,7 +684,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 9) throw new Error('wbcore v9 mismatch'); // v1.5.1：TBJ 9 职（段偏移 +80B——成对更新）
+        if (ex.wb_version() !== 10) throw new Error('wbcore v10 mismatch'); // v1.6.1：家族表 MAX_FAM 256→512（段偏移 +6KB——成对更新）
         this.ex = ex;
         this.ready = true;
       } catch (e) {
@@ -1945,6 +1945,10 @@ class WbBatch {
             race, founded: Math.floor(founded), founder: founder?.name ?? '?',
             members: 1, heroes: 0, kills: 0, peak: 1, milestones: 0,
           });
+          // v1.6.1 parity 修复：js newFamily 尾部 pruneFamilies LRU 同口径（>240 时清 20 家绝嗣无战功）。
+          //   旧重放缺此步 → wasm 路径家族 Map 只涨不修 → 涨过 256 → 内核 new_family 失败 →
+          //   出生 6% 分支多耗 1 draw（t633 狼群猎杀首裂链）
+          engine.pruneFamilies();
           break;
         }
         case ACT_FAM_MILE: { // 16B: famId@4

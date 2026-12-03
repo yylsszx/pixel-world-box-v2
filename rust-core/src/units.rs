@@ -797,8 +797,16 @@ fn write_dec(n: i32, out: &mut [u8]) -> usize {
 // ---------------- 名字生成（uniqueName 位精确） ----------------
 fn unique_name(race: usize, slot_hint: usize) -> ([u8; 32], u8, bool) {
     // 返回 (name bytes, len, ok)
-    let off = u32_at(OFF_FRSTOFF, race) as usize;
-    let cnt = u32_at(OFF_FRSTN, race) as usize;
+    // v1.6.1 parity 修复：js unitName 的 `FIRST[race] ?? FIRST[0]` 回退——names.ts 名池只有键 0..27，
+    //   其余种族（Apollo 全库动物：鸭/猴/山羊/象…）全走 FIRST[0] 人类名池（猴重「Gareth XXXVI」实证）。
+    //   旧内核 cnt==0 → base 为空 → 内核出生的后代名字变「 286」式乱码（名字段不抽签不同数量，
+    //   流不裂但 meta 静默漂移——奇偶校验门不比名字所以长期隐身）。
+    let mut off = u32_at(OFF_FRSTOFF, race) as usize;
+    let mut cnt = u32_at(OFF_FRSTN, race) as usize;
+    if cnt == 0 {
+        off = u32_at(OFF_FRSTOFF, 0) as usize;
+        cnt = u32_at(OFF_FRSTN, 0) as usize;
+    }
     let pick = ((rng_next() * cnt as f64).floor() as usize).min(cnt.saturating_sub(1));
     let mut base = [0u8; 32];
     let mut bl = 0usize;
@@ -937,9 +945,21 @@ fn new_family(ctx: &mut Ctx, race: usize, founder_slot: usize) -> i32 {
     let post_i = (rng_next() * 12.0).floor() as usize % 12;
     let id = i32_at(OFF_FMSEQ, 0);
     set_i32_at(OFF_FMSEQ, 0, id + 1);
-    let row = i32_at(OFF_FAMN, 0);
+    let mut row = i32_at(OFF_FAMN, 0);
     if row as usize >= MAX_FAM {
-        return -1;
+        // v1.6.1：表满 → 复用 prune_families 释放的 id=-1 空位（js Map 无上限，配对侧靠
+        //   ACT_FAM_NEW 重放的 pruneFamilies LRU 把活跃家族数钉在 ~240；行复用兜底极端场景）
+        let mut reuse = -1i32;
+        for r in 0..MAX_FAM {
+            if i32_at(OFF_FMID, r) == -1 {
+                reuse = r as i32;
+                break;
+            }
+        }
+        if reuse < 0 {
+            return -1;
+        }
+        row = reuse;
     }
     let founded = f64_at(OFF_CNT, 5).floor(); // CNT[5] = yearF（pack 写入）
     set_i32_at(OFF_FMID, row as usize, id);
@@ -2054,6 +2074,9 @@ fn spawn_unit(ctx: &mut Ctx, race: usize, x: f64, y: f64, civ: i32, gene: Option
                 ctx.act_i32(p + 4, fam);
             }
         }
+    } else if fam == -2 {
+        // v1.6.1 表满哨兵（fam_for_child）：25% 掷已过、js 侧家族已定 → spawn 内 6% 分支不掷。
+        //   表满无法落姓：fam_final 保持 -1（ACT_SPAWN 携 -1），抽签流与 js 严格对齐
     } else if !is_undead(race) && rng_next() < 0.06 {
         let nid = new_family(ctx, race, s);
         if nid >= 0 {
@@ -3660,6 +3683,10 @@ fn fam_for_child(ctx: &mut Ctx, s: usize, race: usize) -> (i32, i32) {
             let fgn0 = i32_at(OFF_UFGN, s);
             return (nid, if fgn0 < 0 { 2 } else { fgn0 + 1 }); // JS: (u.fgn ?? 1) + 1 —— 与继承分支同式
         }
+        // v1.6.1 表满哨兵：js newFamily 无上限永不失败（25% 掷过即定家族、spawn 内 6% 分支不掷）。
+        //   内核表满时以 -2 告知 spawn_unit「家族意图已定」——跳过 6% 掷保持抽签消耗对齐（流不裂），
+        //   单位以无姓落地（meta 退化仅限 >4096 活跃家族的极端世界）
+        return (-2, -1);
     }
     (-1, -1)
 }
@@ -3673,12 +3700,17 @@ fn child_gene(s: usize) -> [f64; 4] {
     ];
     let mr = ep(EP_MUT);
     let mut gene = [0f64; 4];
-    for k in 0..4 {
-        let v = if g[k].is_nan() { 1.0 } else { g[k] };
-        gene[k] = js_max(0.5, js_min(2.0, v * (1.0 + (rng_next() - 0.5) * mr)));
-    }
     let gx = js_max(0.0, js_min(W as f64 - 1.0, f64_at(OFF_UX, s))).floor() as i32;
     let gy = js_max(0.0, js_min(H as f64 - 1.0, f64_at(OFF_UY, s))).floor() as i32;
+    // v1.6.1 parity 修复：超级演化 v4 辐射高压锅（js L15103 radBoost = radiate>0 ? 2.6 : 1——
+    //   辐射区后代突变幅度 ×2.6）。旧内核漏乘 → 辐射区出生基因值双路径分裂（本世界无辐射带故
+    //   未显形；乘法结合序与 js 逐位一致：(rng-0.5)*ep 先算，再 ×radBoost）
+    let rad_boost = if u8_at(OFF_RAD, idx(gx, gy)) > 0 { 2.6f64 } else { 1.0f64 };
+    for k in 0..4 {
+        let v = if g[k].is_nan() { 1.0 } else { g[k] };
+        let m = (rng_next() - 0.5) * mr * rad_boost;
+        gene[k] = js_max(0.5, js_min(2.0, v * (1.0 + m)));
+    }
     let t = u8_at(OFF_TERR, idx(gx, gy));
     if t == T_SNOW || t == T_ICE {
         gene[2] = js_min(2.0, gene[2] * (1.0 + rng_next() * 0.05));

@@ -30,7 +30,7 @@ pub const PANIC_CAP: usize = 32;
 pub const GRUDGE_CAP: usize = 32;
 pub const MAX_UNITS: usize = 4096;
 pub const TILES: usize = 40960;
-pub const MAX_FAM: usize = 256;
+pub const MAX_FAM: usize = 4096;
 pub const MAX_BLD: usize = 1024;
 pub const MAX_ITEMS: usize = 256;
 pub const MAX_TRAITS: usize = 32;
@@ -771,8 +771,10 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    9 // v1.5.1：TBJ 职业表 7→9（贵族/国王缺席致内核 rollJob 总权重 99≠100——同抽签双侧职业映射分裂，
-    //        t512 首裂根因；段尺寸 7×5→9×5 f64，后续段偏移 +80B，TS 侧成对更新）
+    10 // v1.6.1：家族表扩容 MAX_FAM 256→512（v1.5.1 时代 wasm 路径家族表溢出：ACT_FAM_NEW 重放缺
+    //        js newFamily 的 pruneFamilies LRU 修剪 → 家族数涨过 256 → 内核 new_family 失败 →
+    //        出生 6% 分支多耗 1 draw——t633 狼群猎杀首裂根因；段尺寸 FMID/FMRACE/FMNUM/FMNAME
+    //        随 MAX_FAM 成对扩容，后续段偏移 +6KB，TS 侧成对更新）
 }
 
 /// v1.5 诊断仪器：开启/关闭逐 draw 追踪（开启时清零两流计数；关闭保留数据供读取）

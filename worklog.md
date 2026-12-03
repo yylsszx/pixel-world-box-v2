@@ -1,5 +1,46 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-03 #103（Rust 终极迁移·parity 决胜轮）：官方门 632→800 全量位级一致 + 真实浏览器昼夜验证，升位 v1.6.1
+
+**用户指令**：按既定路线图锁定 P0 收口——parity 未收敛前不动 SoA：①修复官方对账 t632 首裂（狼群猎杀战斗树）推进固定种子 800 tick 全状态一致；②补真实浏览器昼夜验证（无头 harness 无 frameCount/dayPhase 通道，夜间路径覆盖不足）。务必 push 和同步部署 cloudflare。
+
+**根因链全记录（t633 狼群猎杀案——仪器链五层下钻）**
+- 案发现场：tick 633 狼 1410（近战 0.36 格）对鹿 1833（hp 0.59）——wasm 侧命中 -14.4 击杀（狼 1971/1410 双盛宴 +68/+6 食物），js 侧挥空（鹿 t640 才死于另一击）；进入 tick 时双侧全状态位等（tick 级 WATCH 探针实证 cd/hurt/panic/food 全同），分歧在 tick 内部
+- 第一层（逐单位 RNG 流对账 diag-f633b）：内核 TRACEM 标记流 vs js updateUnit 包装流逐 slot 对齐——前 336 个标记入口态恒同，mark#337（slot 674）起链断：母猴 674（idx 673，感染态）分娩窗口内核耗 22 draw vs js 21 draw，恰好多 1 draw 且插在末位
+- 第二层（逐 draw 调用点 diag-f633c + 内核临时站点插桩）：js 母亲 21 draw 全站点还原（瘟疫掷/漫游掷/繁衍基础骰/增益骰/基因×5/立族 25%+词表×2/落点×2/特质/寿限/朝向/姓名/呼吸/爱心特效×2），内核前 21 值逐位同链——第 22 draw 在 spawn_unit 尾部的「6% 开宗立姓」分支
+- 第三层（出生全字段对账 diag-f633d）：新生猴 1988 双侧落点/基因/寿限/朝向/呼吸/初血全等，唯 name（js「Gareth XXXVI」vs wasm「 286」乱码）与 fam（js 258 vs wasm -1）裂——家族账本撕裂浮出水面
+- 第四层（家族表核对）：wasm 路径 families.size=257 vs js 239——**ACT_FAM_NEW 重放缺 js newFamily 尾部的 pruneFamilies LRU 修剪**（>240 清 20 家绝嗣），wasm 侧只涨不修涨过内核 MAX_FAM=256 → pack 侧截断至 256 行 → 内核 new_family 表满返回 -1 → 母亲立族意图丢失 → spawn_unit 落入 6% 分支多掷 1 draw → RNG 流整体错位一拍 → 狼 1410 命中检定取到异值 → 鹿死鹿活两个世界。名字乱码独立根因：js unitName `FIRST[race] ?? FIRST[0]` 回退——names.ts 名池只有键 0..27，28+ 种族（Apollo 全库动物）全借人类名池（猴叫 Gareth 的由来）；内核 cnt==0 → base 空 →「 286」式残名（名字不掷不同数量的签，流不裂故奇偶校验门长期隐身）
+
+**四项修复（TS/Rust 成对，wb_version 9→10）**
+1. **ACT_FAM_NEW 重放补 pruneFamilies**（wbspatial）：与 js newFamily 尾部 LRU 同口径——家族数钉回 ~240 均衡
+2. **家族表扩容 MAX_FAM 256→4096 + 行复用 + 表满哨兵**（lib.rs/units.rs/wbspatial）：真浏览器 boom 世界实测 9.4k tick 涨至 512 支（旧上限已破）——4096 覆盖 MAX_UNITS=2400 全员立族的极端上界；表满时 fam_for_child 返回 -2 哨兵（25% 掷已过 → spawn 内 6% 分支不掷——js 语义「家族已定」的抽签消耗严格对齐，流永不因表满而裂，仅 meta 退化且需 >4096 活跃家族）；行复用吃掉 prune 释放的 id=-1 空位。段尺寸 FMID/FMRACE/FMNUM/FMNAME 随扩（+~110KB），后续段偏移成对更新
+3. **unique_name 补 FIRST[0] 回退**（units.rs）：cnt==0 → 借 race 0 人类名池——28+ 种族内核出生姓名与 js 同源（顺带治好「 286」乱码）
+4. **child_gene 补辐射高压锅**（units.rs）：js 超级演化 v4 的 radBoost（radiate>0 → 突变幅度 ×2.6）——旧内核漏乘，辐射区出生基因值双路径分裂（本世界无辐射带故未显形；乘法结合序 (rng-0.5)×ep 再 ×2.6 与 js 逐位一致）
+
+**战果：官方门 800 tick 全量位级一致（里程碑）**
+- v1.5.0 t217 → v1.6.0 t632 → **v1.6.1 800/800 全等**：单位全字段/RNG/地形/大气四场/文明/建筑/野生计数/逐 tick 指纹全部逐字节一致；js/wasm 双进程各自双跑亦逐字节一致（确定性三重验证）
+- 新生儿 1988 全字段含 name/fam/fgn 双侧一致；家族计数 239=239、famSeq 260=260（账本撕裂愈合）
+
+**真实浏览器昼夜验证（P0.4 收口——dayPhase 通道全链实测）**
+- 环境：静态导出 5.5M/57 文件本地服务 + agent-browser 实弹（Chromium 真渲染 rAF 驱动，~25fps 软渲染）
+- 世界：默认世界 + 2 王国（人/精灵 26 席）+ 狼/鹿/羊野生群（夜患名册/睡眠链/捕食压力全覆盖），4× 速
+- 第一轮（9391 tick / 4258 帧≈1.77 昼夜循环）：白天 0 睡/全员移动 → 入夜渐进入睡波 3→12→23→36→51→60→69（2% 掷/更新累积）→ 破晓 phase 0.865 越界瞬间 39→0 齐醒、移动率 0.86→0.99 回满；第二轮（6998 tick）同构复现（入睡波 7→95/峰值 119，齐醒 0 残睡），家族涨至 559 支穿过旧 256/512 双上限
+- 内核全程健康：active/ready 恒真、packs=batches 7012、bail 14 次（kind 3 建筑摧毁接力）、sentryWarn=0、零 JS 错误零 console 错误；截图 3 张（深夜 36 睡/正午 0 睡/黎明家族 559）色彩数 38102/40667/40615 非空白
+
+**QA 实录**
+- 官方门 v099-parity-check 800 tick：双路径全等 + 双跑逐字节一致
+- 神力专项 harness 四通道（睡眠/凝滞/奔流/抓取）双模式逐位一致（moved=0/aged=0/ratio=2.00/flew=6.028 与 #102 基线全同——零回归）
+- tsc 零错误；eslint 触及文件零告警；cortex-test 15/15；worker-smoke 16/16
+- wasm 180,391B（v1.6.0 的 180,139B +0.14%）；wb_version 9→10；复现构建验证（md5 与部署产物一致）
+
+**新增仪器（scripts/）**
+- diag-f633.mjs（WATCH 单位逐 tick 级全状态探针——cd/atk/panic/fleeT/food/haste 等 20 字段，不依赖 updateUnit 包装故内核路径可用）/ diag-f633b.mjs（逐单位 RNG 流对账：js updateUnit 包装 vs 内核 TRACEM 标记流按 slot 对齐定位链断点——本轮主战仪器）/ diag-f633c.mjs（逐 draw 调用点栈捕获：单单位更新内 21 draw 的 JS 栈帧全录）/ diag-f633d.mjs（出生全字段对账：母/婴 name/fam/fgn/gene/breath/maxAge 全列——meta 裂缝探测器）
+
+**遗留池（下期，按纲领路线）**
+- **SoA 终局立项门槛已过**（parity 800/800 收敛）：单位热列 Rust 常驻——JS 数据访问层 arena 视图化，消除 p2hot/writeback/buckets ≈ 0.5ms/tick（~25% tick 预算）；桶重建并入 pack2 单趟为其先导步
+- parity 门常态化：CI 增 800 tick 跨路径门 + WASM/ABI 版本同步检查 + 存档往返测试（P2 清单随 SoA 立项一并落）
+- 真浏览器连接真实云端厂商的 VLM 验收；Sealos oracle-server 镜像重建（部署事项）
+
 ## 2026-12-03 #102（Rust 终极迁移·神力通道贯通 + 睡眠链内核化 + parity 双根因）：官方门 147→632，升位 v1.6.0
 
 **用户指令**：完成 rust 终极迁移所有内容，JS 和其他仅作为必要链接，rust 是主体以后所有都是（高质高量），务必 push 和同步部署 cloudflare。
