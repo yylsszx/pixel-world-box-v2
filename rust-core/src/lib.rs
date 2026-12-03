@@ -301,6 +301,11 @@ pub const OFF_UBOATR: u32 = 180; // u8 × MAX_UNITS（真实船旗标——JS u.
 pub const OFF_UGRABN: u32 = 181; // f64 × MAX_UNITS（抓取/掷飞倒计时——JS u.grab 真相；内核门 OFF_UGRAB u8 由 setter 派生）
 pub const OFF_UTHRT: u32 = 182; // f64 × MAX_UNITS（投掷飞行态倒计时——JS u.thrT 真相；软分离 USEP 派生输入）
 pub const OFF_UCVN2: u32 = 183; // f64 × MAX_UNITS（商队身份——JS u.caravan 真相；软分离 USEP 派生输入）
+// v1.8.0 热循环第二刀：KB 击退内核化 + 收尸死亡门
+pub const OFF_UKBCD: u32 = 184; // i32 × MAX_UNITS（击退冷却——JS u.kbCd 真相；wb_kb_tick 内核主路径 + JS 回退路径同列）
+pub const OFF_KDEAD: u32 = 185; // u32 × 1（内核击杀待收尸计数——mark_dead 0→1 跳变时 +1；JS reap 消费后归零）
+pub const OFF_RIDX: u32 = 186; // u32 × MAX_UNITS（收尸换行重定向表：pack_end 恒等初始化，wb_redirect(from,to) 登记；
+                                // KB 网格候选是 pack 时 slot——JS 桶候选经对象 .slot 读新行，内核经本表读同一行）
 pub const TRACEP_CAP: usize = 16384;
 static mut TRACEP_N: usize = 0;
 pub fn trace_push_post(slot: u32, x: f64, y: f64) {
@@ -347,7 +352,7 @@ pub fn trace_push_scan(slot: u32, enemy: i32, d: f64) {
     }
 }
 
-pub const N_REGIONS: usize = 184; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链；v1.7.0 +180-183 SoA 真相列（末尾追加，旧偏移不变）
+pub const N_REGIONS: usize = 187; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链；v1.7.0 +180-183 SoA 真相列；v1.8.0 +184-186 UKBCD/KDEAD/RIDX（末尾追加，旧偏移不变）
 
 // —— v0.99 A3 物理内核段 ——
 pub const OFF_USEP: u32 = 152; // u8 × MAX_UNITS（可分离标志，hot）
@@ -777,8 +782,93 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    11 // v1.7.0 SoA 终局：四条 JS 真相列段（UBOATR/UGRABN/UTHRT/UCVN2 @180..183，后续段偏移
-    //        +~74KB，TS 侧成对更新）；单位热/meta 列 Rust 常驻——pack2 行段与 writeback 退役
+    12 // v1.8.0：UKBCD @184 + KDEAD @185 段尾追加（wb_kb_tick 击退内核化 + mark_dead 死亡门）；
+    //        ACT 事件流正式化（ACT_PROTO_VER=1 自描述 schema 表）；TBF byte1 bit16 虚拟船位
+}
+
+// ---------------- v1.8.0 收尸死亡门：内核击杀计数 ----------------
+/// 击杀写点统一收口：UDEAD 0→1 跳变时 KDEAD +1（JS unitsReap 读总计数门控全量扫描，
+/// 消费后归零；重复置死/行初始化不计 —— 与 JS UnitShell dead setter 的计数语义成对）
+#[inline(always)]
+pub fn mark_dead(s: usize) {
+    if u8_at(OFF_UDEAD, s) == 0 {
+        set_u8_at(OFF_UDEAD, s, 1);
+        let c = u32_at(OFF_KDEAD, 0);
+        set_u32_at(OFF_KDEAD, 0, c.wrapping_add(1));
+    }
+}
+
+// ---------------- v1.8.0 ACT 事件流正式化：自描述协议表 ----------------
+/// 事件协议版本（事件布局变更时 +1；TS act-protocol.ts 成对更新 + boot 校验 + CI ABI 门）
+pub const ACT_PROTO_VER: u32 = 1;
+/// 全事件表（id, 槽位字节数）——与 units.rs 写方 act_reserve 字节数、wbspatial.ts replayActions
+/// 读方偏移严格三方一致。TS 侧 boot 时经 wb_act_schema_* 自描述读出并逐一比对（陈旧 wasm
+/// /手改单侧零存活窗口）。字段内布局仍以两侧代码注释为准（协议演进：新事件尾追加 + 版本 +1）。
+pub const ACT_SCHEMA: &[(u8, u16)] = &[
+    (units::ACT_FX, 76),
+    (units::ACT_FX_EVICT, 8),
+    (units::ACT_SND, 8),
+    (units::ACT_EVT, 48),
+    (units::ACT_TOAST, 16),
+    (units::ACT_TERRAIN, 8),
+    (units::ACT_IGNITE, 8),
+    (units::ACT_FIRE_CLEAR, 8),
+    (units::ACT_BHP, 16),
+    (units::ACT_DMG_ADD, 8),
+    (units::ACT_DMG_DEL, 8),
+    (units::ACT_CIV, 16),
+    (units::ACT_SPAWN, 256),
+    (units::ACT_FAM_NEW, 32),
+    (units::ACT_FAM_MILE, 16),
+    (units::ACT_FAM_ONKILL, 16),
+    (units::ACT_BATTLE, 16),
+    (units::ACT_WARKILL, 16),
+    (units::ACT_ITEM_DEL, 16),
+    (units::ACT_CNT, 16),
+    (units::ACT_TELEM, 0), // 0 = 变长（kind 子类型决定：decision 104 / flee_end 16 / enemy_gone 12 / kill 16 —— 读方按 kind 切换）
+    (units::ACT_CORPSE, 20),
+    (units::ACT_BLOOD, 24),
+    (units::ACT_WAKE, 8),
+];
+
+/// 事件协议版本（TS 侧 boot 与 ACT_PROTO_VER 常量比对）
+#[no_mangle]
+pub extern "C" fn wb_act_proto() -> u32 {
+    ACT_PROTO_VER
+}
+
+/// 事件表长度
+#[no_mangle]
+pub extern "C" fn wb_act_schema_len() -> u32 {
+    ACT_SCHEMA.len() as u32
+}
+
+/// 第 i 项事件描述：(id << 16) | size —— 自描述读出（TS 零手抄对齐）
+#[no_mangle]
+pub extern "C" fn wb_act_schema(i: u32) -> u64 {
+    let idx = i as usize;
+    if idx >= ACT_SCHEMA.len() {
+        return u64::MAX;
+    }
+    ((ACT_SCHEMA[idx].0 as u64) << 16) | ACT_SCHEMA[idx].1 as u64
+}
+
+/// v1.8.0：虚拟船位（TBF byte1 bit16 —— packTables 从 raceVirt 表灌入；
+/// KB 船门复刻 JS u.boat getter 全语义：UBOATR || (UBOAT && !virt && !cvn2)）
+#[inline(always)]
+pub fn race_virt(r: usize) -> bool {
+    u8_at(OFF_TBF, r * 2 + 1) & 16 != 0
+}
+
+/// v1.8.0：收尸换行重定向登记（WBB.moveRow 在列搬移后调用——JS 侧 last.slot = i 的内核镜像；
+/// KB 网格候选经 RIDX 解析到对象当前行，与 JS 桶候选读位严格一致）
+#[no_mangle]
+pub extern "C" fn wb_redirect(from: u32, to: u32) {
+    let f = from as usize;
+    if f >= MAX_UNITS {
+        return;
+    }
+    set_u32_at(OFF_RIDX, f, to);
 }
 
 /// v1.5 诊断仪器：开启/关闭逐 draw 追踪（开启时清零两流计数；关闭保留数据供读取）
@@ -1235,6 +1325,13 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     place!(OFF_UTHRT, MAX_UNITS as usize * 8);
     align8!();
     place!(OFF_UCVN2, MAX_UNITS as usize * 8);
+    // v1.8.0：KB 击退列 + 死亡门标量 + 重定向表（尾追加——旧段偏移不变）
+    align8!();
+    place!(OFF_UKBCD, MAX_UNITS as usize * 4);
+    align8!();
+    place!(OFF_KDEAD, 4);
+    align8!();
+    place!(OFF_RIDX, MAX_UNITS as usize * 4);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1
@@ -1360,6 +1457,14 @@ pub extern "C" fn wb_pack_end(n: u32) {
         }
     }
     let mut ndirty: u32 = 0;
+    // v1.8.0：KB 重定向表恒等初始化（网格候选域 0..n；收尸 moveRow 经 wb_redirect 登记 from→to）
+    let ridx = st.offs[OFF_RIDX as usize] as usize;
+    unsafe {
+        for s in 0..n {
+            let p = st.arena.as_mut_ptr().add(ridx + s * 4) as *mut u32;
+            p.write_unaligned(s as u32);
+        }
+    }
     for s in 0..n {
         let c = units::calc_cell(f64_at(OFF_UX, s), f64_at(OFF_UY, s), bwi, bhi) as usize;
         if c >= cells {

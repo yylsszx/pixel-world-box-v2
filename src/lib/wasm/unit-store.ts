@@ -83,6 +83,7 @@ export let UGRAB: Uint8Array; // OFF_UGRAB=177（>0 门 —— UGRABN 派生）
 export let UGRABN: Float64Array; // OFF_UGRABN=181（NaN=undefined —— JS u.grab 真相）
 export let UTHRT: Float64Array; // OFF_UTHRT=182（NaN=undefined —— JS u.thrT 真相）
 export let UCVN2: Float64Array; // OFF_UCVN2=183（NaN=undefined —— JS u.caravan 真相）
+export let UKBCD: Int32Array; // OFF_UKBCD=184（击退冷却；0=无冷却 —— JS u.kbCd 真相；wb_kb_tick 内核主路径 + JS 回退路径同列）
 export let USEP: Uint8Array; // OFF_USEP=152（可分离 —— setter 派生）
 export let URAD: Float64Array; // OFF_URAD=153（碰撞半径 —— setter 派生）
 
@@ -213,7 +214,7 @@ export interface ArenaViews {
   name: Uint8Array; gln: Int32Array; gids: Int32Array; gval: Float64Array;
   beachT: Float64Array; sleep: Uint8Array; stasis: Float64Array; haste: Float64Array;
   grab: Uint8Array; grabN: Float64Array; thrT: Float64Array; cvn2: Float64Array;
-  sep: Uint8Array; rad: Float64Array;
+  sep: Uint8Array; rad: Float64Array; kbcd: Int32Array;
 }
 
 function bindAll(a: ArenaViews, isArena: boolean): void {
@@ -228,7 +229,7 @@ function bindAll(a: ArenaViews, isArena: boolean): void {
   UGEAR = a.gear; UGENE = a.gene; UFAM = a.fam; UFGN = a.fgn; UNAME = a.name;
   UGLN = a.gln; UGIDS = a.gids; UGVAL = a.gval; UBEACHT = a.beachT; USLEEP = a.sleep;
   USTASIS = a.stasis; UHASTE = a.haste; UGRAB = a.grab; UGRABN = a.grabN; UTHRT = a.thrT; UCVN2 = a.cvn2;
-  USEP = a.sep; URAD = a.rad;
+  USEP = a.sep; URAD = a.rad; UKBCD = a.kbcd;
   ROW_VIEWS = [
     { v: UX, stride: 1 }, { v: UY, stride: 1 }, { v: UPANIC, stride: 1 }, { v: UHASPANIC, stride: 1 },
     { v: UCIV, stride: 1 }, { v: URACE, stride: 1 }, { v: UID, stride: 1 }, { v: UCELL, stride: 1 },
@@ -245,7 +246,7 @@ function bindAll(a: ArenaViews, isArena: boolean): void {
     { v: UNAME, stride: 32 }, { v: UGLN, stride: 1 }, { v: UGIDS, stride: 8 }, { v: UGVAL, stride: 8 },
     { v: UBEACHT, stride: 1 }, { v: USLEEP, stride: 1 }, { v: USTASIS, stride: 1 }, { v: UHASTE, stride: 1 },
     { v: UGRAB, stride: 1 }, { v: UGRABN, stride: 1 }, { v: UTHRT, stride: 1 }, { v: UCVN2, stride: 1 },
-    { v: USEP, stride: 1 }, { v: URAD, stride: 1 },
+    { v: USEP, stride: 1 }, { v: URAD, stride: 1 }, { v: UKBCD, stride: 1 },
   ];
   bound = true;
   arena = isArena;
@@ -257,7 +258,7 @@ export function bindArena(a: ArenaViews): void {
     throw new Error(`[unit-store] arena NU=${a.x.length} ≠ TS UNIT_STORE_NU=${UNIT_STORE_NU}（TS/Rust 成对更新契约被破坏）`);
   }
   const hadJs = bound && !arena;
-  const src = hadJs ? { x: UX, y: UY, panic: UPANIC, hasPanic: UHASPANIC, civ: UCIV, race: URACE, id: UID, cell: UCELL, dead: UDEAD, tx: UTX, ty: UTY, hp: UHP, maxHp: UMAXHP, dmg: UDMG, speed: USPEED, age: UAGE, maxAge: UMAXAGE, kills: UKILLS, cd: UCD, fd: UFD, breath: UBREATH, lx: ULX, ly: ULY, sxk: USXK, syk: USYK, stk: USTK, atk: UATK, chill: UCHILL, fleet: UFLEET, bless: UBLESS, curse: UCURSE, fert: UFERT, detour: UDETOUR, hurt: UHURT, job: UJOB, trait: UTRAIT, inf: UINF, flip: UFLIP, par: UPAR, boat: UBOAT, boatR: UBOATR, btl: UBTL, army: UARMY, gear: UGEAR, gene: UGENE, fam: UFAM, fgn: UFGN, name: UNAME, gln: UGLN, gids: UGIDS, gval: UGVAL, beachT: UBEACHT, sleep: USLEEP, stasis: USTASIS, haste: UHASTE, grab: UGRAB, grabN: UGRABN, thrT: UTHRT, cvn2: UCVN2, sep: USEP, rad: URAD } as ArenaViews : null;
+  const src = hadJs ? { x: UX, y: UY, panic: UPANIC, hasPanic: UHASPANIC, civ: UCIV, race: URACE, id: UID, cell: UCELL, dead: UDEAD, tx: UTX, ty: UTY, hp: UHP, maxHp: UMAXHP, dmg: UDMG, speed: USPEED, age: UAGE, maxAge: UMAXAGE, kills: UKILLS, cd: UCD, fd: UFD, breath: UBREATH, lx: ULX, ly: ULY, sxk: USXK, syk: USYK, stk: USTK, atk: UATK, chill: UCHILL, fleet: UFLEET, bless: UBLESS, curse: UCURSE, fert: UFERT, detour: UDETOUR, hurt: UHURT, job: UJOB, trait: UTRAIT, inf: UINF, flip: UFLIP, par: UPAR, boat: UBOAT, boatR: UBOATR, btl: UBTL, army: UARMY, gear: UGEAR, gene: UGENE, fam: UFAM, fgn: UFGN, name: UNAME, gln: UGLN, gids: UGIDS, gval: UGVAL, beachT: UBEACHT, sleep: USLEEP, stasis: USTASIS, haste: UHASTE, grab: UGRAB, grabN: UGRABN, thrT: UTHRT, cvn2: UCVN2, sep: USEP, rad: URAD, kbcd: UKBCD } as ArenaViews : null;
   bindAll(a, true);
   if (src) {
     // 整列上载（~2MB 一次性 memcpy；此后 JS 缓冲让渡 GC）
@@ -289,7 +290,7 @@ export function bindJs(): void {
     name: u8(NU * 32), gln: i32(NU), gids: i32(NU * 8), gval: f64(NU * 8),
     beachT: f64(NU), sleep: u8(NU), stasis: f64(NU), haste: f64(NU),
     grab: u8(NU), grabN: f64(NU), thrT: f64(NU), cvn2: f64(NU),
-    sep: u8(NU), rad: f64(NU),
+    sep: u8(NU), rad: f64(NU), kbcd: i32(NU),
   };
   bindAll(a, false);
 }
@@ -314,6 +315,7 @@ export function allocRow(s: number): void {
   UBOATR[s] = 0; UBTL[s] = 0; UARMY[s] = -1; UCVN2[s] = NaN; UGRABN[s] = NaN; UTHRT[s] = NaN;
   UHASPANIC[s] = 0; UPANIC[s] = 0; USLEEP[s] = 0; USTASIS[s] = NaN; UHASTE[s] = NaN;
   UBEACHT[s] = 0; UGRAB[s] = 0; UFAM[s] = -1; UFGN[s] = -1; UGLN[s] = -1;
+  UKBCD[s] = 0; // v1.8.0：击退冷却归零（新行无冷却）
   UGENE[s * 4] = NaN; UGENE[s * 4 + 1] = NaN; UGENE[s * 4 + 2] = NaN; UGENE[s * 4 + 3] = NaN;
   for (let k = 0; k < 7; k++) UGEAR[s * 7 + k] = -1;
   UNAME[s * 32 + 31] = 0;
@@ -364,11 +366,27 @@ export function snapLxly(n: number): void {
 /** 世界重置：清残留行（新世界 units 全量重灌前，arena 不得带旧数据） */
 export function resetRows(n: number): void {
   ensureBound();
+  deadPending = 0; // v1.8.0 死亡门：旧世界待收尸计数随行清零
   const m = Math.min(Math.max(n, 1), UNIT_STORE_NU);
   for (let s = 0; s < m; s++) {
-    UDEAD[s] = 0; UID[s] = 0; UGLN[s] = -1;
+    UDEAD[s] = 0; UID[s] = 0; UGLN[s] = -1; UKBCD[s] = 0;
     nameCacheStr[s] = undefined; nameCacheBytes[s] = undefined; geneCache[s] = undefined;
   }
+}
+
+// ─── v1.8.0 收尸死亡门：JS 侧待收尸计数（与内核 KDEAD 标量成对；unitsReap 读总量门控全量扫描） ───
+let deadPending = 0;
+/** JS 侧死亡待收尸计数（dead setter 0→1 跳变 +1 / 1→0 复活 -1） */
+export function getDeadPending(): number { return deadPending; }
+export function bumpDeadPending(d: number): void { deadPending += d; }
+/** 计数归零（unitsReap 消费后 / 世界重置 / 读档重建） */
+export function resetDeadPending(): void { deadPending = 0; }
+/** 读档重建（V3 二进制列直灌后：按 UDEAD 列实测回填——存档中夹带的待收尸死行） */
+export function recountDeadPending(n: number): void {
+  let c = 0;
+  const m = Math.min(n, UNIT_STORE_NU);
+  for (let s = 0; s < m; s++) if (UDEAD[s] !== 0) c++;
+  deadPending = c;
 }
 
 // ─── 血仇列同步（gIds/gVal 保持 JS 数组语义；变异点显式收口 —— 唯一窄漏斗） ───

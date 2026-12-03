@@ -1,5 +1,5 @@
 // ============ WorldBox Replica — Simulation Engine ============
-import type { Army, ArmyState, Building, CasusKind, Civ, CivBrain, CivDirectiveKind, Cyclone, Directive, DirectiveKind, DecorBuilding, Effect, EmergentWeapon, FxPrefs, Gene, GroundItem, ItemDef, ItemKind, BloodDecal, CorpseDecal, OverlayMode, RaceDef, RaceId, SaveData, SaveDataV1, SaveDataV2, SoundKind, SpeciesEco, StatsSnapshot, ToastMsg, TriggerCond, TriggerDef, TriggerRow, Unit, WarInfo, WeaponDefense, WeaponDoctrine, WorldEvent, WorldEventKind, WorldLaws, WorldWarState, Alliance, Family } from './types';
+import type { Army, ArmyState, Building, CasusKind, Civ, CivBrain, CivDirectiveKind, Cyclone, Directive, DirectiveKind, DecorBuilding, Effect, EmergentWeapon, FxPrefs, Gene, GroundItem, ItemDef, ItemKind, BloodDecal, CorpseDecal, OverlayMode, RaceDef, RaceId, SaveData, SaveDataV1, SaveDataV2, SaveDataV3, SoundKind, SpeciesEco, StatsSnapshot, ToastMsg, TriggerCond, TriggerDef, TriggerRow, Unit, WarInfo, WeaponDefense, WeaponDoctrine, WorldEvent, WorldEventKind, WorldLaws, WorldWarState, Alliance, Family } from './types';
 import { T, R, RACES, TRAITS, CIV_RACES, DEFAULT_LAWS, ITEM_DEFS, describeCond, JOBS, JOB_KEY, BUILDING_DEFS, BUILD_KINDS, CAPTURABLE, SLOT_FIELD, SLOT_ORDER, RARITY_META, BEST_BY_SLOT, CASUS_META, RACE_REL_BASE, ALLIANCE_COLORS, WONDERS } from './types';
 import { EVO_KIND_META, applyEmTechMods, describeVis, inventIdea, inventTech, inventTrait, invalidateVisCache, mutateVis, tupleToVis, visFromGene, visToTuple } from './emergence';
 import type { EmModKey, EmTech, EvoKind, EvoNode, IdeaDef, VisGenome } from './emergence';
@@ -30,11 +30,13 @@ import {
 } from './online/collector';
 import { WB, WBB, WP_WAR, WP_CIV, WP_FAM, WP_ITEM, WP_SCAL, WP_HOT, WP_META, WB_MAX_DYN_TRAITS, FX_MINOR_KINDS } from '../wasm/wbspatial';
 import { makeUnitShell, normalizeUnitShell, unitSnapshot, syncGrudgeOf } from './unit-shell';
+import { encodeUnitsBin, decodeUnitsBin, binRleEncode, binRleDecode } from './savebin'; // v1.8.0 P2.2：版本化二进制快照
 import {
   snapLxly, UX as USTORE_X, UY as USTORE_Y, UDEAD as USTORE_DEAD, UHURT as USTORE_HURT,
   ULX as USTORE_LX, ULY as USTORE_LY, UBOATR as USTORE_BOATR, URACE as USTORE_RACE,
   UFLIP as USTORE_FLIP, UCIV as USTORE_CIV,
-} from '@/lib/wasm/unit-store'; // v1.7.0 SoA：列直读（桶重建/快照/四热循环/敌意谓词）
+  getDeadPending, resetDeadPending, recountDeadPending,
+} from '@/lib/wasm/unit-store'; // v1.7.0 SoA：列直读（桶重建/快照/四热循环/敌意谓词）；v1.8.0 死亡门计数
 import { getCreation, parseCreationTool, addCreation, patchCreation, type SpeciesCreation } from './creations';
 import {
   onlineSnapshot, setOnline, setIntensity, setFrozen, rollback as onlineRollback, resetToOffline,
@@ -4965,6 +4967,8 @@ export class GameEngine {
    *  本方法剩：JS 兜底软分离（内核不可用时）+ 受击击退（JS 稀疏通道，kbCd 非镜像列）。 */
   /** 本 tick 软分离已由内核完成（physicsTick 据此跳过 JS 兜底段） */
   private _physKernelDone = false;
+  /** v1.8.0 A4：本 tick 击退已由内核完成（wb_kb_tick 第二相位——收尸后；JS 回退段据此跳过） */
+  private _kbKernelDone = false;
   physicsTick() {
     this.ensureBuckets(); // v1.3 懒重建：软分离/击退是桶消费者
     const units = this.units;
@@ -5017,8 +5021,12 @@ export class GameEngine {
     //   现两路径恒同序：单位→分离→收尸→击退。收尸后 units 数组已压缩，击退段重取引用。
     this.unitsReap();
     // —— ② 受击击退：本 tick 新受重击（hurt 高 + 击退冷却完）且近旁有敌 → 沿敌向位移 ——
+    // 【v1.8.0 A4】击退内核化：收尸后第二相位调 wb_kb_tick（相位序「分离→收尸→击退」与 JS 回退路径
+    // 恒同；候选经 RIDX 重定向解析到对象当前行——与 JS 桶候选读位严格一致）。内核不可用 → JS 回退段。
     const units2 = this.units; // 收尸后重取（数组已压缩；新生单位含在内）
     const n2 = units2.length;
+    this._kbKernelDone = WBB.kbTick(this, n2) >= 0;
+    if (this._kbKernelDone) return;
     // v1.7.0 SoA：击退门列直读（UDEAD/UHURT typed 读替代双访问器——全量扫描零 getter 派发）
     const RD = USTORE_DEAD; const RH = USTORE_HURT;
     for (let i = 0; i < n2; i++) {
@@ -5383,6 +5391,11 @@ export class GameEngine {
   }
 
   unitsReap() {
+    // 【v1.8.0 死亡门】双侧待收尸计数（JS dead setter + 内核 mark_dead）为零 → 全量扫描退役。
+    // 活单位路径零副作用（循环体全在 RD[i]!==0 continue 之后）——门控构造性等价；
+    // 计数完备性由 v099-parity-check 逐 tick「收尸后无存活死行」断言兜底。
+    const pend = getDeadPending() + WBB.kernelDeadPending();
+    if (pend === 0) return;
     // v1.7.0 SoA：死亡扫描列直读（UDEAD typed 读替代全量 u.dead 访问器——收尸税 -60%）
     const RD = USTORE_DEAD;
     for (let i = this.units.length - 1; i >= 0; i--) {
@@ -5558,8 +5571,20 @@ export class GameEngine {
       const last = this.units.pop()!;
       if (i < this.units.length) { this.units[i] = last; WBB.moveRow(i, last.slot ?? i); last.slot = i; } // v1.7.0 SoA：arena 行原子搬移 // Stage 3+：移位行行级重灌（末尾 pop 无需）
     }
+    // v1.8.0 死亡门：本拍死亡已全部结算 → 双侧计数归零（zombify 的 1→0 复活负计数一并吸收）
+    resetDeadPending();
+    WBB.resetKernelDead();
   }
 
+  /** 【v1.8.0 P2.3 契约】JS 单位更新——参考实现 / 稀疏通道 / 应急回退（非主路径）。
+ *
+ *  Rust 批内核是模拟主体（wb_units_batch 批处理全量单位）。本方法只在四个收敛面被调用：
+ *    ① 船预通道（unitsTickCore：isBoatLike 稀疏集——内核跳过船槽位）；
+ *    ② bail 接力（wbResume：内核让位的爆炸面单位）；
+ *    ③ 风暴尾部（guard>24 软降级的剩余槽位）；
+ *    ④ 纯 JS 回退路径（wasm 不可用/冷启动窗口）——同时是跨路径 parity 的参照实现
+ *       （官方门 v099-parity-check 的 JS 侧即本路径；任何行为变更须与 rust-core units.rs 位级成对）。
+ *  除此之外不得新增调用点（神力通道等新功能优先走内核列/事件流）。 */
   updateUnit(u: Unit) {
     const def = RACES[u.race];
     this.ensureBuckets(); // v1.3 懒重建：首位消费者进门即重排（时序与旧版一致）
@@ -8741,6 +8766,9 @@ export class GameEngine {
     return true; // 留在墙前：cd 期间贴墙待命，破口出现即自然涌入
   }
 
+  /** 【v1.8.0 P2.3 契约】JS 单位位移——参考实现（updateUnit 决策树的执行段）。
+   *  主路径为 rust-core units.rs 的 move_unit（fdlibm fd_hypot 位级同源）；本方法随 updateUnit
+   *  只在船预通道 / bail 接力 / 风暴尾部 / JS 回退四收敛面运行，同为 parity 参照实现。 */
   moveUnit(u: Unit, mul: number) {
     const def = RACES[u.race];
     const dx = u.tx - u.x;
@@ -19841,13 +19869,13 @@ export class GameEngine {
   }
 
   // ---------------- 世界存档 ----------------
-  /** 序列化完整世界状态：地形 typed array 转 base64，单位/文明/建筑为 JSON */
-  serialize(source: 'manual' | 'auto'): SaveDataV2 {
-    // v2：RLE 压缩 + 列式单位数组 + variant 剔除（按 seed 确定性重算）
-    // 注意 owner 是 Int16Array，需要按字节视图编码后再 RLE
-    const ownerBytes = new Uint8Array(this.owner.buffer, this.owner.byteOffset, this.owner.byteLength);
+  /** 序列化完整世界状态（v3：版本化二进制快照——单位列直转 + 网格二进制 RLE） */
+  serialize(source: 'manual' | 'auto'): SaveDataV3 {
+    // v3（v1.8.0 P2.2）：ub = 单位列目录 + 驻留字符串 + 血仇/king/mount 稀疏段（savebin）；
+    // tB/oB/... = 网格二进制 RLE。V2 逐对象单位数组与 JSON RLE 对退役；V2 读档路径完整保留（迁移器）。
+    // variant 不存：读档按 seed 确定性重算（worldgen hash2 纯函数）
     return {
-      v: 2,
+      v: 3,
       savedAt: Date.now(),
       source,
       seed: this.seed,
@@ -19858,25 +19886,31 @@ export class GameEngine {
       toastSeq: this.toastSeq,
       victoryCiv: this.victoryCiv,
       multiCivSeen: this.multiCivSeen,
-      terrain: rleEncode(this.terrain),
-      variant: '', // v2 不存 variant：读档按 seed 确定性重算（worldgen hash2 纯函数）
-      owner: rleEncode(ownerBytes),
-      building: rleEncode(this.building),
-      fire: rleEncode(this.fire),
-      radiate: rleEncode(this.radiate),
+      tB: binRleEncode(this.terrain),
+      oB: binRleEncode(this.owner),
+      bB: binRleEncode(this.building),
+      fB: binRleEncode(this.fire),
+      rB: binRleEncode(this.radiate),
       regrow: [...this.regrow.entries()],
       radDue: [...this.radSet.entries()],
-      u: unitsToRows(this.units),
-      units: [], // 列式格式生效时此字段为空（metaFromData 读 u 优先）
-      civs: this.civs.map((c) => ({ ...c, tiles: [...c.tiles], frontier: [...c.frontier], color: [...c.color] as [number, number, number] })),
+      ub: encodeUnitsBin(this.units),
+      // v1.8.0 幂等性：读档默认面在序列化侧先行归一（undefined 字段 ↔ 读档补默认往返保真）
+      civs: this.civs.map((c) => ({
+        ...c,
+        colonizeCd: c.colonizeCd ?? 0, history: c.history ?? [], gold: c.gold ?? 0, knowledge: c.knowledge ?? 0,
+        techs: c.techs ?? [], research: c.research ?? null, researchP: c.researchP ?? 0, gov: c.gov ?? 0,
+        govYear: c.govYear ?? 0, stability: c.stability ?? 70, culture: c.culture ?? 0, militarism: c.militarism ?? 30,
+        income: c.income ?? 0, expense: c.expense ?? 0, festivalCd: c.festivalCd ?? 0, popMilestone: c.popMilestone ?? 0,
+        ideas: c.ideas ?? [], tiles: [...c.tiles], frontier: [...c.frontier], color: [...c.color] as [number, number, number],
+      })),
       buildings: this.buildings.map((b) => ({ ...b })),
       rel: [...this.rel.entries()],
       met: [...this.met],
       cam: { ...this.cam },
       events: this.worldEvents.map((e) => ({ ...e })),
       eventSeq: this.eventSeq,
-      river: rleEncode(this.riverDir),
-      road: rleEncode(this.road),
+      rvB: binRleEncode(this.riverDir),
+      rdB: binRleEncode(this.road),
       laws: { ...this.laws },
       wildReproScale: this.wildReproScale,
       decors: this.decors.map((d) => ({ ...d })),
@@ -19941,9 +19975,12 @@ export class GameEngine {
       // 自然引擎：板块由 seed 确定性重生成，只存动态量（应力/风暴/灰烬/计数）
       nat: {
         stress: (() => {
+          // v1.8.0 幂等性：全图扫描发射（旧版迭代 boundary 集——tectonicTick 每 4 构造期才重算，
+          // 存档时刻的 boundary 相对质心是陈旧的；读档无条件重算 → 边界依赖发射丢行。值域超集且字节稳定）
           const rows: [number, number][] = [];
-          for (const i of this.nature.boundary) {
-            if (this.nature.stress[i] > 0.5) rows.push([i, Math.min(255, Math.round(this.nature.stress[i] * 8))]);
+          const st = this.nature.stress;
+          for (let i = 0; i < W * H; i++) {
+            if (st[i] > 0.5) rows.push([i, Math.min(255, Math.round(st[i] * 8))]);
           }
           return rows.slice(0, 4096);
         })(),
@@ -19953,10 +19990,12 @@ export class GameEngine {
         counters: [this.nature.counters.quakes, this.nature.counters.quakesBig, this.nature.counters.eruptions, this.nature.counters.uplifts, this.nature.counters.erosions, this.nature.counters.cyclones, this.nature.counters.tsunamis, this.nature.counters.floods, this.nature.counters.blizzards, this.nature.counters.droughts],
         stormSeq: this.nature.stormSeq,
         // v2：板块真实漂移接力（质心/构造期）+ 热点地幔柱 + 灰烬平流场
-        pcx: this.nature.plateCx.map((v) => Math.round(v * 10) / 10),
-        pcy: this.nature.plateCy.map((v) => Math.round(v * 10) / 10),
+        // v1.8.0 幂等性：全精度发射（旧 0.1 量化使读档后 Voronoi 边界集微变 → stress 行的边界依赖发射丢行）
+        pcx: [...this.nature.plateCx],
+        pcy: [...this.nature.plateCy],
         pe: this.nature.plateEpoch,
-        hot: this.nature.hotspots.map((h) => [h.x, h.y, Math.round(h.heat * 100) / 100] as [number, number, number]),
+        // v1.8.0 幂等性：发射侧与读档同口径钳制（旧版 y<4 热点读档被钳到 4 → 二次序列化漂移）
+        hot: this.nature.hotspots.map((h) => [Math.max(4, Math.min(W - 5, h.x | 0)), Math.max(4, Math.min(H - 5, h.y | 0)), Math.round(h.heat * 100) / 100] as [number, number, number]),
         ashF: (() => {
           const rows: [number, number][] = [];
           for (let i = 0; i < AW * AH; i++) if (this.nature.ashF[i] > 0.02) rows.push([i, Math.round(this.nature.ashF[i] * 200)]);
@@ -19978,27 +20017,32 @@ export class GameEngine {
    *  兼容 v1（base64 平铺）与 v2（RLE 压缩）两种格式 */
   applySave(data: SaveData): void {
     const version = data.v;
-    if (version !== 1 && version !== 2) throw new Error(`不支持的存档版本: ${version}`);
-    if (!Array.isArray(data.units) || !Array.isArray(data.civs) || !Array.isArray(data.buildings)) {
+    if (version !== 1 && version !== 2 && version !== 3) throw new Error(`不支持的存档版本: ${version}`);
+    if (version !== 3 && (!Array.isArray(data.units) || !Array.isArray(data.civs) || !Array.isArray(data.buildings))) {
       throw new Error('存档数据结构损坏');
+    }
+    if (version === 3 && (typeof (data as SaveDataV3).ub !== 'string' || !Array.isArray(data.civs) || !Array.isArray(data.buildings))) {
+      throw new Error('存档数据结构损坏（v3 缺 ub 二进制单位快照）');
     }
     // 造物工坊：图鉴注册解除（下方 creg 重链）+ 覆写还原到出厂值（档内覆写稍后重放）
     this.creationRaceIds.clear();
     this.resetMods();
     // 解码地形数组（按版本选择解码器；长度校验在解码器内完成，失败即抛错）
     const isV2 = data.v === 2;
+    const isV3 = data.v === 3; // v1.8.0 P2.2：版本化二进制快照（网格 binRle + 单位 ub）
     const dec = (s: string, expect: number) => (isV2 ? rleDecode(s, expect) : b64ToBytes(s, expect));
-    const terrain = dec(data.terrain, W * H);
-    // v2 不存 variant（纯随机色彩抖动）：按 seed 确定性重算，与生成时一致（hash2 纯函数）
-    const variant = isV2 ? new Uint8Array(W * H) : dec(data.variant, W * H);
-    if (isV2) {
+    const terrain = isV3 ? (binRleDecode((data as SaveDataV3).tB, W * H) as Uint8Array<ArrayBuffer>) : dec((data as SaveDataV1 | SaveDataV2).terrain, W * H);
+    // v2/v3 不存 variant（纯随机色彩抖动）：按 seed 确定性重算，与生成时一致（hash2 纯函数）
+    const variant = isV2 || isV3 ? new Uint8Array(W * H) : dec((data as SaveDataV1).variant, W * H);
+    if (isV2 || isV3) {
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) variant[y * W + x] = Math.floor(hash2(x, y, data.seed + 999) * 255);
     }
-    const ownerBytes = dec(data.owner, W * H * 2);
-    const owner = new Int16Array(ownerBytes.buffer, ownerBytes.byteOffset, W * H);
-    const building = dec(data.building, W * H);
-    const fire = dec(data.fire, W * H);
-    const radiate = dec(data.radiate, W * H);
+    const owner = isV3
+      ? (binRleDecode((data as SaveDataV3).oB, W * H) as Int16Array<ArrayBuffer>)
+      : (() => { const ob = dec((data as SaveDataV1 | SaveDataV2).owner, W * H * 2); return new Int16Array(ob.buffer, ob.byteOffset, W * H); })();
+    const building = isV3 ? (binRleDecode((data as SaveDataV3).bB, W * H) as Uint8Array<ArrayBuffer>) : dec((data as SaveDataV1 | SaveDataV2).building, W * H);
+    const fire = isV3 ? (binRleDecode((data as SaveDataV3).fB, W * H) as Uint8Array<ArrayBuffer>) : dec((data as SaveDataV1 | SaveDataV2).fire, W * H);
+    const radiate = isV3 ? (binRleDecode((data as SaveDataV3).rB, W * H) as Uint8Array<ArrayBuffer>) : dec((data as SaveDataV1 | SaveDataV2).radiate, W * H);
 
     // 恢复标量状态
     this.seed = data.seed;
@@ -20075,14 +20119,18 @@ export class GameEngine {
     this.flood.clear();
     this.wet.clear();
     // 恢复河道流向场（可选字段：旧存档无河 → 全 0）
-    const river = data.river ? dec(data.river, W * H) : new Uint8Array(W * H);
+    const river = isV3
+      ? ((data as SaveDataV3).rvB ? (binRleDecode((data as SaveDataV3).rvB!, W * H) as Uint8Array<ArrayBuffer>) : new Uint8Array(W * H))
+      : ((data as SaveDataV1 | SaveDataV2).river ? dec((data as SaveDataV1 | SaveDataV2).river!, W * H) : new Uint8Array(W * H));
     this.riverDir = river;
     this.riverTiles.clear();
     for (let i = 0; i < river.length; i++) {
       if (river[i] > 0 && isWater(this.terrain[i])) this.riverTiles.add(i);
     }
     // 深度打磨：恢复道路网络（旧档无路 → 全 0，新建筑会重新铺设）
-    this.road = ((data as SaveDataV2).road ? dec((data as SaveDataV2).road!, W * H) : new Uint8Array(W * H)) as Uint8Array<ArrayBuffer>;
+    this.road = (isV3
+      ? ((data as SaveDataV3).rdB ? (binRleDecode((data as SaveDataV3).rdB!, W * H) as Uint8Array<ArrayBuffer>) : new Uint8Array(W * H))
+      : ((data as SaveDataV2).road ? dec((data as SaveDataV2).road!, W * H) : new Uint8Array(W * H))) as Uint8Array<ArrayBuffer>;
     this.tradeNext.clear();
     this.marketIdx.clear();
     this.regrow.clear();
@@ -20090,10 +20138,96 @@ export class GameEngine {
     this.radSet.clear();
     for (const [i, at] of data.radDue) this.radSet.set(i, at);
 
-    // 恢复实体列表与索引（v2 列式 u 优先，回退 v1 units；boat/colonizeCd 为可选字段补默认值）
-    const savedUnits = data.v === 2 && Array.isArray(data.u) && data.u.length > 1 ? rowsToUnits(data.u) : data.units;
-    if (!Array.isArray(savedUnits) || savedUnits.some((u) => typeof u.id !== 'number' || typeof u.race !== 'number')) throw new Error('存档单位数据损坏');
-    this.units = savedUnits.map((u, i) => normalizeUnitShell(u, i)); // v1.7.0 SoA：slot = 数组下标（访问器直写 arena 行）
+    // 涌现层恢复：动态物种重注册（父种族在前→链式种化可行）+ 涌现武器谱系
+    for (const id of this.dynRaces.keys()) delete RACES[id];
+    noteRacesMutated(); // 【性能 v1.4】种族表清洗 → isBoatLike 查表失效
+    this.dynRaces.clear();
+    this.enemyLut.clear(); // 读档重注册动态种族：属性可能与缓存时的同 ID 种族不同，敌意 LUT 必须重建
+    WB.onWorldReset(this);
+    WBB.onWorldReset(this); // WASM 内核同步失效（读档种族重注册 + 批内核表格重灌）
+    this.emergentWeapons.clear();
+    this.doctrines.clear();
+    this.defenses.clear();
+    CIV_RACES.length = 0;
+    CIV_RACES.push(...GameEngine.BASE_CIV_RACES); // 文明种族表复原（种化的新文明种族在下方重注册）
+    invalidateVisCache();
+    const dynSave = (data as SaveDataV2).dyn;
+    if ((isV2 || isV3) && dynSave && typeof dynSave === 'object' && Array.isArray(dynSave.races)) { // v1.8.0：V3 共享 dyn 段（块已前移至单位恢复之前——种化单位/涌现特质读档即所见）
+      for (const row of dynSave.races) {
+        if (!Array.isArray(row) || row.length < 8) continue;
+        const [id, name, parent, hp, dmg, speed, repro, tintIdx, visT, parent2, ecoN, cap, maxAge, flags] = row as [number, string, number, number, number, number, number, number, number[]?, number?, number?, number?, number?, number?];
+        const pdef = RACES[parent];
+        if (!pdef) continue; // 父种族丢失（损坏行）：丢弃该物种
+        // v3：视觉基因组恢复（旧档无 vis → 由父种基准随机分化一个，保持视觉多样性）
+        const vis: VisGenome = Array.isArray(visT) && visT.length >= 13
+          ? tupleToVis(visT as [number, number, number, number, number, number, number, number, number, number, number, number, number])
+          : visFromGene(pdef.vis?.root ?? parent, { s: 1, d: 1, h: 1, r: 1 }, this.rng);
+        RACES[id] = {
+          ...pdef,
+          key: `dyn${id}`,
+          name: String(name),
+          dynTint: GameEngine.DYN_TINTS[Math.max(0, Math.min(7, tintIdx | 0))],
+          vis,
+          hp: Math.max(1, Number(hp) || pdef.hp),
+          dmg: Number(dmg) || pdef.dmg,
+          speed: Number(speed) || pdef.speed,
+          repro: Number(repro) || pdef.repro,
+          // v5：全新造物元数据恢复（旧档缺省 → 父模板值，行为不变）
+          maxAge: Number(maxAge) > 0 ? Math.round(Number(maxAge)) : pdef.maxAge,
+          ...(flags != null && Number.isFinite(flags)
+            ? { isCiv: !!(flags & 1), hostile: !!(flags & 2), predator: !!(flags & 4) }
+            : {}),
+        };
+        const eco = ecoN === 1 ? 'pred' : ecoN === 2 ? 'herb' : ecoN === 3 ? 'neutral' : undefined;
+        this.dynRaces.set(id | 0, { parent: parent | 0, bornYear: 0, parent2: parent2 && parent2 > 0 ? parent2 | 0 : undefined, eco, cap: Number(cap) > 0 ? Math.round(Number(cap)) : undefined });
+    noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
+        const isCiv = flags != null && Number.isFinite(flags) ? !!(flags & 1) : !!pdef.isCiv;
+        if (isCiv && !CIV_RACES.includes(id | 0)) CIV_RACES.push(id | 0); // 文明亚种重入建国种族表
+      }
+      for (const w of dynSave.weapons ?? []) {
+        if (w && typeof w.id === 'number' && typeof w.name === 'string') this.emergentWeapons.set(w.id, { ...w });
+      }
+      this.dynSeq = Math.max(100, dynSave.dynSeq ?? 100, ...[...this.dynRaces.keys()].map((x) => x + 1));
+      this.weapSeq = Math.max(1, dynSave.weapSeq ?? 1, ...[...this.emergentWeapons.keys()].map((x) => x + 1));
+      // 学说/防御恢复（武器架构 v2；旧档缺省 → 均匀学说 + 零防御自然回填）
+      for (const row of dynSave.dctr ?? []) {
+        if (!Array.isArray(row) || row.length < 5) continue;
+        this.doctrines.set(row[0] | 0, { precision: Number(row[1]) || 0.2, saturation: Number(row[2]) || 0.2, terror: Number(row[3]) || 0.2, attrition: Number(row[4]) || 0.2 });
+      }
+      for (const row of dynSave.ddef ?? []) {
+        if (!Array.isArray(row) || row.length < 4) continue;
+        this.defenses.set(row[0] | 0, { point: Math.max(0, Number(row[1]) || 0), armor: Math.max(0, Number(row[2]) || 0), evade: Math.max(0, Number(row[3]) || 0) });
+      }
+      // v3：涌现特质恢复（重新注入 TRAITS 模块表）
+      for (const row of dynSave.trts ?? []) {
+        if (!Array.isArray(row) || row.length < 6) continue;
+        const [key, name, dmg100, hp100, spd100, regen1000] = row;
+        const t = {
+          key: String(key), name: String(name), desc: '涌现特质', good: true,
+          dmgMul: dmg100 ? dmg100 / 100 : undefined,
+          hpMul: hp100 ? hp100 / 100 : undefined,
+          speedMul: spd100 ? spd100 / 100 : undefined,
+          regen: regen1000 ? regen1000 / 1000 : undefined,
+        };
+        this.dynTraits.set(t.key, t);
+        TRAITS[t.key] = t;
+      }
+      this.traitSeq = Math.max(1, dynSave.traitSeq ?? 1, ...[...this.dynTraits.keys()].map((k) => parseInt(k.slice(2), 10) + 1 || 1));
+    }
+
+    // 恢复实体列表与索引（v3 二进制快照直灌 / v2 列式 u / v1 units；boat/colonizeCd 为可选字段补默认值）
+    // v1.8.0 P2.2：V3 走 savebin 列直灌 + 无行壳出生（免逐单位 90 键白名单拷贝）；
+    // 特质/装备为驻留字符串——dyn 注册完毕后由 v3Resolve 落列（下方 trim 前）
+    let v3Resolve: (() => void) | null = null;
+    if (isV3) {
+      const d3 = decodeUnitsBin((data as SaveDataV3).ub);
+      this.units = d3.units;
+      v3Resolve = d3.resolve;
+    } else {
+      const savedUnits = data.v === 2 && Array.isArray(data.u) && data.u.length > 1 ? rowsToUnits(data.u) : data.units;
+      if (!Array.isArray(savedUnits) || savedUnits.some((u) => typeof u.id !== 'number' || typeof u.race !== 'number')) throw new Error('存档单位数据损坏');
+      this.units = savedUnits.map((u, i) => normalizeUnitShell(u, i)); // v1.7.0 SoA：slot = 数组下标（访问器直写 arena 行）
+    }
     // 存档兼容护栏：丢弃未知种族单位（跨版本枚举变更 / 动态种化失联 —— 否则 RACES[id] 越界崩溃）
     const unknownRace = this.units.filter((u) => !RACES[u.race]);
     if (unknownRace.length > 0) {
@@ -20106,7 +20240,9 @@ export class GameEngine {
       }
     }
     // 旧档迁移：trk 饰品槽 → bts/rng；job 缺省 0（平民）
-    for (const u of this.units) this.migrateLegacyGear(u);
+    if (version !== 3) {
+      for (const u of this.units) this.migrateLegacyGear(u);
+    } // v1.8.0：V3 跳过旧档迁移（trk 不入 v3 档恒无值；job 缺省补 0 是 v1/v2 语义——列往返保真要求 -1 保形）
     this.unitById.clear();
     for (const u of this.units) this.unitById.set(u.id, u);
     // 野生动物分种族计数重建（增量维护的缓存：读档后一次性全量重算）
@@ -20213,82 +20349,8 @@ export class GameEngine {
         beh: row[7] ? String(row[7]).split(',').filter(Boolean) : undefined,
       });
     }
-    // 涌现层恢复：动态物种重注册（父种族在前→链式种化可行）+ 涌现武器谱系
-    for (const id of this.dynRaces.keys()) delete RACES[id];
-    noteRacesMutated(); // 【性能 v1.4】种族表清洗 → isBoatLike 查表失效
-    this.dynRaces.clear();
-    this.enemyLut.clear(); // 读档重注册动态种族：属性可能与缓存时的同 ID 种族不同，敌意 LUT 必须重建
-    WB.onWorldReset(this);
-    WBB.onWorldReset(this); // WASM 内核同步失效（读档种族重注册 + 批内核表格重灌）
-    this.emergentWeapons.clear();
-    this.doctrines.clear();
-    this.defenses.clear();
-    CIV_RACES.length = 0;
-    CIV_RACES.push(...GameEngine.BASE_CIV_RACES); // 文明种族表复原（种化的新文明种族在下方重注册）
-    invalidateVisCache();
-    const dynSave = (data as SaveDataV2).dyn;
-    if (isV2 && dynSave && typeof dynSave === 'object' && Array.isArray(dynSave.races)) {
-      for (const row of dynSave.races) {
-        if (!Array.isArray(row) || row.length < 8) continue;
-        const [id, name, parent, hp, dmg, speed, repro, tintIdx, visT, parent2, ecoN, cap, maxAge, flags] = row as [number, string, number, number, number, number, number, number, number[]?, number?, number?, number?, number?, number?];
-        const pdef = RACES[parent];
-        if (!pdef) continue; // 父种族丢失（损坏行）：丢弃该物种
-        // v3：视觉基因组恢复（旧档无 vis → 由父种基准随机分化一个，保持视觉多样性）
-        const vis: VisGenome = Array.isArray(visT) && visT.length >= 13
-          ? tupleToVis(visT as [number, number, number, number, number, number, number, number, number, number, number, number, number])
-          : visFromGene(pdef.vis?.root ?? parent, { s: 1, d: 1, h: 1, r: 1 }, this.rng);
-        RACES[id] = {
-          ...pdef,
-          key: `dyn${id}`,
-          name: String(name),
-          dynTint: GameEngine.DYN_TINTS[Math.max(0, Math.min(7, tintIdx | 0))],
-          vis,
-          hp: Math.max(1, Number(hp) || pdef.hp),
-          dmg: Number(dmg) || pdef.dmg,
-          speed: Number(speed) || pdef.speed,
-          repro: Number(repro) || pdef.repro,
-          // v5：全新造物元数据恢复（旧档缺省 → 父模板值，行为不变）
-          maxAge: Number(maxAge) > 0 ? Math.round(Number(maxAge)) : pdef.maxAge,
-          ...(flags != null && Number.isFinite(flags)
-            ? { isCiv: !!(flags & 1), hostile: !!(flags & 2), predator: !!(flags & 4) }
-            : {}),
-        };
-        const eco = ecoN === 1 ? 'pred' : ecoN === 2 ? 'herb' : ecoN === 3 ? 'neutral' : undefined;
-        this.dynRaces.set(id | 0, { parent: parent | 0, bornYear: 0, parent2: parent2 && parent2 > 0 ? parent2 | 0 : undefined, eco, cap: Number(cap) > 0 ? Math.round(Number(cap)) : undefined });
-    noteRacesMutated(); // 【性能 v1.4】新种族注册 → isBoatLike 查表失效
-        const isCiv = flags != null && Number.isFinite(flags) ? !!(flags & 1) : !!pdef.isCiv;
-        if (isCiv && !CIV_RACES.includes(id | 0)) CIV_RACES.push(id | 0); // 文明亚种重入建国种族表
-      }
-      for (const w of dynSave.weapons ?? []) {
-        if (w && typeof w.id === 'number' && typeof w.name === 'string') this.emergentWeapons.set(w.id, { ...w });
-      }
-      this.dynSeq = Math.max(100, dynSave.dynSeq ?? 100, ...[...this.dynRaces.keys()].map((x) => x + 1));
-      this.weapSeq = Math.max(1, dynSave.weapSeq ?? 1, ...[...this.emergentWeapons.keys()].map((x) => x + 1));
-      // 学说/防御恢复（武器架构 v2；旧档缺省 → 均匀学说 + 零防御自然回填）
-      for (const row of dynSave.dctr ?? []) {
-        if (!Array.isArray(row) || row.length < 5) continue;
-        this.doctrines.set(row[0] | 0, { precision: Number(row[1]) || 0.2, saturation: Number(row[2]) || 0.2, terror: Number(row[3]) || 0.2, attrition: Number(row[4]) || 0.2 });
-      }
-      for (const row of dynSave.ddef ?? []) {
-        if (!Array.isArray(row) || row.length < 4) continue;
-        this.defenses.set(row[0] | 0, { point: Math.max(0, Number(row[1]) || 0), armor: Math.max(0, Number(row[2]) || 0), evade: Math.max(0, Number(row[3]) || 0) });
-      }
-      // v3：涌现特质恢复（重新注入 TRAITS 模块表）
-      for (const row of dynSave.trts ?? []) {
-        if (!Array.isArray(row) || row.length < 6) continue;
-        const [key, name, dmg100, hp100, spd100, regen1000] = row;
-        const t = {
-          key: String(key), name: String(name), desc: '涌现特质', good: true,
-          dmgMul: dmg100 ? dmg100 / 100 : undefined,
-          hpMul: hp100 ? hp100 / 100 : undefined,
-          speedMul: spd100 ? spd100 / 100 : undefined,
-          regen: regen1000 ? regen1000 / 1000 : undefined,
-        };
-        this.dynTraits.set(t.key, t);
-        TRAITS[t.key] = t;
-      }
-      this.traitSeq = Math.max(1, dynSave.traitSeq ?? 1, ...[...this.dynTraits.keys()].map((k) => parseInt(k.slice(2), 10) + 1 || 1));
-    }
+    // v1.8.0 P2.2：V3 驻留字符串解析落列（dyn 特质已注册——特质/装备 → UTRAIT/UGEAR + 派生列全表重算 + 待收尸计数回填）
+    v3Resolve?.();
     // 【性能修复 v76】批内核特质表调和（旧档兼容）：历史上限 24 会让 TRAITS 总键数 36 > wasm
     // 32 槽 → 批内核永久回退 JS 慢路径（units 段 ×4.4 耗时）。保留最新 WB_MAX_DYN_TRAITS 个
     //（Map 插入序 = 发明序），携带被裁特质的单位退化为无特质（涌现特质是锦上添花，换回批内核吞吐）。
@@ -20362,7 +20424,7 @@ export class GameEngine {
     // 时代深化（v0.76）：竣工奇观缓存重建（旧档的奇观加成读档即恢复）
     this.rebuildWonderDone();
     const natSave = (data as SaveDataV2).nat;
-    if (isV2 && natSave && typeof natSave === 'object') {
+    if ((isV2 || isV3) && natSave && typeof natSave === 'object') { // v1.8.0：V3 共享 nat 段
       // v2：板块质心恢复（真实漂移接力）→ 重算 Voronoi 场
       const pcx = Array.isArray(natSave.pcx) ? natSave.pcx.map((v) => Number(v) || 0) : null;
       const pcy = Array.isArray(natSave.pcy) ? natSave.pcy.map((v) => Number(v) || 0) : null;

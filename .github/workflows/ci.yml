@@ -1,6 +1,9 @@
 name: CI
-# Phase 0 安全网（v1.3）：类型检查 + 单元测试 + 固定种子回放对账 + 性能剖析
-# 跨路径 parity 已知 v0.98 遗留分歧 → continue-on-error，守住「不新增」由 test:parity 输出人工对照
+# Phase 0 安全网（v1.3）→ v1.8.0 P2.4 三门收口：
+#   门 1 跨路径 parity（800 tick 位级——硬门，v1.6.1 起全绿）；
+#   门 2 WASM/ABI 同步（导出面 + wb_version + ACT 协议表；repro 任务含可复现构建 md5）；
+#   门 3 存档往返（V3 二进制快照幂等性/确定性/读档健康）。
+# 另：tsc 零错误 / eslint / cortex 单元测试 / 性能剖析（不设阈值——回归对照人工判读）。
 on:
   push:
     branches: [main]
@@ -23,8 +26,26 @@ jobs:
         run: npx eslint src || true
       - name: 单元测试（cortex 决定论/演化/持久化/性能）
         run: npx tsx scripts/cortex-test.ts
-      - name: 固定种子回放对账（WASM vs JS；已知 v0.98 遗留分歧不阻塞）
+      - name: 门 2a WASM/ABI 同步（提交产物导出面 + 版本 + ACT 协议表）
+        run: node scripts/check-wasm-abi.mjs
+      - name: 门 1 跨路径 parity（800 tick 双路径位级一致——硬门）
         run: node scripts/parity-run.mjs
-        continue-on-error: true
-      - name: 性能剖析（1200 单位 × 600 tick）
+      - name: 门 3 存档往返（V3 二进制快照：幂等/确定/健康）
+        run: node scripts/save-roundtrip-test.mjs
+      - name: 性能剖析（1200 单位 × 600 tick；对照人工判读）
         run: node scripts/v099-perf-profile.mjs 1200 600 1
+
+  repro:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+      - name: 安装依赖（锁文件冻结）
+        run: npm ci --ignore-scripts --no-audit --no-fund || npm install --ignore-scripts --no-audit --no-fund
+      - name: 门 2b 可复现构建（rust-core 重建产物与提交 wasm md5 逐字节一致）
+        run: node scripts/check-wasm-abi.mjs --rebuild

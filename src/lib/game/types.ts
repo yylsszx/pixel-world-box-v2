@@ -2194,4 +2194,30 @@ export interface SaveDataV2 {
 }
 
 /** v1/v2 统一存档类型（读档入口接受两者） */
-export type SaveData = SaveDataV1 | SaveDataV2;
+export type SaveData = SaveDataV1 | SaveDataV2 | SaveDataV3;
+
+/** v1.8.0：【P2.2】版本化二进制世界快照——单位列直转（ub）+ 网格二进制 RLE。
+ *  单位不再走逐对象 JSON（u/units 字段退役）；网格以 tB/oB/... 二进制 RLE 替代 v2 的
+ *  JSON 数字对数组。V2 读档路径完整保留（迁移器）。 */
+export type SaveDataV3 = Omit<SaveDataV2, 'v' | 'u' | 'units' | 'terrain' | 'variant' | 'owner' | 'building' | 'fire' | 'radiate' | 'river' | 'road'> & {
+  v: 3;
+  /** 单位二进制快照（savebin.encodeUnitsBin：列目录 + 驻留字符串 + 血仇/king/mount 稀疏段） */
+  ub: string;
+  /** 地形网格二进制 RLE（binRleEncode） */
+  tB: string;
+  /** 领土网格（Int16 值宽）二进制 RLE */
+  oB: string;
+  /** 建筑占格二进制 RLE */
+  bB: string;
+  /** 火场二进制 RLE */
+  fB: string;
+  /** 辐射二进制 RLE */
+  rB: string;
+  /** 河流方向（旧档缺省 = 无） */
+  rvB?: string;
+  /** 道路网络（旧档缺省 = 无路） */
+  rdB?: string;
+  /** 兼容字段（V3 恒不写入；类型层可选以免窄化冲突） */
+  u?: unknown[][];
+  units?: Unit[];
+};

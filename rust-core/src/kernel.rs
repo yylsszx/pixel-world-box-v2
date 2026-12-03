@@ -433,3 +433,175 @@ pub extern "C" fn wb_physics_tick() -> u32 {
     set_u32_at(OFF_PHYLIST, 0, if (moved as usize) >= cap_list { u32::MAX } else { moved });
     pairs
 }
+
+// ---------------- v1.8.0 A4：受击击退内核（KB） ----------------
+// JS physicsTick ②段位精确移植（击退段）：本 tick 新受重击（hurt ≥ 18 + kbCd 冷却完）且近旁有敌
+// → 沿敌向位移。相位序与 JS 恒同：分离（wb_physics_tick）→ 收尸（JS unitsReap）→ 击退（wb_kb_tick）
+// —— n 由 JS 传入收尸后的压缩长度（moveRow 后 slot 0..n 与 units 数组严格对齐，死行残影不进入）。
+// 桶代际 = pack 时网格（tick 起点位，与 JS 桶同构）；候选位置 = UX/UY 现位（与 JS nearestFoe 列直读一致）。
+
+/// JS u.boat getter 真值（UBOATR || (UBOAT && !虚拟船 && !商队)——maybeBoard/克拉肯倾覆的内核直写
+/// UBOAT 同样浮出为真；虚拟船精灵 raceVirt 由 packTables TBF byte1 bit16 灌入）
+#[inline(always)]
+fn kb_boat_truth(s: usize) -> bool {
+    if u8_at(OFF_UBOATR, s) == 1 {
+        return true;
+    }
+    u8_at(OFF_UBOAT, s) == 1
+        && !race_virt(u32_at(OFF_URACE, s) as usize)
+        && !(f64_at(OFF_UCVN2, s) > 0.0)
+}
+
+/// JS nearestFoe 位精确：3×3 桶查（oy 外层 ox 内层；格内 slot 升序 = JS 桶插入序），
+/// 严格更近者胜（d2 < bestD2 平局保先见），限 2.5 tile；敌意 is_enemy_slot 双向（= JS isEnemyFast LUT 同构）
+fn kb_nearest_foe(s: usize, bw: usize, bh: usize) -> Option<usize> {
+    let ux = f64_at(OFF_UX, s);
+    let uy = f64_at(OFF_UY, s);
+    // JS：cx = (ux / 4) | 0（截断——x ≥ 0.5 恒正，floor 同值）+ 边界钳
+    let mut cx = (ux / 4.0) as i32;
+    let mut cy = (uy / 4.0) as i32;
+    if cx > bw as i32 - 1 {
+        cx = bw as i32 - 1;
+    } else if cx < 0 {
+        cx = 0;
+    }
+    if cy > bh as i32 - 1 {
+        cy = bh as i32 - 1;
+    } else if cy < 0 {
+        cy = 0;
+    }
+    let mut best: Option<usize> = None;
+    let mut best_d2 = f64::INFINITY;
+    for oy in -1i32..=1 {
+        let yy = cy + oy;
+        if yy < 0 || yy >= bh as i32 {
+            continue;
+        }
+        for ox in -1i32..=1 {
+            let xx = cx + ox;
+            if xx < 0 || xx >= bw as i32 {
+                continue;
+            }
+            let ci = (yy as usize) * bw + xx as usize;
+            let s0 = u32_at(OFF_CELL_START, ci) as usize;
+            let s1 = u32_at(OFF_CELL_START, ci + 1) as usize;
+            for k in s0..s1 {
+                let o = u32_at(OFF_CELL_ITEMS, k) as usize;
+                // v1.8.0 重定向解析：网格持有 pack 时 slot——收尸换行后该 slot 的对象已迁新行
+                // （JS 桶候选经对象 .slot 读新行；RIDX 镜像同一解析，候选读位与 JS 严格一致）
+                let oe = u32_at(OFF_RIDX, o) as usize;
+                if oe == s || u8_at(OFF_UDEAD, oe) != 0 {
+                    continue;
+                }
+                // 双向敌意（受击者找「谁在打我」）—— 与 JS isEnemyFast(u, o) || isEnemyFast(o, u) 同构
+                if !is_enemy_slot(s, oe) && !is_enemy_slot(oe, s) {
+                    continue;
+                }
+                let dx = f64_at(OFF_UX, oe) - ux;
+                let dy = f64_at(OFF_UY, oe) - uy;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 && d2 < 6.25 {
+                    best_d2 = d2;
+                    best = Some(oe);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// JS nudgeUnit 全语义（KB 路径）：陆地行者受地形约束（山/岩浆/水/深水不可落 + 贴边收缩），
+/// 飞行/水生（与 !def）直落 —— 与 JS `def && !def.flying && !def.aquatic` 门逐字对齐
+/// （分离路径的 phys_nudge 无此门：separable 已排除飞行/水生，KB 路径水生可被击退故须显式判）
+#[inline]
+fn kb_nudge(s: usize, dx: f64, dy: f64, w: usize, h: usize, land: bool) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let ux = f64_at(OFF_UX, s);
+    let uy = f64_at(OFF_UY, s);
+    let nx = js_max(0.5, js_min(w as f64 - 0.5, ux + dx));
+    let ny = js_max(0.5, js_min(h as f64 - 0.5, uy + dy));
+    let ti = (ny.floor() as usize) * w + (nx.floor() as usize);
+    let tt = u8_at(OFF_TERR, ti);
+    if land && (tt == TT_MOUNTAIN || tt == TT_LAVA || tt == TT_WATER || tt == TT_DEEP) {
+        let tix = (uy.floor() as usize) * w + (nx.floor() as usize);
+        let ttx = u8_at(OFF_TERR, tix);
+        if ttx != TT_MOUNTAIN && ttx != TT_LAVA && ttx != TT_WATER && ttx != TT_DEEP {
+            set_f64_at(OFF_UX, s, nx);
+            return;
+        }
+        let tiy = (ny.floor() as usize) * w + (ux.floor() as usize);
+        let tty = u8_at(OFF_TERR, tiy);
+        if tty != TT_MOUNTAIN && tty != TT_LAVA && tty != TT_WATER && tty != TT_DEEP {
+            set_f64_at(OFF_UY, s, ny);
+            return;
+        }
+        return; // 四面皆阻：不推（贴墙挤压感）
+    }
+    set_f64_at(OFF_UX, s, nx);
+    set_f64_at(OFF_UY, s, ny);
+}
+
+/// 受击击退一步（收尸后调用）。n = 收尸后存活行数（JS 传入）。返回击退单位数。
+#[no_mangle]
+pub extern "C" fn wb_kb_tick(n: u32) -> u32 {
+    let st = state();
+    let bw = st.bw as usize;
+    let bh = st.bh as usize;
+    let w = bw * 4;
+    let h = bh * 4;
+    let n = (n as usize).min(MAX_UNITS);
+    let mut knocked = 0u32;
+    for s in 0..n {
+        if u8_at(OFF_UDEAD, s) != 0 {
+            continue;
+        }
+        // kbCd 冷却递减（活单位逐 tick 衰减 —— 与 JS 同序同值）
+        let kb = i32_at(OFF_UKBCD, s);
+        if kb > 0 {
+            set_i32_at(OFF_UKBCD, s, kb - 1);
+            continue;
+        }
+        // 新重击门（近战 20 / 犰砸 24；旧伤衰减到 18 以下不再击）
+        if f64_at(OFF_UHURT, s) < 18.0 {
+            continue;
+        }
+        let race = u32_at(OFF_URACE, s) as usize;
+        // JS：!def || def.flying || u.boat || grab>0 || thrT>0（活单位种族恒已注册——!def 防御分支无对应态）
+        if race_flying(race) || kb_boat_truth(s) {
+            continue;
+        }
+        if f64_at(OFF_UGRABN, s) > 0.0 || f64_at(OFF_UTHRT, s) > 0.0 {
+            continue; // NaN > 0 = false —— 与 (u.grab ?? 0) > 0 折叠语义一致
+        }
+        let Some(foe) = kb_nearest_foe(s, bw, bh) else {
+            continue;
+        };
+        let mut dx = f64_at(OFF_UX, s) - f64_at(OFF_UX, foe);
+        let mut dy = f64_at(OFF_UY, s) - f64_at(OFF_UY, foe);
+        let d = fd_hypot(dx, dy);
+        if d < 1e-4 {
+            dx = 1.0;
+            dy = 0.0;
+        } else {
+            dx /= d;
+            dy /= d;
+        }
+        // 位移按体重：巨龙几乎不动、哥布林飞退（u.maxHp ?? 40 —— NaN 哨兵折叠）
+        let mhp = {
+            let v = f64_at(OFF_UMAXHP, s);
+            if v.is_finite() {
+                v
+            } else {
+                40.0
+            }
+        };
+        let mass = js_max(0.25, js_min(1.0, 60.0 / js_max(20.0, mhp)));
+        // 陆地行者受地形约束（JS nudgeUnit 的 def && !flying && !aquatic 门——飞行已在上文排除）
+        kb_nudge(s, dx * 0.34 * mass, dy * 0.34 * mass, w, h, !race_aquatic(race));
+        set_i32_at(OFF_UKBCD, s, 14); // 击退冷却（~0.35s）：连击不会连推
+        knocked += 1;
+    }
+    knocked
+}

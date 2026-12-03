@@ -233,7 +233,7 @@ function queueAutoSave(data: SaveData) {
     console.error('[WB-SAVE-AUTO]', err);
   }
 }
-/** 从存档提取轻量元信息（列表展示用）——兼容 v1 units 与 v2 列式 u */
+/** 从存档提取轻量元信息（列表展示用）——兼容 v1 units / v2 列式 u / v3 二进制 ub */
 function metaFromData(key: SlotKey, d: SaveData, source: SaveSlotMeta['source']): SaveSlotMeta {
   let pop = 0;
   let civs = 0;
@@ -241,9 +241,10 @@ function metaFromData(key: SlotKey, d: SaveData, source: SaveSlotMeta['source'])
   const units: { race: number; dead?: boolean }[] =
     isV2 && Array.isArray(d.u) && d.u.length > 1
       ? (d.u.slice(1) as unknown[][]).map((row) => ({ race: row[1] as number, dead: row[22] as boolean | undefined }))
-      : d.units;
+      : ((d as { units?: { race: number; dead?: boolean }[] }).units ?? []); // v3 无 JSON 单位数组（ub 二进制——元信息由 civs/pop 近似口径补齐）
   for (const u of units) if (!u.dead && RACES[u.race]?.isCiv) pop++;
   for (const c of d.civs) if (c.alive) civs++;
+  if (d.v === 3 && units.length === 0) pop = d.civs.reduce((a, c) => a + (c.alive ? c.pop : 0), 0); // v3：人口取文明台账
   return { key, savedAt: d.savedAt, source, year: Math.floor(d.yearF), pop, civs, tick: d.tickCount, seed: d.seed };
 }
 /** 收集当前可用槽位列表（含元数据与数据键的对账与旧档探测） */
@@ -1551,7 +1552,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
       return false;
     }
     try {
-      if ((data.v !== 1 && data.v !== 2) || !Array.isArray(data.units) || !Array.isArray(data.civs) || !Array.isArray(data.buildings)) {
+      const v3ok = data.v === 3 && typeof (data as { ub?: unknown }).ub === 'string' && Array.isArray(data.civs) && Array.isArray(data.buildings);
+      const v12ok = (data.v === 1 || data.v === 2) && Array.isArray(data.units) && Array.isArray(data.civs) && Array.isArray(data.buildings);
+      if (!v3ok && !v12ok) {
         throw new Error('不是有效的 Pixel World Box 存档文件');
       }
       eng.applySave(data);

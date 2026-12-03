@@ -2127,7 +2127,7 @@ fn update_boat(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
     let age = f64_at(OFF_UAGE, s) + 2.0 / 40.0;
     set_f64_at(OFF_UAGE, s, age);
     if age > f64_at(OFF_UMAXAGE, s) {
-        set_u8_at(OFF_UDEAD, s, 1);
+        mark_dead(s); // v1.8.0 死亡门：置死写点统一收口（KDEAD 计数）
         dirty(s);
         return Ok(());
     }
@@ -2144,7 +2144,8 @@ fn update_boat(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
 
     if ttl <= 0 {
         if ttl <= -600 {
-            set_u8_at(OFF_UDEAD, s, 1);
+            mark_dead(s); // v1.8.0 死亡门
+
             dirty(s);
             fx(ctx, FX_SKULL, ux, uy, 46.0, 1.0, 0.0, 0.0, 0.0, -1, false, TXT_NONE, 0, false);
             if let Some(p) = ctx.act_reserve(48) {
@@ -2358,7 +2359,7 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
         if laws & LAW_UNDEAD_RISE != 0 && is_civ(race) && rng_next() < 0.08 {
             rise_skeleton(ctx, f64_at(OFF_UX, s), f64_at(OFF_UY, s));
         }
-        set_u8_at(OFF_UDEAD, s, 1);
+        mark_dead(s); // v1.8.0 死亡门
         return Ok(());
     }
     // cd / atk / chill（L2384-2387）
@@ -2568,7 +2569,9 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                     if n > 0 {
                         set_i32_at(OFF_FIREN, 0, n - 1);
                     }
-                    if let Some(p) = ctx.act_reserve(5) {
+                    // v1.8.0 事件流正式化：FIRE_CLEAR 统一 8B（5B 双尺寸消歧 hack 退役——
+                    // 旧 TS validOp 1..23 未含 ACT_WAKE=24，霜寒灭火后接惊醒事件存在流错位隐患）
+                    if let Some(p) = ctx.act_reserve(8) {
                         ctx.act_u8(p, ACT_FIRE_CLEAR);
                         ctx.act_i32(p + 1, j as i32);
                     }
@@ -2580,7 +2583,7 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
         }
     }
     if f64_at(OFF_UHP, s) <= 0.0 {
-        set_u8_at(OFF_UDEAD, s, 1);
+        mark_dead(s); // v1.8.0 死亡门
         return Ok(());
     }
 
@@ -2822,7 +2825,8 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                     set_f64_at(OFF_UHP, enemy, f64_at(OFF_UHP, enemy) - f64_at(OFF_UDMG, s) * 2.0);
                     set_f64_at(OFF_UHURT, enemy, 20.0);
                     if rng_next() < 0.3 {
-                        set_u8_at(OFF_UDEAD, enemy, 1);
+                        mark_dead(enemy); // v1.8.0 死亡门
+
                         set_u8_at(OFF_UBOAT, enemy, 0);
                         dirty(enemy);
                         fx(ctx, FX_EXPLOSION, f64_at(OFF_UX, enemy), f64_at(OFF_UY, enemy), 16.0, 1.6, 0.0, 0.0, 0.0, -1, false, TXT_NONE, 0, true);
@@ -2840,7 +2844,8 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                 // 沙虫吞噬（L2706）
                 if race == R_SANDWORM && f64_at(OFF_UHP, enemy) <= f64_at(OFF_UMAXHP, enemy) * 0.4 {
                     set_f64_at(OFF_UHP, enemy, 0.0);
-                    set_u8_at(OFF_UDEAD, enemy, 1);
+                    mark_dead(enemy); // v1.8.0 死亡门
+
                     dirty(enemy);
                     set_f64_at(OFF_UKILLS, s, f64_at(OFF_UKILLS, s) + 1.0);
                     set_f64_at(OFF_UFD, s, js_min(160.0, u_food0(s) + 50.0 + js_round(f64_at(OFF_UMAXHP, enemy) * 0.6)));
@@ -2854,7 +2859,8 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                 // 蛇怪石化（L2717）
                 if race == R_BASILISK && rng_next() < 0.08 {
                     set_f64_at(OFF_UHP, enemy, 0.0);
-                    set_u8_at(OFF_UDEAD, enemy, 1);
+                    mark_dead(enemy); // v1.8.0 死亡门
+
                     dirty(enemy);
                     set_f64_at(OFF_UKILLS, s, f64_at(OFF_UKILLS, s) + 1.0);
                     // addCorpse(stone=true, undead=erace undead)
@@ -2968,7 +2974,7 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                         set_f64_at(OFF_UHP, s, f64_at(OFF_UHP, s) - g.thorns);
                         set_f64_at(OFF_UHURT, s, 14.0);
                         if f64_at(OFF_UHP, s) <= 0.0 {
-                            set_u8_at(OFF_UDEAD, s, 1);
+                            mark_dead(s); // v1.8.0 死亡门：置死写点统一收口（KDEAD 计数）
                         }
                     }
                 }
@@ -2998,7 +3004,7 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                     if zomb {
                         zombify(ctx, enemy);
                     } else {
-                        set_u8_at(OFF_UDEAD, enemy, 1);
+                        mark_dead(enemy); // v1.8.0 死亡门：击杀结算主路径
                         dirty(enemy);
                         let kills = f64_at(OFF_UKILLS, s) + 1.0;
                         set_f64_at(OFF_UKILLS, s, kills);

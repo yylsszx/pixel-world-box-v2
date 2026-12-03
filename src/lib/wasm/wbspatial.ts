@@ -461,6 +461,7 @@ import { ep as getEp } from '@/lib/game/engineParams';
 import * as USTORE from '@/lib/wasm/unit-store'; // v1.7.0 SoA：单位列存储（arena/JS 双模式；访问器真相层）
 import { ensureJsRowColumns } from '@/lib/wasm/unit-store';
 import { moveRow as storeMoveRow } from '@/lib/wasm/unit-store';
+import { verifyActProtocol, ACT_SIZE } from '@/lib/wasm/act-protocol'; // v1.8.0 P2.1：事件流协议表（boot 校验 + 读方游标驱动）
 
 // —— 区域 id（与 lib.rs 对齐；仅 v2 新增）——
 const OFF_UTX = 18, OFF_UTY = 19, OFF_UHP = 20, OFF_UMAXHP = 21, OFF_UDMG = 22, OFF_USPEED = 23;
@@ -540,6 +541,14 @@ interface WbExports2 extends WbExports {
   wb_atm_step(): number;
   /** v0.99 A3：软分离一步（镜像网格互推 + 移动清单）→ 互推对数 */
   wb_physics_tick(): number;
+  /** v1.8.0 A4：受击击退一步（收尸后；n = 压缩后存活行数）→ 击退单位数 */
+  wb_kb_tick(n: number): number;
+  /** v1.8.0：收尸换行重定向登记（WBB.moveRow 列搬移后调用——JS 侧 last.slot = i 的内核镜像） */
+  wb_redirect(from: number, to: number): void;
+  /** v1.8.0 ACT 事件流正式化：自描述协议表（boot/CI 漂移检测） */
+  wb_act_proto(): number;
+  wb_act_schema_len(): number;
+  wb_act_schema(i: number): number;
 }
 
 class ActReader {
@@ -666,6 +675,8 @@ class WbBatch {
   private vBeachT!: Float64Array;
   // v1.5.1 神力通道 + 睡眠链热列视图
   private vUsleep!: Uint8Array; private vUgrab!: Uint8Array;
+  // v1.8.0：内核击杀待收尸计数标量（KDEAD@185）
+  private vKdead!: Uint32Array;
   private aCtl!: Float64Array; private aPs!: Float64Array; private aSt!: Float64Array;
   private aMoist!: Float32Array; private aAsh!: Float32Array; private aSst!: Float32Array; private aFlood!: Float32Array;
   private aRain!: Uint8Array; private aEff!: Uint32Array; private phyList!: Uint32Array;
@@ -683,7 +694,10 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 11) throw new Error('wbcore v11 mismatch'); // v1.7.0 SoA：真相列段 UBOATR/UGRABN/UTHRT/UCVN2 @180-183（成对更新）
+        if (ex.wb_version() !== 12) throw new Error('wbcore v12 mismatch'); // v1.8.0：UKBCD@184 + KDEAD@185 + RIDX@186（wb_kb_tick/mark_dead/重定向）；ACT_PROTO_VER=1
+        // v1.8.0 P2.1：ACT 事件流自描述校验（内核表 vs TS act-protocol.ts —— 陈旧 wasm 零存活窗口）
+        const actErr = verifyActProtocol(ex.wb_act_proto(), ex.wb_act_schema_len(), (i) => ex.wb_act_schema(i));
+        if (actErr) throw new Error(`wbcore ACT 协议不匹配：${actErr}`);
         this.ex = ex;
         this.ready = true;
       } catch (e) {
@@ -699,6 +713,7 @@ class WbBatch {
   onWorldReset(engine: GameEngine): void {
     if (!this.active() || !this.ensureWorld(engine)) return;
     this.ex!.wb_reset();
+    this.resetKernelDead(); // v1.8.0 死亡门：旧世界内核击杀计数归零（arena 内容不随 wb_reset 清）
     this.tablesVersion = -1; // 表格重灌
     this.weightsVersion = -1;
     this.traitsKeyCache = '';
@@ -790,6 +805,10 @@ class WbBatch {
     const vUgrabN = new Float64Array(m, A(181), NU);
     const vUthrT = new Float64Array(m, A(182), NU);
     const vUcvn2 = new Float64Array(m, A(183), NU);
+    // v1.8.0：KB 击退冷却列（184）+ 内核击杀计数标量（185）
+    const vUkbcd = new Int32Array(m, A(184), NU);
+    this.vKdead = new Uint32Array(m, A(185), 1);
+    this.vKdead[0] = 0;
     // v1.7.0 wild/spb 写透视图（初灌 + JS 写点直写）
     this.vWild = new Int32Array(m, A(OFF_WILD), 512);
     this.vSpb = new Float64Array(m, A(OFF_SPB), 512 * 4);
@@ -810,7 +829,7 @@ class WbBatch {
       name: this.row.name, gln: this.row.gln, gids: this.row.gids, gval: this.row.gval,
       beachT: this.vBeachT, sleep: this.vUsleep, stasis: this.row.stasis, haste: this.row.haste,
       grab: this.vUgrab, grabN: vUgrabN, thrT: vUthrT, cvn2: vUcvn2,
-      sep: this.vUsep, rad: this.vUrad,
+      sep: this.vUsep, rad: this.vUrad, kbcd: vUkbcd,
     });
     this.bw = engine.bw; this.bh = engine.bh;
     return true;
@@ -939,6 +958,7 @@ class WbBatch {
         if (d.sandswim) f2 |= 128;
         if (d.beach) f2 |= 4; // v1.5 parity：滩栖位（繁衍搁浅闸「非滩栖」判据——蟹 exempt）
         if (d.coldBlood) f2 |= 8; // v1.5 parity：冷血位（moveUnit 冬季减速 ×0.6——蝎/蛇/蜥蜴人等）
+        if (USTORE.raceVirt[id] === 1) f2 |= 16; // v1.8.0：虚拟船位（KB 船门复刻 JS u.boat getter 全语义——kraken/plane/warship/carrier/bomber）
         tbf[id * 2 + 1] = f2;
         // 飞行移动位：rust moveUnit 的自由飞行分支读 TBF byte0 bit32（units.rs L1701）——
         // 之前漏写导致批内核下飞行单位（巨龙/天使）按"游泳 passTile"移动，与 JS 路径发散
@@ -1345,6 +1365,25 @@ class WbBatch {
     return this.ex!.wb_physics_tick();
   }
 
+  /** v1.8.0 A4：受击击退一步（收尸后第二相位调用——与 JS 路径「分离→收尸→击退」相位序恒同）。
+   *  n = 收尸后压缩行数（moveRow 后 slot 0..n 与 units 数组严格对齐）。返回击退数；-1 = 内核不可用（JS 回退）。 */
+  kbTick(engine: GameEngine, n: number): number {
+    if (!this.mirrorFresh(engine)) return -1;
+    return this.ex!.wb_kb_tick(n);
+  }
+
+  /** v1.8.0 死亡门：内核击杀待收尸计数（mark_dead 0→1 跳变累计；reap 消费后归零） */
+  kernelDeadPending(): number {
+    if (!this.ready || this.failed || !this.ex) return 0;
+    return this.vKdead[0];
+  }
+
+  /** v1.8.0 死亡门：内核计数归零（unitsReap 消费后 / 世界重置时） */
+  resetKernelDead(): void {
+    if (!this.ready || this.failed || !this.ex) return;
+    this.vKdead[0] = 0;
+  }
+
   // ══════════ v0.99 A2：大气场内核（场计算一步 → 效果格清单回放）══════════
   /** 大气内核就绪（wasm v3 + worldInit 完成） */
   atmReady(engine: GameEngine): boolean { return this.active() && this.ensureWorld(engine); }
@@ -1450,9 +1489,11 @@ class WbBatch {
     this.vSpbh[r] = 1;
   }
 
-  /** 收尸换行的 arena 侧原子搬移（engine unitsReap 收口：units[i]=last 后调用） */
+  /** 收尸换行的 arena 侧原子搬移（engine unitsReap 收口：units[i]=last 后调用）。
+ *  v1.8.0：同步登记 RIDX 重定向（内核 KB 网格候选解析到对象当前行——与 JS 桶候选读位严格一致） */
   moveRow(to: number, from: number): void {
     storeMoveRow(to, from);
+    if (this.ready && !this.failed && this.ex) this.ex.wb_redirect(from, to);
   }
 
   getNeuroCalls(): [number, number, number] {
@@ -1515,7 +1556,7 @@ class WbBatch {
           const x0 = dv.getFloat64(p + 48, true);
           const y0 = dv.getFloat64(p + 56, true);
           const dmg = dv.getFloat64(p + 64, true);
-          cur += 76;
+          cur += ACT_SIZE.get(ACT_FX)!;
           const hasOpts = !Number.isNaN(x0);
           const opts: Record<string, unknown> = {};
           if (hasOpts) { opts.x0 = x0; opts.y0 = y0; }
@@ -1540,13 +1581,13 @@ class WbBatch {
         }
         case ACT_FX_EVICT: { // 8B: victim@4
           const victim = dv.getInt32(p + 4, true);
-          cur += 8;
+          cur += ACT_SIZE.get(ACT_FX_EVICT)!;
           if (victim >= 0 && victim < engine.effects.length) engine.effects.splice(victim, 1);
           break;
         }
         case ACT_SND: { // 8B: kind@1
           const k = a[p + 1];
-          cur += 8;
+          cur += ACT_SIZE.get(ACT_SND)!;
           engine.onSound?.(SNDS[k] as never);
           break;
         }
@@ -1557,7 +1598,7 @@ class WbBatch {
           const f0 = dv.getFloat64(p + 16, true);
           const x = dv.getFloat64(p + 32, true);
           const y = dv.getFloat64(p + 40, true);
-          cur += 48;
+          cur += ACT_SIZE.get(ACT_EVT)!;
           const byId = (id: number) => engine.unitById.get(id);
           const nm = (id: number) => byId(id)?.name ?? '?';
           const civN = (c: number) => engine.civs[c]?.name ?? '';
@@ -1600,7 +1641,7 @@ class WbBatch {
           const kind = a[p + 1];
           const ta = dv.getInt32(p + 4, true);
           const tb = dv.getInt32(p + 8, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_TOAST)!;
           if (kind === 1) engine.toast(`${engine.unitById.get(ta)?.name ?? '?'} 已斩获 10 次击杀`, 'info');
           else if (kind === 2) engine.toast(`${engine.unitById.get(ta)?.name ?? '?'} 拾取了${this.itemIds[tb] ?? ''}`, 'good');
           break;
@@ -1608,31 +1649,25 @@ class WbBatch {
         case ACT_TERRAIN: { // 8B: i@1 t@5（写方 act_i32(p+1)+act_u8(p+5)）+ 边界护栏
           const i = dv.getInt32(p + 1, true);
           const t = a[p + 5];
-          cur += 8;
+          cur += ACT_SIZE.get(ACT_TERRAIN)!;
           if (i >= 0 && i < 40960) engine.setTerrain(i, t);
           break;
         }
         case ACT_IGNITE: { // 8B: i@1 val@5 + 边界护栏
           const i = dv.getInt32(p + 1, true);
           const v = a[p + 5];
-          cur += 8;
+          cur += ACT_SIZE.get(ACT_IGNITE)!;
           if (i >= 0 && i < 40960) {
             engine.fire[i] = v;
             engine.fireSet.add(i);
           }
           break;
         }
-        case ACT_FIRE_CLEAR: { // 双写方尺寸分歧（Task 50）：set_terrain/extinguish_fire 写 8B（常见）；
-          // 白行者霜寒写 5B（罕见）—— 同 opcode 双尺寸，读取方以前瞻 opcode 有效性消歧（8 优先：
-          // 常见路径 prior；错误选择的后果仅是流错位 3 字节，后续动作读取已有边界护栏兑底）。
-          // 注：旧读取方固定按 8B 前进（与 5B 写方错位）或旧版本固定 5B（与 8B 写方错位）均为 bug。
+        case ACT_FIRE_CLEAR: { // 8B: i@1 —— v1.8.0 事件流正式化：双写方已统一 8B（白行者霜寒 5B 写方对齐），
+          // 旧前瞻 opcode 消歧 hack 退役（其 validOp 1..23 未含 ACT_WAKE=24，霜寒灭火后接惊醒存在流错位隐患）
           const i = dv.getInt32(p + 1, true);
           const T = 40960; // W*H 世界格数（与 TILES 一致）
-          const validOp = (b: number) => b >= 1 && b <= 23;
-          const at5 = p + 5, at8 = p + 8;
-          const v5 = at5 >= n ? 2 : validOp(a[at5]) ? 1 : 0;
-          const v8 = at8 >= n ? 2 : validOp(a[at8]) ? 1 : 0;
-          cur += v8 > 0 ? 8 : v5 > 0 ? 5 : 8; // 双候选有效 → 8（常见写方 prior）
+          cur += ACT_SIZE.get(ACT_FIRE_CLEAR)!;
           if (i >= 0 && i < T) {
             engine.fire[i] = 0;
             engine.fireSet.delete(i);
@@ -1642,20 +1677,20 @@ class WbBatch {
         case ACT_BHP: { // 16B: i@1 hp@8
           const i = dv.getInt32(p + 1, true);
           const hp = dv.getFloat64(p + 8, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_BHP)!;
           engine.bHp.set(i, hp);
           break;
         }
         case ACT_DMG_ADD: { // 8B: i@1（Task 50 字段偏移修复：写方 act_i32(p+1) —— 旧读方读 @4 拿到陈旧字节，
           // 每次建筑受损登记都把垃圾 tile 塞进 damagedSet → Rust damaged_near 读 BLDK[垃圾] → OOB）
           const i = dv.getInt32(p + 1, true);
-          cur += 8;
+          cur += ACT_SIZE.get(ACT_DMG_ADD)!;
           if (i >= 0 && i < 40960) engine.damagedSet.add(i);
           break;
         }
         case ACT_DMG_DEL: { // 8B: i@1（与写方对齐 + 边界护栏）
           const i = dv.getInt32(p + 1, true);
-          cur += 8;
+          cur += ACT_SIZE.get(ACT_DMG_DEL)!;
           if (i >= 0 && i < 40960) engine.damagedSet.delete(i);
           break;
         }
@@ -1663,7 +1698,7 @@ class WbBatch {
           const field = a[p + 1];
           const c = dv.getInt32(p + 4, true);
           const d = dv.getFloat64(p + 8, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_CIV)!;
           const civ = engine.civs[c];
           if (civ) {
             if (field === 0) civ.pop += d;
@@ -1698,7 +1733,7 @@ class WbBatch {
           const gr = dv.getFloat64(p + 136, true);
           const nameLen = a[p + 144];
           const nameBytes = a.slice(p + 145, p + 145 + 32);
-          cur += 256;
+          cur += ACT_SIZE.get(ACT_SPAWN)!;
           // 【性能 v1.4】shell 定型出生：与 spawnUnit 同一形状（90 槽）—— 否则内核繁衍的后代
           // 形状与 JS 出生单位分裂（58/61/90 三族实测），热列打包/写回全部 megamorphic。
           // v1.7.0 SoA：无行壳 —— 内核 spawn_unit 已写 arena 行（出生值），且批循环 live_len 动态上限
@@ -1719,7 +1754,7 @@ class WbBatch {
           const postIdx = a[p + 13];
           const founded = dv.getFloat64(p + 16, true);
           const founderSlot = dv.getInt32(p + 24, true);
-          cur += 32;
+          cur += ACT_SIZE.get(ACT_FAM_NEW)!;
           const GE = engine.constructor as unknown as Record<string, string[]>;
           const founder = engine.units[founderSlot];
           engine.families.set(id, {
@@ -1735,7 +1770,7 @@ class WbBatch {
         }
         case ACT_FAM_MILE: { // 16B: famId@4
           const famId = dv.getInt32(p + 4, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_FAM_MILE)!;
           const f = engine.families.get(famId);
           if (f) {
             f.members++;
@@ -1747,7 +1782,7 @@ class WbBatch {
           const famId = dv.getInt32(p + 4, true);
           const uId = dv.getInt32(p + 8, true);
           const killsNow = dv.getInt32(p + 12, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_FAM_ONKILL)!;
           const f = engine.families.get(famId);
           if (f) {
             f.kills++;
@@ -1758,7 +1793,7 @@ class WbBatch {
         case ACT_BATTLE: { // 16B: bi@4 exp@8
           const bi = dv.getInt32(p + 4, true);
           const exp = dv.getInt32(p + 8, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_BATTLE)!;
           engine.activeBattles.set(bi, exp);
           if (engine.activeBattles.size > 64) {
             for (const [k, e2] of engine.activeBattles) {
@@ -1770,7 +1805,7 @@ class WbBatch {
         case ACT_WARKILL: { // 16B: a@4 b@8
           const wa = dv.getInt32(p + 4, true);
           const wb = dv.getInt32(p + 8, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_WARKILL)!;
           const killer = engine.unitById.get(wa);
           const victim = engine.unitById.get(wb);
           if (killer && victim) (engine as unknown as { onWarKill: (a: Unit, b: Unit) => void }).onWarKill(killer, victim);
@@ -1778,14 +1813,14 @@ class WbBatch {
         }
         case ACT_ITEM_DEL: { // 16B: i@4
           const i = dv.getInt32(p + 4, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_ITEM_DEL)!;
           if (i >= 0 && i < engine.items.length) engine.items.splice(i, 1);
           break;
         }
         case ACT_CNT: { // 16B: idx@1 d@8
           const idx = a[p + 1];
           const d = dv.getFloat64(p + 8, true);
-          cur += 16;
+          cur += ACT_SIZE.get(ACT_CNT)!;
           if (idx === 0) engine.firesOut += d;
           else if (idx === 4) engine.statDragonsSlain += d;
           break;
@@ -1815,7 +1850,7 @@ class WbBatch {
           const undead = a[p + 5] !== 0;
           const x = dv.getFloat64(p + 8, true);
           const y = dv.getFloat64(p + 16, true);
-          cur += 20;
+          cur += ACT_SIZE.get(ACT_CORPSE)!;
           if (fxPrefs.corpses) (engine as unknown as { addCorpse: (x: number, y: number, s: boolean, u: boolean) => void }).addCorpse(Number.isFinite(x) ? x : 0, Number.isFinite(y) ? y : 0, stone, undead);
           break;
         }
@@ -1823,7 +1858,7 @@ class WbBatch {
           const big = a[p + 1] !== 0;
           const x = dv.getFloat64(p + 8, true);
           const y = dv.getFloat64(p + 16, true);
-          cur += 24;
+          cur += ACT_SIZE.get(ACT_BLOOD)!;
           if (fxPrefs.blood) {
             const bld = (engine as unknown as { blood: { x: number; y: number; age: number; seed: number; big: boolean }[] }).blood;
             bld.push({ x, y, age: 0, seed: 0, big });
@@ -1834,7 +1869,7 @@ class WbBatch {
         }
         case ACT_WAKE: { // 8B: uId@4 —— 睡眠门内核侧惊醒（v1.5.1）：JS 清 sleep/goHome/goHomeAt
           const uId = dv.getInt32(p + 4, true);
-          cur += 8;
+          cur += ACT_SIZE.get(ACT_WAKE)!;
           const wu = engine.unitById.get(uId);
           if (wu) { wu.sleep = undefined; wu.goHome = undefined; wu.goHomeAt = undefined; }
           break;
@@ -1904,4 +1939,6 @@ if (typeof window === 'undefined' && typeof globalThis !== 'undefined') {
 // Stage 2 批内核 QA 钩子（必须在 WBB 声明之后 —— TDZ）
 if (typeof window !== 'undefined') {
   (window as unknown as Record<string, unknown>).__wbBatchCore = WBB;
+  // v1.8.0 死亡门 QA 探针：agent-browser / 控制台核对「实际死行数 == 双侧计数」不变量
+  (window as unknown as Record<string, unknown>).__pwbUstoreProbe = USTORE;
 }

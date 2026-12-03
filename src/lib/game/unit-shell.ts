@@ -21,9 +21,9 @@ import {
   UDMG, USPEED, UAGE, UMAXAGE, UKILLS, UCD, UFD, UBREATH, ULX, ULY, USXK, USYK,
   USTK, UATK, UCHILL, UFLEET, UBLESS, UCURSE, UFERT, UDETOUR, UHURT, UJOB, UTRAIT,
   UINF, UFLIP, UPAR, UBOAT, UBOATR, UBTL, UARMY, UGEAR, UFAM, UFGN, UBEACHT,
-  USLEEP, USTASIS, UHASTE, UGRAB, UGRABN, UTHRT, UCVN2, raceVirt,
+  USLEEP, USTASIS, UHASTE, UGRAB, UGRABN, UTHRT, UCVN2, UKBCD, raceVirt,
   traitKeys, traitIdMap, gearIds, gearIdMap, syncTraitTable,
-  allocRow, computeSepRad, computeBoatView, encodeName, decodeName, getGene, setGene, syncGrudge,
+  allocRow, computeSepRad, computeBoatView, encodeName, decodeName, getGene, setGene, syncGrudge, bumpDeadPending,
 } from '@/lib/wasm/unit-store';
 
 /** SoA 访问器单位壳（槽位 + 镜像字段访问器 + 瞬态自有字段） */
@@ -32,7 +32,7 @@ export class UnitShell implements Unit {
   slot: number;
 
   // ─── 瞬态/非镜像字段（自有属性 —— 单态形状；顺序即 types.ts 接口序，永不变更） ───
-  kbCd: number | undefined;
+  // （v1.8.0：kbCd 迁入 UKBCD@184 列——wb_kb_tick 内核主路径与 JS 回退路径同列真相）
   rx: number | undefined;
   ry: number | undefined;
   dpx: number | undefined;
@@ -91,7 +91,16 @@ export class UnitShell implements Unit {
   get breath(): number { return UBREATH[this.slot]; }
   set breath(v: number) { UBREATH[this.slot] = v; }
   get dead(): boolean { return UDEAD[this.slot] !== 0; }
-  set dead(v: boolean) { UDEAD[this.slot] = v ? 1 : 0; computeSepRad(this.slot); }
+  set dead(v: boolean) {
+    // v1.8.0 死亡门：0↔1 跳变计数（unitsReap 消费后归零——全量扫描死亡门控）
+    const s = this.slot;
+    const nv = v ? 1 : 0;
+    if (nv !== UDEAD[s]) {
+      UDEAD[s] = nv;
+      bumpDeadPending(nv ? 1 : -1);
+    }
+    computeSepRad(s);
+  }
   get infected(): boolean { return UINF[this.slot] !== 0; }
   set infected(v: boolean) { UINF[this.slot] = v ? 1 : 0; }
   get flip(): boolean { return UFLIP[this.slot] !== 0; }
@@ -124,6 +133,8 @@ export class UnitShell implements Unit {
   }
   get thrT(): number | undefined { const v = UTHRT[this.slot]; return v === v ? v : undefined; }
   set thrT(v: number | undefined) { UTHRT[this.slot] = v == null ? NaN : v; computeSepRad(this.slot); }
+  get kbCd(): number | undefined { const v = UKBCD[this.slot]; return v > 0 ? v : undefined; }
+  set kbCd(v: number | undefined) { UKBCD[this.slot] = v == null ? 0 : v; }
 
   // ─── 镜像字段访问器（meta 列） ───
   get id(): number { return UID[this.slot]; }

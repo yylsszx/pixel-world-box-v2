@@ -87,12 +87,26 @@ for (let k = 0; k < 220; k++) {
 
 const N_TICKS = 800;
 const tickHashes = [];
+// v1.8.0 死亡门完备性断言：每 tick 后核对不变量「实际待收尸死行数 == 双侧计数之和」
+// （死行可在收尸后同 tick 内合法产生——低频系统在 unitsTick 之后杀单位，下拍收尸；
+//   计数与实测不符 = 死亡写点漏过收口面 → 门控漏收尸）
+const USTORE_MOD = await jiti.import(path.join(ROOT, 'src/lib/wasm/unit-store.ts'));
+const RDCHK = USTORE_MOD.UDEAD;
+let gateAssertFails = 0;
 for (let t = 0; t < N_TICKS; t++) {
   eng.tick();
   // 逐 tick 轻量指纹：单位数 + 位置和 + hp 和 + rngA（找首分歧 tick 用）
   let sx = 0, sy = 0, sh = 0;
   for (const u of eng.units) { sx = (sx + u.x) | 0; sy = (sy + u.y) | 0; sh = (sh + (u.hp | 0)) | 0; }
   tickHashes.push(`${eng.units.length}:${sx}:${sy}:${sh}:${eng.rngA}`);
+  // 死亡门不变量（列直读实测 vs 双侧计数）
+  let actual = 0;
+  for (let i = 0; i < eng.units.length; i++) if (RDCHK[i] !== 0) actual++;
+  const pend = USTORE_MOD.getDeadPending() + wasmMod.WBB.kernelDeadPending();
+  if (actual !== pend) {
+    gateAssertFails++;
+    console.error(`[death-gate] FAIL t=${t}：实际死行 ${actual} ≠ 计数 ${pend}（死亡写点漏过收口面）`);
+  }
 }
 
 // —— 快照 ——
@@ -107,6 +121,7 @@ const unitsSnap = [...eng.units].sort((a, b) => a.id - b.id).map((u) => [
 ]);
 const nat = eng.nature;
 const snap = {
+  deathGateFails: gateAssertFails, // v1.8.0 死亡门完备性（0 = 通过；>0 即计数漂移）
   tickCount: eng.tickCount,
   rngA: eng.rngA,
   units: unitsSnap,

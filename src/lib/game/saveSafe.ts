@@ -124,13 +124,20 @@ export function safePersistMeta(m: unknown): void {
 /** 存档结构不变量校验：返回 null = 健康；否则返回可读的损坏描述 */
 export function validateSaveData(data: unknown): string | null {
   if (!data || typeof data !== 'object') return '存档根结构损坏（非对象）';
-  const d = data as Partial<SaveData>;
-  if (d.v !== 1 && d.v !== 2) return `不支持的存档版本: ${String(d.v)}`;
+  const d = data as Partial<SaveData> & { v?: number; tB?: unknown; ub?: unknown; units?: unknown; u?: unknown; terrain?: unknown };
+  if (d.v !== 1 && d.v !== 2 && d.v !== 3) return `不支持的存档版本: ${String(d.v)}`;
   if (typeof d.seed !== 'number' || !Number.isFinite(d.seed)) return '种子数据损坏';
   if (typeof d.tickCount !== 'number' || !Number.isFinite(d.tickCount) || d.tickCount < 0) return '时间线数据损坏';
   if (!Array.isArray(d.civs)) return '文明数据损坏（civs 非 Array）';
   if (!Array.isArray(d.buildings)) return '建筑数据损坏（buildings 非 Array）';
-  if (d.v === 2) {
+  if (d.v === 3) {
+    // v1.8.0 P2.2：版本化二进制快照——网格 binRle + 单位 ub
+    if (typeof d.tB !== 'string' || d.tB.length < 8) return '地形数据损坏（tB 二进制 RLE 流过短）';
+    if (typeof d.ub !== 'string' || d.ub.length < 14 || !d.ub.startsWith('UFdCVQ')) return '单位数据损坏（ub 二进制快照魔数/长度不符）';
+    if (d.dyn !== undefined && (typeof d.dyn !== 'object' || !Array.isArray((d.dyn as { races?: unknown }).races))) {
+      return '涌现层数据损坏（dyn.races 非 Array）';
+    }
+  } else if (d.v === 2) {
     if (typeof d.terrain !== 'string' || d.terrain.length < 8) return '地形数据损坏（RLE 流过短）';
     // v2 列式单位：u = [header, ...rows]；旧 v2 档可能退回 units
     const hasRows = Array.isArray(d.u) && d.u.length > 1;

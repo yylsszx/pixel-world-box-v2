@@ -1,5 +1,58 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-04 #105（Rust 终极迁移·架构收口轮）：P2 全量落地——KB 击退/收尸死亡门内核化 + ACT 事件流正式化 + V3 版本化二进制存档 + CI 三门，升位 v1.8.0
+
+**用户指令**：剩余和 P2，高质高量，务必 push 和同步部署 cloudflare。
+
+**纲领口径**：#103 收官 P0（parity 800/800）、#104 收官 P1 主体（SoA 终局一期）。本轮为纲领 P2 架构收口：命令/事件流正式化、版本化二进制存档、JS 路径收敛为参考实现、CI parity/ABI/存档三门。附带 P1 第二刀两条热循环内核化（击退/收尸门）——「先高热后低频」的收尾笔画。parity 铁律全程不破（官方门 800/800 复绿维持）。
+
+**P1 第二刀：两条热循环内核化（wb_version 11→12）**
+- **KB 击退内核化（A4）**：JS physicsTick 击退段（hurt≥18 门 + kbCd 冷却 + 3×3 最近敌 + 体重位移 + 地形贴边收缩）位精确移植 `wb_kb_tick`——作为**收尸后第二相位**调用（相位序「分离→收尸→击退」与 JS 回退路径恒同，n 传收尸后压缩长度防死行残影）；kbCd 迁入 UKBCD@184 列（JS 回退路径同列真相）。三处深坑逐个排掉：
+  ①水生单位击退不受陆地地形约束（JS nudgeUnit 的 `def && !flying && !aquatic` 门——内核 phys_nudge 无此门，KB 专用 kb_nudge 补齐；t232 首裂 sy 差 1 的根因）；
+  ②船门复刻 u.boat getter 全语义 `UBOATR || (UBOAT && !virt && !cvn2)`——内核缺虚拟船位，packTables TBF byte1 补 bit16（raceVirt 单一真相源灌入）；
+  ③**收尸换行幽灵候选**：JS 桶候选经对象 `.slot` 重定向读新行，内核网格持有 pack 时旧 slot 会读残影行——RIDX@186 重定向表（pack_end 恒等初始化 + wb_redirect(from,to) 随 moveRow 登记 + KB 候选经 RIDX 解析）与 JS 读位严格一致
+- **收尸死亡门**：unitsReap 全量扫描改双侧计数门控（JS dead setter 0↔1 跳变计数 + 内核 mark_dead 收口 9 处置死写点 → KDEAD@185 标量；计数为零 → 扫描退役）。活单位路径零副作用（循环体全在 RD[i]!==0 continue 之后）——门控构造性等价；完备性由官方门新增逐 tick 不变量断言兜底（实际死行数 == 双侧计数，双路径 800 tick 全过）
+
+**P2.1 ACT 事件流正式化（ACT_PROTO_VER=1）**
+- 24 事件协议表双源同构：rust-core `ACT_SCHEMA` 常量表 + 自描述导出（wb_act_proto/wb_act_schema_len/wb_act_schema——(id<<16)|size 逐项可读）；TS 侧 `act-protocol.ts` 单一真相源表（id/name/size + 变长标记）+ `verifyActProtocol` 校验器
+- 三重对齐：boot 时内核自描述表 vs TS 表逐项比对（陈旧 wasm/手改单侧零存活窗口）+ replayActions 游标推进改协议表驱动（读方字面量与表漂移零存活）+ CI 离线门（check-wasm-abi）
+- **顺手根治预存 bug**：FIRE_CLEAR 双写方尺寸分歧（8B 常见/5B 白行者霜寒）的「前瞻 opcode 消歧 hack」退役——写方统一 8B；旧 validOp 范围 1..23 未含 ACT_WAKE=24，霜寒灭火后接惊醒事件存在流错位隐患（合法 opcode 集改由协议表推导）
+
+**P2.2 版本化二进制世界快照（SaveDataV3）**
+- `savebin.ts`（新模块 ~430 行）：单位二进制快照 `ub`——列目录（kind/stride/均匀列消歧 elide+填充值，NaN 列用 Object.is 同值判定）+ 原生列直转（35 列：位置/属性/基因/名/血仇/船/商队等）+ 2 合成列（特质/装备→驻留字符串索引——跨会话稳定，dynTraits 读档后才注册）+ 血仇稀疏段（≤4 条/单位）+ king 位图 + mount 稀疏对；七网格（terrain/owner/building/fire/radiate/river/road）改 `binRle`（[len][valW][pairN]+[值][游程 u32]——比 v2 JSON 数字对数组小 ~1/3 且零 JSON 解析）
+- 读档路径：列直灌 + `makeUnitShellNoRow` 无行壳出生（免 V2 逐单位 90 键白名单拷贝）；实测浏览器内 583 单位整档序列化 **8.6ms**（V2 逐对象 44 getter 行走退役）
+- **读档即所见（三处预存缺陷根治）**：①dyn 恢复块整体前移至单位恢复之前（旧版 V2 首次读档丢种化单位——unknownRace 过滤在 dyn 注册前执行；丢涌现特质——trait 字符串查表时 TRAITS 尚未注入）；②V3 跳过 migrateLegacyGear 的 job 补 0（列往返保真）；③幂等性三连修：civs 默认值面序列化侧归一 / nat 段 v>=2 门（V3 曾整段丢失）/ plateCx 全精度（旧 0.1 量化使读档后 Voronoi 边界集微变→stress 行丢行）+ stress 全图扫描发射 + hotspots 发射侧同口径钳制
+- V1/V2 迁移器完整保留（isV2/isV3 分支全覆盖；saveSafe 校验器/gameStore 元信息/导入守卫三消费端适配）
+- 跨模式彩蛋实证：**同一 V3 存档在 wasm 与 JS 两模式加载后各跑 200 tick 指纹完全一致**（n=838, unitsHash 同）——存档通道本身也是 parity 面
+
+**P2.3 JS 路径收敛**
+- updateUnit/moveUnit 加契约头：参考实现/四收敛面（船预通道、bail 接力、风暴尾部、JS 回退）——调用面审计确认全库仅此四处（10 处调用全在 unitsTickCore 收敛面内），parity 参照实现身份固化
+
+**P2.4 CI 三门（ci.yml 重写——旧文件 branches: ain] 损坏 + parity continue-on-error 修正）**
+- 门 1 parity：800 tick 双路径位级一致**硬门**（v1.6.1 起全绿，撤 continue-on-error）+ 官方门内嵌死亡门不变量断言（deathGateFails 字段）
+- 门 2 WASM/ABI：`check-wasm-abi.mjs`——提交产物可实例化 + 必需导出面（含 v1.8.0 新增 wb_kb_tick/wb_redirect/wb_act_*）+ wb_version === 12 + ACT 协议表逐项；`--rebuild` 模式 cargo 重建 md5 逐字节比对（可复现构建——rust-toolchain.toml 钉版 1.100.1；沙箱实测 md5 一致 7ddcd533…）
+- 门 3 存档往返：`save-roundtrip-test.mjs`——A 幂等性（serialize→applySave→serialize 语义字段逐字节一致）/ B 读档确定性（同档双**进程**各跑 200 tick 指纹一致——进程隔离根除 RACES/TRAITS 模块态污染，与 parity 每世界一进程同模式）/ C 读档健康（无 NaN/死行计数不变量/50 tick 稳态）/ D 版本守卫
+
+**性能 A/B（1200 单位/600 tick）**
+- tickMs 2.54 基线 → 2.30-2.39（噪声带内多跑，-6~9%）；physicsTick 0.47→0.31（**-34%**：KB 段入内核）；unitsReap 死亡门在无伤亡 tick 全免（本剖析世界战斗频繁节省有限，和平世界收益更大）；理论上限 17.9×→18.5-19.0×
+- pack2 0.21 / batch 0.49 / replay 0.04 / wb 0.04 与 #104 持平（SoA 稳态不回退）
+
+**QA 实录**
+- 官方门 parity-run 800 tick：双路径快照逐字节一致 PASS（KB 内核化 + 死亡门 + FIRE_CLEAR 对齐 + V3 全部改动后）+ 死亡门不变量断言双路径全过
+- 存档往返：wasm/JS 双模式全 PASS（幂等 519KB 逐字节 / 确定性指纹一致 / 健康全过）
+- 神力四通道 harness 双模式：睡眠 moved=0 / 凝滞 aged=0 / 奔流 ratio=2.00 / 抓取 flew=6.028——与 #104 基线全同零回归
+- ABI 门：导出面 + wb_version 12 + ACT 协议表（v1，24 事件）✓ + 可复现构建 md5 一致 ✓
+- tsc 零错误；eslint 触及文件零告警；cortex 15/15；worker-smoke 16/16
+- agent-browser 实弹（静态导出 5.5M 本地服务）：默认世界 915 tick 4× 长跑——wasm v12 全程 active、packs=tick、bail 0、死亡门不变量恒成立（actual==pend==0）、**零 JS 错误**；浏览器内 V3 存档活档往返（583 单位存 8.6ms / ub 256KB / 读档后再跑 120 tick 稳态零错误）；截图 1 张（37490 色非空白）
+- wasm 183,774B（v1.7.0 的 180,487B +1.8%）；wb_version 11→12；段尾追加 UKBCD@184/KDEAD@185/RIDX@186（旧段偏移不变）
+
+**新增仪器（scripts/）**
+- save-roundtrip-test.mjs（CI 门 3：幂等/确定/健康/守卫四断言，子进程隔离编排）/ check-wasm-abi.mjs（CI 门 2：导出面/版本/协议表/可复现构建）/ rust-core/rust-toolchain.toml（工具链钉版）
+
+**遗留池（下期）**
+- 非阻塞：isEnemyFast 的 enemyLut 对位置依赖分支（鲨/鳄 vs 落水野生单位）的陈旧缓存语义——双侧同构故 parity 无恙，语义洁癖可后续把位置依赖分支提出 LUT
+- 部署事项：真浏览器 × 真实云厂商 VLM 验收；Sealos oracle-server 镜像重建（用户手动）
+
 ## 2026-12-03 #104（Rust 终极迁移·SoA 终局一期）：单位列 Rust 常驻 + 镜像机制整体退役 + 四热循环列直读，升位 v1.7.0
 
 **用户指令**：这期完成剩余和 P1 全部（高质高量），务必 push 和同步部署 cloudflare。
