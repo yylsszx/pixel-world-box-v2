@@ -14,7 +14,7 @@
 //   · /api/* 神谕请求 → 永不缓存（平台内网能力，静态托管 404 降级已有）。
 //   · activate 时清掉非当前版本命名空间的旧缓存桶，防积累。
 // ============================================================
-const VER = 'pwb-v1';
+const VER = 'pwb-v2'; // v1.10.1：wasm 改 network-first，旧桶（pwb-v1 含旧 wasm 缓存）activate 时整体清理
 
 self.addEventListener('install', () => {
   // 不预缓存清单：chunk 名带 hash 无法预知，全部运行时渐进缓存
@@ -56,10 +56,29 @@ self.addEventListener('fetch', (event) => {
   // —— 神谕 API：直连不缓存 ——
   if (url.pathname.includes('/api/')) return;
 
-  // —— 不可变静态资产：cache-first ——
+  // —— 【v1.10.1】wasm：network-first ——
+  // 教训：/wasm/wbcore.wasm 是【固定 URL 的可变内容】（每次部署换 ABI），当 immutable
+  // cache-first 缓存时，新 JS chunk 会一直拿到旧 wasm（版本守卫虽能拒绝并回退 JS 路径，
+  // 但整台设备悄悄损失 WASM 性能且无自愈）。改为：在线时永远拿最新，网络失败才回缓存
+  // （离线可玩性保留）。_next/static/*（内容寻址 hash URL）继续 cache-first 不变。
+  if (url.pathname.includes('/wasm/')) {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(VER).then((c) => c.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then((hit) => hit || Response.error()))
+    );
+    return;
+  }
+
+  // —— 不可变静态资产：cache-first（内容寻址 hash URL；wasm 已单独走 network-first，见上） ——
   const immutable =
     url.pathname.includes('/_next/static/') ||
-    url.pathname.includes('/wasm/') ||
     url.pathname.endsWith('.svg') ||
     url.pathname.endsWith('.woff2') ||
     url.pathname.endsWith('.css');

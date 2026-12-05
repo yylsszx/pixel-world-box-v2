@@ -4,7 +4,31 @@ import { useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 
 // The game engine touches DOM (canvas) — skip SSR entirely
-const GameShell = dynamic(() => import('@/components/game/GameShell').then((m) => m.GameShell), {
+// 【v1.10.1 弱网韧性】导入器带重试：大陆→Cloudflare 弱网下引擎大 chunk（约 2.7MB）
+// 偶发中断。next/dynamic 的失败直接抛到错误边界（旧版表现：Next 默认英文错误页），
+// 这里改为手写 lazy：失败后自动重试 2 次（已下载部分走浏览器缓存），最终失败才上屏。
+let shellImport: Promise<typeof import('@/components/game/GameShell')> | null = null;
+function importShell(retry: number): Promise<typeof import('@/components/game/GameShell')> {
+  const p = import('@/components/game/GameShell');
+  return p.catch((err: unknown) => {
+    if (retry > 0) {
+      // 800ms 后重试（新 Promise 链，不影响原链）
+      return new Promise((res) => setTimeout(res, 800)).then(() => importShell(retry - 1));
+    }
+    throw err;
+  });
+}
+function loadShell(): Promise<typeof import('@/components/game/GameShell')> {
+  if (!shellImport) {
+    shellImport = importShell(2);
+    // 永久失败后清缓存：错误边界「再试一次」重新加载时能发起全新导入
+    shellImport.catch(() => {
+      shellImport = null;
+    });
+  }
+  return shellImport;
+}
+const GameShell = dynamic(() => loadShell().then((m) => m.GameShell), {
   ssr: false,
   loading: () => <BootLoader />,
 });
@@ -34,6 +58,7 @@ function BootLoader() {
   const [pct, setPct] = useState(0);
   const [stage, setStage] = useState(0);
   const [tips, setTips] = useState('');
+  const [slow, setSlow] = useState(false); // 【v1.10.1】45s 仍在加载 → 显示「网络较慢」提示与刷新按钮
   const targetRef = useRef(4);
   const shownRef = useRef(0);
   const arriveRef = useRef(0); // 真实到货的资源数
@@ -73,6 +98,8 @@ function BootLoader() {
     }
 
     const t0 = performance.now();
+    // 【v1.10.1】卡死检测：45s 还在 BootLoader = 网络极慢 / 导入悬挂——给出行动面
+    const slowTimer = window.setTimeout(() => setSlow(true), 45000);
     const timer = window.setInterval(() => {
       const el = performance.now() - t0;
       // 阶段切换（真实耗时驱动）
@@ -90,6 +117,7 @@ function BootLoader() {
     return () => {
       window.clearInterval(timer);
       window.clearTimeout(probeTimer);
+      window.clearTimeout(slowTimer);
       po?.disconnect();
     };
   }, []);
@@ -123,6 +151,21 @@ function BootLoader() {
         <p className="font-mono text-[10px] tracking-widest text-amber-100/50">
           {pct}%{tips ? ` · ${tips}` : ''}
         </p>
+        {slow && (
+          <div className="flex flex-col items-center gap-2 rounded-lg border border-amber-400/40 bg-amber-950/40 px-4 py-3">
+            <p className="text-center text-[11px] leading-relaxed text-amber-200">
+              网络较慢，仍在拉取世界引擎（约 2.7MB）。<br />
+              可以稍等，或刷新重试——已下载部分不会重复下载。
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-none border-2 border-amber-300 bg-amber-400 px-4 py-1.5 text-xs font-black text-zinc-950 shadow-[3px_3px_0_rgba(0,0,0,0.55)]"
+            >
+              刷新重试
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -69,6 +69,20 @@ export function resetSpriteQuarantine() {
   drawErrQuarantine.clear();
 }
 
+/** 【线上黑屏自愈】丢弃全部懒创建的离屏合成层（glow/blur/ground/sky/static）。
+ * 渲染层画布在部分设备上会进入坏态（GPU 上下文丢失 / 内存回收后静默失效）——
+ * 下一帧 render() 会按 null 重新创建。主循环连续渲染失败的自愈通道调用。 */
+export function resetRenderLayers(): void {
+  glowCanvas = null; glowCtx = null;
+  blurCanvas = null; blurCtx = null;
+  groundCanvas = null; groundCtx = null;
+  skyCanvas = null; skyCtx = null;
+  staticCanvas = null; staticCtx = null;
+  staticTerrainSrc = null; staticPropsSrc = null;
+  lastWcClear = null;
+  sunCacheFrame = -1;
+}
+
 /** 应急色块（隔离/熔断时的保底绘制：剪影可读，颜色取国色/受击色 —— 单位绝不隐形） */
 function drawEmergencyBlock(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2D, def: (typeof RACES)[number]) {
   const px = u.dpx ?? (u.rx ?? u.x) * 2;

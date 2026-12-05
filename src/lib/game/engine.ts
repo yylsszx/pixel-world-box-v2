@@ -877,14 +877,21 @@ export class GameEngine {
     // 旧 4px/格 → 新 8px/格：精灵吸附到整数设备像素后运动步长减半（阶梯感↓），
     // 地形/海岸线/国界的锯齿颗粒减半。合成管线同步重构：地形/道具层不再进
     // worldCanvas（直绘屏幕，合成成本与视口而非世界尺寸挂钩），详见 render.ts
+    // 【v1.10.1】低内存设备上 2048² 大画布 getContext 可能返回 null——给出明确
+    // 中文错误（上屏到 RuntimeFaults）而不是后续神秘 TypeError（线上黑屏排障困难）。
+    const ctxOf = (c: HTMLCanvasElement, label: string): CanvasRenderingContext2D => {
+      const g = c.getContext('2d');
+      if (!g) throw new Error(`设备内存不足：创建${label}画布（${c.width}×${c.height}）失败。请关闭其他标签页后刷新重试`);
+      return g;
+    };
     this.terrainCanvas = document.createElement('canvas');
     this.terrainCanvas.width = W * 8;
     this.terrainCanvas.height = H * 8;
-    this.terrainCtx = this.terrainCanvas.getContext('2d')!;
+    this.terrainCtx = ctxOf(this.terrainCanvas, '地形');
     this.propsCanvas = document.createElement('canvas');
     this.propsCanvas.width = W * 8;
     this.propsCanvas.height = H * 8;
-    this.propsCtx = this.propsCanvas.getContext('2d')!;
+    this.propsCtx = ctxOf(this.propsCanvas, '道具');
     // 道具层基变换：现有 drawTree 等全部按 4px/格用户坐标绘制 —— 挂 ×2 基变换后
     // 零改动升到 8px/格设备分辨率（艺术像素屏幕尺寸不变，锯齿减半）。
     // 该变换永不重置：flushProps 的 clearRect 同在用户空间下工作，覆盖范围不变。
@@ -892,12 +899,12 @@ export class GameEngine {
     this.worldCanvas = document.createElement('canvas');
     this.worldCanvas.width = W * 8;
     this.worldCanvas.height = H * 8;
-    this.worldCtx = this.worldCanvas.getContext('2d')!;
+    this.worldCtx = ctxOf(this.worldCanvas, '世界');
     // 政治版图叠层：低频重绘的数据可视化层，保持 4px/格即可（合成时按用户空间 1:1 铺满）
     this.overlayCanvas = document.createElement('canvas');
     this.overlayCanvas.width = W * 4;
     this.overlayCanvas.height = H * 4;
-    this.overlayCtx = this.overlayCanvas.getContext('2d')!;
+    this.overlayCtx = ctxOf(this.overlayCanvas, '版图');
     for (let i = 0; i < this.bw * this.bh; i++) this.buckets.push([]);
     // 懒清空世代戳（Rust 重构 Stage 3：rebuildBuckets 只清本 tick 有单位的桶，4096 全清 → 按需 ~N 清）
     this.bucketStampArr = new Int32Array(this.bw * this.bh);

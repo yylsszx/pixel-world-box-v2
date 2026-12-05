@@ -18,7 +18,8 @@
 //     重渲染；③双指手势 Map 迭代直取两点，免每次 move 的数组分配；④简洁模式下悬停
 //     拾取整体停算（原本每 50ms 一次全单位最近邻扫描）
 import { useEffect, useRef } from 'react';
-import { render } from '@/lib/game/render';
+import { render, resetRenderLayers } from '@/lib/game/render';
+import { WB, WBB } from '@/lib/wasm/wbspatial';
 import { TOOL_BY_ID } from '@/lib/game/constants';
 import { RACES } from '@/lib/game/types';
 import type { ToastMsg, WorldEvent } from '@/lib/game/types';
@@ -107,8 +108,35 @@ export function GameCanvas() {
     // alpha:false —— 主画布每帧都被 DEEP_BG 全幅打底，不透明画布可跳过合成器的
     // alpha 混合通道（移动端 GPU 带宽敏感，属零视觉差异的纯收益）
     const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) return;
-    const engine = getEngine();
+    // 【v1.10.1】低内存设备上主画布 2D 上下文可能创建失败——旧代码静默 return
+    // （永久黑屏 + 零提示）。现在明确上屏，用户至少知道发生了什么、能怎么办。
+    if (!ctx) {
+      window.dispatchEvent(
+        new CustomEvent('wb:fault', {
+          detail: {
+            text: '设备内存不足：创建主画布渲染上下文失败。请关闭其他标签页/应用后刷新页面重试',
+            fatal: true,
+          },
+        }),
+      );
+      return;
+    }
+    let engine;
+    try {
+      engine = getEngine();
+    } catch (engErr) {
+      // 【v1.10.1】引擎构造（大画布分配 + 世界生成）失败——上屏具体原因，保留 UI 壳
+      console.error('[WB-ENGINE-INIT]', engErr);
+      window.dispatchEvent(
+        new CustomEvent('wb:fault', {
+          detail: {
+            text: `世界引擎初始化失败：${engErr instanceof Error ? engErr.message : String(engErr)}`,
+            fatal: true,
+          },
+        }),
+      );
+      return;
+    }
     const store = useGameStore.getState();
     (window as unknown as { __wbEngine?: unknown }).__wbEngine = engine;
     // QA/调试句柄：音频引擎（季节环境音确定性验证用，与 __wbEngine 同款模式）
@@ -968,7 +996,29 @@ export function GameCanvas() {
     let last = performance.now();
     // 环境音乐情绪低频接线（Task 42-e）：帧计数器节流，每 60 帧（约 1s）同步一次昼夜/季节/战争/暂停
     let moodFrame = 0;
+    // —— 【v1.10.1 线上黑屏根治】循环永生 + 故障上报 + 分级自愈 + 心跳看门狗 ——
+    // 线上实测：部分设备上 engine.frame()/render() 从某帧起每帧抛错（旧代码只 console.error，
+    // 平板无控制台 → 永久黑屏 + UPS 0）。现在：①整循环体再包一层 try——循环任何位置抛错都不会
+    // 终止 RAF 链；②错误经 wb:fault 事件上屏（RuntimeFaults 显示）；③连续失败分级自愈
+    // （90 帧：弃用 WASM 批内核 + 重建渲染层；400 帧：fatal 横幅 + 重载按钮）；
+    // ④心跳看门狗：speed>0 但 tickCount 12s 不增长 → fatal 横幅（黑屏不再无声）。
+    let failStreak = 0;          // 连续抛错帧数
+    let lastFaultAt = 0;         // 上次上屏时刻（节流：同类错误 2s 内不刷屏）
+    let healedStage1 = false;    // 自愈一级是否已执行
+    let lastTickSeen = -1;       // 看门狗：最近一次观测到的 tickCount
+    let lastTickAt = 0;          // 该观测的时刻
+    let blackHits = 0;           // 黑屏探测器：连续真黑采样次数
+    let lastBlackReport = 0;     // 黑屏报告节流
+    const emitFault = (text: string, fatal = false, force = false) => {
+      const now2 = performance.now();
+      if (!fatal && !force && now2 - lastFaultAt < 2000) return; // 节流：每帧都报只会刷屏
+      lastFaultAt = now2;
+      try {
+        window.dispatchEvent(new CustomEvent('wb:fault', { detail: { text, fatal } }));
+      } catch { /* 无监听器时静默 */ }
+    };
     const loop = () => {
+      try {
       const now = performance.now();
       const dt = Math.min(100, now - last);
       last = now;
@@ -1040,10 +1090,72 @@ export function GameCanvas() {
         const instFps = 1000 / Math.max(1, dt);
         const p2 = engine.perf;
         p2.fps = p2.fps > 0 ? p2.fps * 0.9 + instFps * 0.1 : instFps;
+        // 【v1.10.1】成功帧：连续失败清零 + 心跳看门狗记账
+        failStreak = 0;
+        if (engine.tickCount !== lastTickSeen) {
+          lastTickSeen = engine.tickCount;
+          lastTickAt = now;
+        } else if (engine.speed > 0 && lastTickAt > 0 && now - lastTickAt > 12000) {
+          // 运行中但 12s 无任何 tick：模拟心跳停止（黑屏/卡死的另一画相）——fatal 横幅
+          emitFault(
+            `模拟心跳停止：speed=${engine.speed} 但 12 秒内没有任何 tick（tick=${engine.tickCount}，draw=${engine.perf.drawMs.toFixed(0)}ms，wasm=${WBB.active() ? 'on' : 'off'}）。请截图并点「复制诊断」后重载页面`,
+            true,
+          );
+          lastTickAt = now; // 报一次后重置计时，避免每帧重报
+        }
       } catch (err) {
-        // keep the loop alive and surface the error once
+        // keep the loop alive and surface the error
         console.error('[WB-RENDER]', err);
+        // 【v1.10.1】上屏（节流）+ 分级自愈
+        failStreak++;
+        emitFault(err instanceof Error ? `${err.message}\n${(err.stack ?? '').split('\n').slice(1, 3).join('\n')}` : String(err));
+        if (failStreak === 90 && !healedStage1) {
+          // 一级自愈：弃用 WASM 内核（真机损坏/不兼容的首要嫌疑）+ 丢弃全部离屏渲染层
+          healedStage1 = true;
+          try {
+            // 注：WbBatch.active() 内部读的是 WbSpatial（WB）的 enabled 字段——切它才真正生效
+            (WB as unknown as { enabled: boolean }).enabled = false; // 会话级禁用（不写 localStorage，重载即恢复）
+            resetRenderLayers();
+            emitFault('渲染连续失败，已自动切换到纯 JS 内核并重建渲染层（本次会话内生效）', false, true);
+          } catch (e2) {
+            emitFault(`自愈动作本身失败：${e2 instanceof Error ? e2.message : String(e2)}`, true);
+          }
+        } else if (failStreak >= 400) {
+          // 二级：持续失败 → fatal 横幅 + 重载按钮（用户不用盯着黑屏）
+          emitFault(`渲染/模拟连续失败 ${failStreak} 帧，自动恢复未生效。请点「重载页面」；若反复出现请截图反馈`, true);
+          failStreak = 350; // 防溢出；保持 fatal 以下不再重复刷开
+        }
       }
+      // —— 【v1.10.1】黑屏探测器：循环活着但不抛错、画面却全黑的静默故障 ——
+      // （ctx 静默失效 / 相机 NaN 画不出东西等）。DEEP_BG=#0d1b2e 亮度≈29，真黑（从未
+      // 绘制/被 resize 清空）≈0 —— 阈值 8 区分。每 ~2s 采样一次，连续 3 次真黑才报（防
+      // 摄影模式/切场瞬间误报）；报告 60s 节流。
+      if ((engine.frameCount & 127) === 0) {
+        try {
+          const { w: cw2, h: ch2 } = sizeRef.current;
+          if (cw2 > 40 && ch2 > 40) {
+            const px = ctx.getImageData((cw2 >> 1) - 8, (ch2 >> 1) - 8, 16, 16).data;
+            let sum = 0;
+            for (let k = 0; k < px.length; k += 4) sum += px[k] + px[k + 1] + px[k + 2];
+            const bright = sum / (px.length / 4) / 3;
+            if (bright < 8) {
+              if (++blackHits >= 3 && now - lastBlackReport > 60000) {
+                lastBlackReport = now;
+                blackHits = 0;
+                emitFault(
+                  `画面持续全黑但渲染循环仍在运转（tick=${engine.tickCount}，draw=${engine.perf.drawMs.toFixed(0)}ms）。可能为设备 GPU 上下文异常——请截图并点「复制诊断」反馈；刷新页面通常可恢复`,
+                  true,
+                );
+              }
+            } else {
+              blackHits = 0;
+            }
+          }
+        } catch {
+          /* getImageData 不可用（跨域等极端场景）：探测静默跳过 */
+        }
+      }
+
       // 环境音乐情绪：帧计数节流（每 60 帧一次，非每帧）——昼/夜=dayPhase、季节=nature.season、
       // 战争=世界大战进行中或存在交战关系（rel < -20 同 devStats 口径，some 短路）、暂停=引擎速度为 0
       if (++moodFrame >= 60) {
@@ -1061,6 +1173,12 @@ export function GameCanvas() {
         sfx.setMood({ night: dp >= 0.52 && dp < 0.88, season: engine.nature.season, war: atWar, paused: engine.speed === 0 });
         // 雨声层（Task 107）：视口雨情采样与情绪同节奏（每 60 帧 ≈ 1s），增益 τ=0.9s 平滑跟随
         sfx.setRainLevel(engine.rainAmbienceLevel(sizeRef.current.w, sizeRef.current.h));
+      }
+      } catch (outerErr) {
+        // 【v1.10.1】循环永生：mood/镜头/输入段（旧代码在 try 之外）任何异常都不再杀死 RAF 链
+        console.error('[WB-LOOP]', outerErr);
+        failStreak++;
+        emitFault(outerErr instanceof Error ? `循环错误：${outerErr.message}` : `循环错误：${String(outerErr)}`);
       }
       raf = requestAnimationFrame(loop);
     };
