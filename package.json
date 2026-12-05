@@ -19,7 +19,9 @@
     "db:migrate": "prisma migrate dev",
     "db:reset": "prisma migrate reset",
     "deploy:pages": "node scripts/deploy-pages.mjs",
-    "pages:bindings": "node scripts/pages-bindings.mjs"
+    "pages:bindings": "node scripts/pages-bindings.mjs",
+    "test:bootorder": "node scripts/bootorder-bindarena-test.mjs",
+    "test:emerge-wasm": "EMERGE_WASM=1 node scripts/emergence-test.mjs"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.112",

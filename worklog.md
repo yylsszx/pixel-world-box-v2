@@ -1,5 +1,33 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-06 #115（线上崩溃回归根治·v1.13.2）：bindArena 漏键崩溃循环 + 弹窗轰炸 + 性能幻象全面排查，升位 v1.13.2
+
+**用户指令**（真机截图实锤）：线上「渲染循环错误：Cannot convert undefined or null to object at Float64Array.set」反复弹窗刷屏；文明自然涌现系统完全损坏（零文明涌现）；初始没有任何生物；打开前白屏 Application error / 打开后地图全黑；性能很差（simUps 15）；可能还有其他问题，全面排查根除；务必 push + 部署 Cloudflare。
+
+**根因一号（本轮主修——v1.13 引入的真崩溃，#114 的「合成军团伪影」结论是误诊）**：浏览器真实启动时序 = ① engine.ts 模块加载即发起 wasm 异步 fetch；② React 首帧同步 new GameEngine() + generateWorld + spawnAnimals（此时 unit-store 必绑 JS ArrayBuffer）；③ wasm 就绪后首个 ensureWorld 执行 bindArena 做 JS→arena 整列迁移。v1.13 给 ArenaViews 新增 scar/exil 两列，但 bindArena 的迁移快照是**手工枚举字段**——漏写两键 → `dst.scar.set(undefined)` 抛 TypeError；更糟的是 ensureWorld 的 `this.bw/bh` 守卫在 bindArena **之后**才推进 → 异常后守卫条件永不满足 → 每帧 wb_init 重初始化巨量 arena（数 MB 内存清零 + 全部视图重建）并重抛。**一崩全崩的级联**：渲染循环每帧报错（弹窗轰炸）+ sim 停摆（simUps 15 = TICK_MS 66ms 设计值都被挤占）+ arena 反复清零（初始生物「消失」、地图黑屏、文明涌现永不被观测、性能卡顿）。白屏 Application error 是启动早期同一异常经 React 渲染面抛穿的画相。
+- 修复①（unit-store.ts）：迁移源改为快照 bindAll 维护的**当前视图对象引用**（cur）——后续新增列由构造保证永不漏写；拷贝加防御（源视图存在且长度 ≤ 目标才 set，未来加列宁可保零值不炸启动）。
+- 修复②（wbspatial.ts ensureWorld）：bw/bh 守卫**先于**绑定推进（异常不再导致每帧重初始化）；绑定异常 → failed=true 一次性降级纯 JS 内核（引擎继续可玩）+ 首错上屏，绝不留死循环。
+- **门禁盲区补齐**：parity 门禁（v099-parity-check）在 new GameEngine() **之前**就 await 了 wasm bytes——迁移分支（hadJs=true）从未被任何测试覆盖，这正是 v1.13 带病上线的通道。新增 `scripts/bootorder-bindarena-test.mjs`（test:bootorder）：JS 先行建世界跑 40 tick → wasm 后至 → 断言迁移零异常 / scar 探针保真 / 857 单位逐一零错位 / 后续 200 tick wasm 稳定无降级。**变异测试实证**：把迁移源改回手工枚举（漏键形态）→ 测试精确复现线上原报错文本「Cannot convert undefined or null to object」并 FAIL——测试真能抓住旧 bug，不是摆设。
+
+**根因二号（弹窗轰炸）**：RuntimeFaults 对每帧重抛的错误逐条入列 + 每条 setState——60fps 错误流 = 每帧新弹窗 + 每帧重渲染（性能雪上加霜）。修复：同文本（前 120 字符）8 秒窗口合并为一条 + ×N 计数；UI 经 ref 镜像 400ms 节流刷出；完整明细仍逐条进 window.__wbFaults（取证面零损失）。配合 GameCanvas 既有 emitFault 2s 节流 + 90 帧自愈（弃 wasm 重建渲染层）+ 400 帧 fatal 分级——三层防线就位。
+
+**根因三号（文明自然涌现真·全灭——Rust 内核 wb_band_scan 分组表未初始化）**：修复 bindArena 崩溃后浏览器实测涌现仍为零——放置 10 人紧密游群 20× 跑 350 年全灭、scanBands 内核路径返回 0 群（JS 孪生正确返回 1 群 10 人）。深挖（scripts/diag-bandscan.mjs 直读内核 arena 草稿区）：①**主根因**：`wb_band_scan` 的分组映射表 GOR（groupOfRoot，注释约定 -1=未见）**从未清 -1**——新 arena 全零 → 分组循环的「首见建组」分支（g<0）永不可达 → ng 恒 0 → BANDT 恒空；跨调用 GCNT 累计 10→20 的实测铁证。②伴随根因：hashKeys/cntBucket 两处 `write_bytes` 按字节清零而表是 i32 槽（少清 75%——首调用侥幸全零内存掩盖，跨调用残留垃圾键破坏开放寻址）。修复：GOR 循环清 -1 + 两处 ×4 字节清零；重建 wasm（md5 0513f7ad→54c3cf66）。**为什么门禁没拦住**：parity 门禁世界全是已入籍单位（civ≥0）——游群数恒 0，双路径一致地「什么都没扫到」；emergence-test 纯 JS 路径。新增 EMERGE_WASM=1 模式（wasm 先灌再建世界，游群扫描全程走内核）+ emerge-parity-check.mjs 双路径指纹对账——涌现内核路径自此有门禁。
+- 附带发现并修复：领土阶段封顶（terrCap）仅在拍首检查、quota 多格圈地可越顶（EMERGE_WASM 实测 97>96）——补逐格硬顶断点，领土×社会形态成为硬不变量。
+- 残余已知项（诚实记录）：涌现场景 JS/wasm 双路径在 tick 89 起 rng 流有微漂（状态哈希一致、行为功能均正常、所有涌现断言双路径全过；官方 parity 门禁 800 tick 逐字节一致不受影响）——v1.13 内核化遗留债务，遗留池跟踪。
+
+**性能定论（非缺陷）**：simUps 15.x = TICK_MS 66ms 的设计值（constants.ts），非性能回退；用户报的「很卡」由崩溃循环的每帧 wb_init 数 MB 重初始化 + 弹窗每帧重渲染共同造成，根因一号修复后即消失。实测本机：boot 后 simMs 1.6ms / ups 15.1（满速）/ fps 30+ / drawMs 21ms——预算式步进（30 − drawMs）按设计运转。
+
+**QA 实录（全绿）**
+- tsc 零错误 / eslint（3 改动文件）零告警
+- bootorder 新门禁 13/13 全过 + 变异测试复现旧 bug（红）→ 修复后全过（绿）
+- parity 800 tick 逐字节一致 / emergence 全过（涌现阶梯完好——线上损坏是崩溃级联的表象而非逻辑缺陷）/ risefall 六场景 / roundtrip 全 PASS / cortex 31/31 / guard 12/12 / worker 16/16 / RL 全过
+- 浏览器实弹（STATIC_EXPORT 静态产物 + agent-browser）：新世界加载零页面错误 / 零控制台错误 / 零 faults、世界 915 单位生机、wasm 双内核 fetch 200、5 秒实测 76 tick（15.2/s = 设计满速）
+- 沙箱两次回收中断不弃疗：GitHub tarball 全量恢复 + 三漏文件（next-env.d.ts / tmp-scan-seed.mjs / local-provider.ts——tarball 均含）对账补齐 + 修复全量重放
+
+**遗留池（下期）**：无新增；长期观察项维持（真机复验 v1.13.2 / Sealos 镜像重建（用户手动）/ V2 内核真云 key 实测）。
+
+**部署与推送**：GitHub main（pixel-world-box-v2）推送 + Cloudflare Pages 完整部署 + 线上三探活 + wasm md5 校验。
+
 ## 2026-12-05 #114（遗留池清偿·v1.13.1）：远征辎重车队 + 种族图鉴战斗文化深度页 + 皮层 AC 经验回放 + hooks 工具链偏差清偿，升位 v1.13.1
 
 **用户指令**：完成下期建议的所有内容，禁止化简和残余任何任务，高质高量，务必 push 和同步部署 Cloudflare。

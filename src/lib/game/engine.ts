@@ -10152,6 +10152,9 @@ export class GameEngine {
         const rate = [0.35, 0.6, 1, 1.4, 2][st] * expandBoost * (0.5 + (civ.power ?? 40) / 100);
         let quota = Math.floor(rate) + (this.rng() < rate % 1 ? 1 : 0);
         for (let k = 0; k < quota; k++) {
+        // 【v1.13.2】阶段封顶改为逐格硬顶：旧版仅在拍首检查，quota 多格圈地可越顶 +1~2 格
+        //（97>96 实证）——领土与社会形态的深度绑定应是硬不变量（两侧路径同语义）。
+        if (civ.tiles.length >= stDef.terrCap) break;
         if (civ.frontier.length === 0) break;
         const fi = Math.floor(this.rng() * civ.frontier.length);
         const i = civ.frontier[fi];

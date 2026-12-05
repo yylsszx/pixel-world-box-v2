@@ -43,6 +43,16 @@ globalThis.window = undefined;
 globalThis.fetch = async () => ({ ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0), json: async () => ({}) });
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
+// 【v1.13.2】EMERGE_WASM=1：先灌 wasm bytes 再建世界——游群扫描/引力圈/盛衰三内核通道全程生效
+// （默认纯 JS 路径不变；parity 门禁不产生游群，此开关补上内核路径的涌现验收盲区）
+const EMERGE_WASM = process.env.EMERGE_WASM === '1';
+if (EMERGE_WASM) {
+  const wasmMod0 = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
+  const bytes0 = new Uint8Array(fs.readFileSync(path.join(ROOT, 'public/wasm/wbcore.wasm')));
+  await globalThis.__wbbatchBootBytes(bytes0);
+  if (!wasmMod0.WBB.active()) { console.error('[EMERGE_WASM] wasm 激活失败'); process.exit(2); }
+  console.log('[EMERGE_WASM] wasm 批内核激活：游群扫描走 wb_band_scan 内核主路径');
+}
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
 const { R, T, CIV_STAGES, RACES } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 

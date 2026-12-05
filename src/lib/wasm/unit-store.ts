@@ -203,6 +203,13 @@ export function computeSepRad(s: number): void {
 // ─── 双模式绑定 ───
 let bound = false;
 let arena = false;
+/** 当前绑定的视图对象引用（bindAll 维护）—— bindArena 迁移快照的真相源。
+ * 【v1.13.2 崩溃根治】旧实现手工枚举迁移字段，v1.13 新增 scar/exil 列时漏写两键，
+ *   导致 JS 缓冲 → arena 迁移时 dst.scar.set(undefined) 抛
+ *   「Cannot convert undefined or null to object」且 ensureWorld 每帧重初始化重抛
+ *   （白屏 Application error / 渲染循环错误刷屏 / arena 反复清零的元凶）。
+ *   新实现直接快照本引用 —— 后续新增字段由构造保证永不遗漏。 */
+let cur: ArenaViews | null = null;
 
 export function isArenaBound(): boolean { return bound && arena; }
 
@@ -264,6 +271,7 @@ function bindAll(a: ArenaViews, isArena: boolean): void {
   ];
   bound = true;
   arena = isArena;
+  cur = a;
 }
 
 /** 绑定到 Rust arena（wbspatial.ensureWorld 在 wb_init 后调用；此前若已绑 JS 缓冲则整列上载） */
@@ -271,15 +279,19 @@ export function bindArena(a: ArenaViews): void {
   if (a.x.length !== UNIT_STORE_NU) {
     throw new Error(`[unit-store] arena NU=${a.x.length} ≠ TS UNIT_STORE_NU=${UNIT_STORE_NU}（TS/Rust 成对更新契约被破坏）`);
   }
+  // 【v1.13.2】迁移源 = 当前绑定的视图对象本体（而非手工枚举字段表）——
+  // ArenaViews 新增列时不会再出现「dst 有键 src 无键」的漏写崩溃。
   const hadJs = bound && !arena;
-  const src = hadJs ? { x: UX, y: UY, panic: UPANIC, hasPanic: UHASPANIC, civ: UCIV, race: URACE, id: UID, cell: UCELL, dead: UDEAD, tx: UTX, ty: UTY, hp: UHP, maxHp: UMAXHP, dmg: UDMG, speed: USPEED, age: UAGE, maxAge: UMAXAGE, kills: UKILLS, cd: UCD, fd: UFD, breath: UBREATH, lx: ULX, ly: ULY, sxk: USXK, syk: USYK, stk: USTK, atk: UATK, chill: UCHILL, fleet: UFLEET, bless: UBLESS, curse: UCURSE, fert: UFERT, detour: UDETOUR, hurt: UHURT, job: UJOB, trait: UTRAIT, inf: UINF, flip: UFLIP, par: UPAR, boat: UBOAT, boatR: UBOATR, btl: UBTL, army: UARMY, gear: UGEAR, gene: UGENE, fam: UFAM, fgn: UFGN, name: UNAME, gln: UGLN, gids: UGIDS, gval: UGVAL, beachT: UBEACHT, sleep: USLEEP, stasis: USTASIS, haste: UHASTE, grab: UGRAB, grabN: UGRABN, thrT: UTHRT, cvn2: UCVN2, sep: USEP, rad: URAD, kbcd: UKBCD, beachTx: UBEACHTX, beachTy: UBEACHTY, beachTgt: UBEACHTGT, bklx: UBKLX, bkly: UBKLY } as ArenaViews : null;
+  const src: ArenaViews | null = hadJs && cur ? cur : null;
   bindAll(a, true);
   if (src) {
     // 整列上载（~2MB 一次性 memcpy；此后 JS 缓冲让渡 GC）
-    const dst = a;
-    (Object.keys(dst) as (keyof ArenaViews)[]).forEach((k) => {
-      (dst[k] as Float64Array).set(src[k] as Float64Array);
-    });
+    // 防御：仅当源视图存在且长度 ≤ 目标视图时拷贝（未来新增列时宁可保留零值也不炸启动）。
+    for (const k of Object.keys(a) as (keyof ArenaViews)[]) {
+      const s = src[k] as Float64Array | undefined;
+      const d = a[k] as Float64Array;
+      if (s && s.length <= d.length) d.set(s);
+    }
   }
 }
 

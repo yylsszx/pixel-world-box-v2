@@ -7,17 +7,25 @@
 // 【v1.10.1 黑屏根治】新增 wb:fault 自定义事件通道 —— 主渲染循环 try/catch 吞掉的
 // 每帧异常（此前只进 console，平板上永远不可见）也经此通道上屏；携带 fatal 标记的
 // 故障（自愈失败 / 心跳停止）附「重载页面」按钮与一键复制诊断。
-import { useEffect, useState } from 'react';
+// 【v1.13.2 弹窗轰炸根治】同一错误的每帧重抛不再逐条刷屏：
+//   ① 相同文本（前 120 字符）8 秒窗口内合并为一条并累加 ×N 计数；
+//   ② UI 状态经 ref 镜像 + 400ms 节流刷出（60fps 事件源不再驱动每帧 React 重渲染）；
+//   ③ 完整明细仍逐条进 window.__wbFaults（上限 50 条），取证面零损失。
+import { useEffect, useRef, useState } from 'react';
 
 interface Fault {
   at: number;
   kind: 'error' | 'rejection' | 'loop';
   text: string;
   fatal?: boolean;
+  /** 合并计数（v1.13.2：同一文本 8s 窗口内重复出现的次数） */
+  n?: number;
 }
 
 const MAX_SHOW = 3;
 const MAX_TEXT = 480;
+const MERGE_WINDOW_MS = 8000;
+const FLUSH_MS = 400;
 
 function describe(kind: Fault['kind'], reason: unknown): string {
   const err = reason as { message?: unknown; stack?: unknown; filename?: unknown; lineno?: unknown } | null;
@@ -53,12 +61,38 @@ function copyDiagnostics(): void {
 
 export function RuntimeFaults() {
   const [faults, setFaults] = useState<Fault[]>([]);
+  const uiRef = useRef<Fault[]>([]); // 展示镜像（record 直接改，节流刷入 state）
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    const flush = () => {
+      timerRef.current = null;
+      setFaults(uiRef.current.map((f) => ({ ...f }))); // 浅拷贝断开引用，触发渲染
+    };
+    const scheduleFlush = () => {
+      if (timerRef.current) return;
+      timerRef.current = setTimeout(flush, FLUSH_MS);
+    };
     const record = (f: Fault) => {
       const w = window as unknown as { __wbFaults?: Fault[] };
-      w.__wbFaults = [...(w.__wbFaults ?? []), f].slice(-20);
-      setFaults((prev) => [...prev, f].slice(-MAX_SHOW));
+      // 完整明细日志（取证面，不合并；上限 50 条滚动）
+      w.__wbFaults = [...(w.__wbFaults ?? []), f].slice(-50);
+      // —— 展示面：同文本 8s 窗口合并 + ×N 计数 ——
+      const list = uiRef.current;
+      const last = list[list.length - 1];
+      if (
+        last &&
+        last.text.slice(0, 120) === f.text.slice(0, 120) &&
+        f.at - last.at < MERGE_WINDOW_MS
+      ) {
+        last.at = f.at;
+        last.n = (last.n ?? 1) + 1;
+        last.fatal = last.fatal || f.fatal === true;
+      } else {
+        list.push({ ...f, n: 1 });
+        if (list.length > MAX_SHOW) list.splice(0, list.length - MAX_SHOW);
+      }
+      scheduleFlush();
     };
     const onerror = (e: ErrorEvent) => record({ at: Date.now(), kind: 'error', text: describe('error', e.error ?? e.message) });
     const onrejection = (e: PromiseRejectionEvent) => record({ at: Date.now(), kind: 'rejection', text: describe('rejection', e.reason) });
@@ -71,6 +105,7 @@ export function RuntimeFaults() {
     window.addEventListener('unhandledrejection', onrejection);
     window.addEventListener('wb:fault', onLoopFault as EventListener);
     return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
       window.removeEventListener('error', onerror);
       window.removeEventListener('unhandledrejection', onrejection);
       window.removeEventListener('wb:fault', onLoopFault as EventListener);
@@ -105,16 +140,20 @@ export function RuntimeFaults() {
           )}
           <button
             type="button"
-            className="rounded border border-red-400/50 px-1.5 py-0.5 text-red-200 hover:bg-red-500/20"
-            onClick={() => setFaults([])}
+            className="rounded border border-red-400/50 px-1.5 py-0.5 text-[11px] text-red-200 hover:bg-red-500/20"
+            onClick={() => {
+              uiRef.current = [];
+              setFaults([]);
+            }}
           >
             关闭
           </button>
         </span>
       </div>
-      {faults.map((f) => (
-        <pre key={f.at} className="whitespace-pre-wrap break-all font-mono">
+      {faults.map((f, i) => (
+        <pre key={`${f.at}-${i}`} className="whitespace-pre-wrap break-all font-mono">
           {f.text}
+          {(f.n ?? 1) > 1 ? `（该错误 8 秒内重复 ×${f.n} 次——已自动去重，详情见「复制诊断」）` : ''}
         </pre>
       ))}
     </div>

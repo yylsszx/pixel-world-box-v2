@@ -857,29 +857,40 @@ class WbBatch {
     this.vWild = new Int32Array(m, A(OFF_WILD), 512);
     this.vSpb = new Float64Array(m, A(OFF_SPB), 512 * 4);
     this.vSpbh = new Uint8Array(m, A(OFF_SPBH), 512);
-    // v1.7.0 SoA：单位列存储 arena 绑定（若此前为 JS 缓冲模式则整列上载 ~2MB 一次性）
-    USTORE.bindArena({
-      x: this.vUx, y: this.vUy, panic: this.vUPanic, hasPanic: this.vUHasPanic,
-      civ: this.vUciv, race: this.vUrace, id: this.vUid, cell: this.vUcell, dead: this.vUdead,
-      tx: this.row.tx, ty: this.row.ty, hp: this.row.hp, maxHp: this.row.maxHp,
-      dmg: this.row.dmg, speed: this.row.speed, age: this.row.age, maxAge: this.row.maxAge,
-      kills: this.row.kills, cd: this.row.cd, fd: this.row.fd, breath: this.row.breath,
-      lx: this.row.lx, ly: this.row.ly, sxk: this.row.sxk, syk: this.row.syk,
-      stk: this.row.stk, atk: this.row.atk, chill: this.row.chill, fleet: this.row.fleet,
-      bless: this.row.bless, curse: this.row.curse, fert: this.row.fert, detour: this.row.detour,
-      hurt: this.row.hurt, job: this.row.job, trait: this.row.trait, inf: this.row.inf, flip: this.row.flip,
-      par: this.row.par, boat: this.row.boat, boatR: vUboatR, btl: this.row.btl, army: this.row.army,
-      gear: this.row.gear, gene: this.row.gene, fam: this.row.fam, fgn: this.row.fgn,
-      name: this.row.name, gln: this.row.gln, gids: this.row.gids, gval: this.row.gval,
-      beachT: this.vBeachT, sleep: this.vUsleep, stasis: this.row.stasis, haste: this.row.haste,
-      grab: this.vUgrab, grabN: vUgrabN, thrT: vUthrT, cvn2: vUcvn2,
-      sep: this.vUsep, rad: this.vUrad, kbcd: vUkbcd,
-      beachTx: vUbeachTx, beachTy: vUbeachTy, beachTgt: vUbeachTgt, bklx: vUbklx, bkly: vUbkly,
-      scar: vUscar, exil: vUexil,
-    });
     // v1.13 战术演化核：TACW/TACCTL arena 视图绑定（JS 缓冲数据上载 + 后续直写）
-    bindTacArena();
+    // 【v1.13.2 崩溃循环根治】① bw/bh 先于绑定推进——旧实现 bindArena 抛错时守卫条件
+    //   未更新，ensureWorld 每帧 wb_init 重初始化巨量 arena 并重抛（线上「渲染循环错误」
+    //   每帧刷屏 + sim 停摆 + 单位列反复清零的放大器）；② 绑定异常 → failed=true 一次性
+    //   上屏，此后 active()=false 静默降级纯 JS 路径（引擎继续可玩），绝不留死循环。
     this.bw = engine.bw; this.bh = engine.bh;
+    try {
+      USTORE.bindArena({
+        x: this.vUx, y: this.vUy, panic: this.vUPanic, hasPanic: this.vUHasPanic,
+        civ: this.vUciv, race: this.vUrace, id: this.vUid, cell: this.vUcell, dead: this.vUdead,
+        tx: this.row.tx, ty: this.row.ty, hp: this.row.hp, maxHp: this.row.maxHp,
+        dmg: this.row.dmg, speed: this.row.speed, age: this.row.age, maxAge: this.row.maxAge,
+        kills: this.row.kills, cd: this.row.cd, fd: this.row.fd, breath: this.row.breath,
+        lx: this.row.lx, ly: this.row.ly, sxk: this.row.sxk, syk: this.row.syk,
+        stk: this.row.stk, atk: this.row.atk, chill: this.row.chill, fleet: this.row.fleet,
+        bless: this.row.bless, curse: this.row.curse, fert: this.row.fert, detour: this.row.detour,
+        hurt: this.row.hurt, job: this.row.job, trait: this.row.trait, inf: this.row.inf, flip: this.row.flip,
+        par: this.row.par, boat: this.row.boat, boatR: vUboatR, btl: this.row.btl, army: this.row.army,
+        gear: this.row.gear, gene: this.row.gene, fam: this.row.fam, fgn: this.row.fgn,
+        name: this.row.name, gln: this.row.gln, gids: this.row.gids, gval: this.row.gval,
+        beachT: this.vBeachT, sleep: this.vUsleep, stasis: this.row.stasis, haste: this.row.haste,
+        grab: this.vUgrab, grabN: vUgrabN, thrT: vUthrT, cvn2: vUcvn2,
+        sep: this.vUsep, rad: this.vUrad, kbcd: vUkbcd,
+        beachTx: vUbeachTx, beachTy: vUbeachTy, beachTgt: vUbeachTgt, bklx: vUbklx, bkly: vUbkly,
+        scar: vUscar, exil: vUexil,
+      });
+      bindTacArena();
+    } catch (bindErr) {
+      this.failed = true;
+      this.nu = 0;
+      this.bw = 0; this.bh = 0;
+      console.error('[WB] unit-store arena 绑定失败，本会话降级纯 JS 内核：', bindErr);
+      throw bindErr; // 首错经 fault 通道上屏一次；此后 active()=false 不再重试
+    }
     return true;
   }
 

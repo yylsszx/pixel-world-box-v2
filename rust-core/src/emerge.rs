@@ -295,10 +295,22 @@ pub extern "C" fn wb_band_scan(n: u32) -> u32 {
         let st = state();
         let scr = st.offs[OFF_BANDSCR as usize] as usize;
         unsafe {
-            std::ptr::write_bytes(st.arena.as_mut_ptr().add(scr + OFF_KEYS * 4), 0, SCR_HASH);
+            // 【v1.13.2 修复】arena 是 Vec<u8>——write_bytes 计数按字节：旧代码只清 SCR_HASH 字节
+            // （= 4096 个 i32 槽），hashKeys 后 12288 槽残留上轮垃圾键 → 开放寻址插入/探测错位 →
+            // 并查集联结失败 → 游群全成单身组（<3 剔除）→ BANDT 恒 0——线上「文明自然涌现完全损坏」根因。
+            std::ptr::write_bytes(st.arena.as_mut_ptr().add(scr + OFF_KEYS * 4), 0, SCR_HASH * 4);
             let hh = st.arena.as_mut_ptr().add(scr + OFF_HEADS * 4) as *mut i32;
             for i in 0..SCR_HASH {
                 hh.add(i).write_unaligned(-1);
+            }
+            // 【v1.13.2 修复·主根因】GOR（groupOfRoot：根 wi → 组号，-1 = 未见）此前从未清 -1：
+            //   新 arena 全零 → 分组循环的 `g < 0`（首见建组）分支永不可达 → ng 恒 0 →
+            //   BANDT 恒空——wb_band_scan 对任何游群都返回 0 群（kernel 路径下文明涌现全灭）。
+            //   跨调用 GCNT 累计 10→20 的实测证明分组段亦无重置；GOR 清 -1 后分组段全部由
+            //   ng 界定重写（GCNT 首见赋值 / GSTART·GCUR 前缀 / ORDER 全量 / GRACE·GMINOR·GRANK 双分支）。
+            let gor = st.arena.as_mut_ptr().add(scr + OFF_GOR * 4) as *mut i32;
+            for i in 0..SCR_CAP {
+                gor.add(i).write_unaligned(-1);
             }
         }
     }
@@ -494,7 +506,8 @@ pub extern "C" fn wb_band_scan(n: u32) -> u32 {
         let st = state();
         let scr = st.offs[OFF_BANDSCR as usize] as usize;
         unsafe {
-            std::ptr::write_bytes(st.arena.as_mut_ptr().add(scr + OFF_CBUCKET * 4), 0, SCR_CAP + 1);
+            // 【v1.13.2 修复】同上：按 i32 槽数 ×4 字节清零（旧代码只清 4097 字节 = 1024 槽）。
+            std::ptr::write_bytes(st.arena.as_mut_ptr().add(scr + OFF_CBUCKET * 4), 0, (SCR_CAP + 1) * 4);
         }
         for g in 0..ng {
             if scr_i32(OFF_BANDSCR, OFF_GRACE + g) < 0 {
