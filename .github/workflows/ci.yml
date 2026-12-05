@@ -47,8 +47,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@1.100.1
+      # 该 Action 的版本引用只到补丁位 .0（如 1.100.0），无 1.100.1 引用——
+      # 补丁版本须经 toolchain 输入指定（与 rust-core/rust-toolchain.toml 钉版一致）。
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - name: 安装依赖（锁文件冻结）
         run: npm ci --ignore-scripts --no-audit --no-fund || npm install --ignore-scripts --no-audit --no-fund
