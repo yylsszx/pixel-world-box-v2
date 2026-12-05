@@ -1,0 +1,4 @@
+1:"$Sreact.fragment"
+2:I[39756,["/pixel-world-box-v2/_next/static/chunks/7242199691c1714b.js","/pixel-world-box-v2/_next/static/chunks/02dd26e7e44fbe75.js"],"default"]
+3:I[37457,["/pixel-world-box-v2/_next/static/chunks/7242199691c1714b.js","/pixel-world-box-v2/_next/static/chunks/02dd26e7e44fbe75.js"],"default"]
+0:{"buildId":"WSGampZR-1EpWaauvfDCq","rsc":["$","$1","c",{"children":[null,["$","$L2",null,{"parallelRouterKey":"children","template":["$","$L3",null,{}]}]]}],"loading":null,"isPartial":false}
