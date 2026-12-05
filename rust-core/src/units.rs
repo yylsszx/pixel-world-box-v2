@@ -127,6 +127,7 @@ const FXP_CORPSES: u8 = 8;
 const TC_DMG: usize = 0;
 const TC_HP: usize = 1;
 const TC_BHP: usize = 2;
+const TC_CAV: usize = 3; // v1.10.0 根因十四：骑兵科技（wbspatial cvTech[c*24+3] ← tm.cav；spawn_unit 乘骑挪门）
 const TC_REPRO: usize = 5;
 const TC_REPAIR: usize = 9;
 const TC_ARCHER: usize = 13;
@@ -1979,14 +1980,23 @@ fn spawn_unit(ctx: &mut Ctx, race: usize, x: f64, y: f64, civ: i32, gene: Option
     let gov15 = if civ >= 0 && i32_at(OFF_CVGOV, civ as usize) == 4 { 1.15 } else { 1.0 };
 
     let max_hp = js_round(f64_at(OFF_TBR, race * 12 + RB_HP) * td_hp * jd_hp * t_hp * gene[2]);
-    let dmg = f64_at(OFF_TBR, race * 12 + RB_DMG) * td_dmg * jd_dmg * t_dmg * gov15 * gene[1];
-    let speed = f64_at(OFF_TBR, race * 12 + RB_SPEED) * td_spd * jd_spd * gene[0];
+    let mut dmg = f64_at(OFF_TBR, race * 12 + RB_DMG) * td_dmg * jd_dmg * t_dmg * gov15 * gene[1];
+    let mut speed = f64_at(OFF_TBR, race * 12 + RB_SPEED) * td_spd * jd_spd * gene[0];
     let id = u32_at(OFF_USEQ, 0);
     set_u32_at(OFF_USEQ, 0, id + 1);
     let max_age = f64_at(OFF_TBR, race * 12 + RB_MAXAGE) * (0.8 + rng_next() * 0.4);
     let flip = rng_next() < 0.5;
     let (name, name_len, _) = unique_name(race, usize::MAX);
     let breath = 120.0 + (rng_next() * 160.0).floor();
+    // v1.10.0【跨路径根因十四】：cav-warrior 乘骑挪（js L1544 位精确移植——畜牧行技（tm.cav>0）的文明国
+    //   战士新生儿 30% 乘骑：mount=1 + speed×1.45 + dmg×1.2。旧内核缺此挪 → 骑兵科技国的战士新生儿
+    //   少掷一掷 0.3 → 双路径 RNG 流自该新生儿起永久错位（水生定向探针 t733 首裂：猪/兔同拍反向漫游）
+    let mut mount = 0u8;
+    if is_civ(race) && civ >= 0 && f64_at(OFF_CVTECH, civ as usize * 24 + TC_CAV) > 0.0 && job == 2 && rng_next() < 0.3 {
+        mount = 1;
+        speed *= 1.45;
+        dmg *= 1.2;
+    }
 
     let slot = arena_append();
     if slot == usize::MAX {
@@ -2038,6 +2048,10 @@ fn spawn_unit(ctx: &mut Ctx, race: usize, x: f64, y: f64, civ: i32, gene: Option
     set_u8_at(OFF_UBOAT, s, 0);
     set_i32_at(OFF_UBTL, s, 0);
     set_u32_at(OFF_UCELL, s, calc_cell(x, y, ctx.bw, ctx.bh));
+    // v1.10.0：桶快照列置 NaN（新生行本 tick 不入网格/桶——wb_pack_end 跳过 NaN；
+    // 与 TS allocRow 对偶；收尸 moveRow 搬移快照行时 NaN 语义随行保持一致）
+    set_f64_at(OFF_BKLX, s, f64::NAN);
+    set_f64_at(OFF_BKLY, s, f64::NAN);
     // 瞬态字段清零（行可能残留上一世界数据）
     set_i32_at(OFF_USTK, s, i32::MIN); // undefined 哨兵
     set_f64_at(OFF_UATK, s, f64::NAN);
@@ -2106,6 +2120,7 @@ fn spawn_unit(ctx: &mut Ctx, race: usize, x: f64, y: f64, civ: i32, gene: Option
         ctx.act_u8(p + 80, flip as u8);
         ctx.act_u8(p + 81, ((id + 1) % 2) as u8);
         ctx.act_u8(p + 82, infected as u8);
+        ctx.act_u8(p + 83, mount); // v1.10.0 根因十四：乘骑位（js u.mount —— 壳渲染/存档/骑兵冲锋语义）
         ctx.act_i32(p + 84, fam_final);
         ctx.act_i32(p + 88, i32_at(OFF_UFGN, s));
         ctx.act_f64(p + 96, t_dmg);

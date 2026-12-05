@@ -116,6 +116,10 @@ class WbSpatial {
   private vAtWar!: Uint8Array;
   private vUdead!: Uint8Array;
   private vUHasPanic!: Uint8Array;
+  // v1.10.0：桶快照双列（独立实例的自身 arena——wb_pack_end 网格构建读 BKLX/BKLY；
+  //   Stage 1 扫描镜像模式在 pack 时点以现位填充，语义与旧版 live 网格零变化）
+  private vBklx!: Float64Array;
+  private vBkly!: Float64Array;
   private resI!: Int32Array;
   private resF!: Float64Array;
   private resU!: Uint32Array;
@@ -201,6 +205,8 @@ class WbSpatial {
     this.vAtWar = new Uint8Array(mem, at(OFF_ATWAR), MAX_CIVS * MAX_CIVS);
     this.vUdead = new Uint8Array(mem, at(OFF_UDEAD), NU);
     this.vUHasPanic = new Uint8Array(mem, at(OFF_UHASPANIC), NU);
+    this.vBklx = new Float64Array(mem, at(190), NU); // OFF_BKLX（v1.10.0）
+    this.vBkly = new Float64Array(mem, at(191), NU); // OFF_BKLY（v1.10.0）
     const res = at(OFF_RESULT);
     this.resI = new Int32Array(mem, res + R_ENEMY_I, 1);
     this.resF = new Float64Array(mem, res + R_BEST_F, 2);
@@ -278,11 +284,15 @@ class WbSpatial {
     const vUdead = this.vUdead;
     const vUHasPanic = this.vUHasPanic;
     const vUPanic = this.vUPanic;
+    const vBklx = this.vBklx;
+    const vBkly = this.vBkly;
     for (let i = 0; i < n; i++) {
       const u = units[i];
       slots.set(u, i);
       vUx[i] = u.x;
       vUy[i] = u.y;
+      vBklx[i] = u.x; // v1.10.0：wb_pack_end 网格构建改读 BKLX/BKLY——Stage 1 以现位填充（与旧版 live 网格零变化）
+      vBkly[i] = u.y;
       vUciv[i] = u.civ;
       const rc = u.race;
       if (rc >= MAX_RACES) {
@@ -589,6 +599,17 @@ class WbBatch {
   ready = false;
   failed = false;
   batchReady = false; // 表格已灌 + 至少一次全量 pack 完成
+  /** v1.10.0【跨路径根因十三】：本 tick 桶快照（BKLX/BKLY）已拍时点（tickCount；-1 = 未拍）。
+   *  常规流：engine.tick() 顶拍摄（船预通道前——js 路径 L4104 桶重建同代际）；
+   *  兵器冷启动/重试启动边角（tick 顶时 batchReady 尚 false）：pack2 首次进门补拍
+   *  （拍在预通道后——仅首个批 tick 的过渡语义，下 tick 起恢复 tick 顶）。 */
+  bkSnapTick = -1;
+  /** v1.10.0：拍桶快照（幂等门：每 tick 至多一次；正常由 engine.tick() 顶调用） */
+  snapBuckets(engine: GameEngine): void {
+    if (this.bkSnapTick === engine.tickCount) return;
+    this.bkSnapTick = engine.tickCount;
+    USTORE.snapBucketSrc(engine.units.length);
+  }
   /** 【性能修复 v74】bail 风暴自动恢复：旧版 guard 触发即 failed=true 永久回退 JS 路径
    *  （实测模拟吞吐直接砍半，且无任何自愈途径 —— 长会话带海军/商队的世界几乎必然触发）。
    *  现改为「冷却后重试 + 指数退避」：600 → 1200 → 2400 → 4800 tick 封顶；
@@ -696,7 +717,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 13) throw new Error('wbcore v13 mismatch'); // v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
+        if (ex.wb_version() !== 14) throw new Error('wbcore v14 mismatch'); // v1.10.0：网格改读 BKLX/BKLY tick 顶快照 + 内核出生 NaN（跨路径根因十三）；v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
         // v1.8.0 P2.1：ACT 事件流自描述校验（内核表 vs TS act-protocol.ts —— 陈旧 wasm 零存活窗口）
         const actErr = verifyActProtocol(ex.wb_act_proto(), ex.wb_act_schema_len(), (i) => ex.wb_act_schema(i));
         if (actErr) throw new Error(`wbcore ACT 协议不匹配：${actErr}`);
@@ -1121,6 +1142,7 @@ class WbBatch {
         cvCap[c] = civ.capital; cvAl[c] = civ.alive ? 1 : 0; cvGov[c] = civ.gov ?? 0;
         const tm = engine.techModsOf(c);
         cvTech[c * 24 + 0] = tm.dmg; cvTech[c * 24 + 1] = tm.hp; cvTech[c * 24 + 2] = tm.bhp;
+        cvTech[c * 24 + 3] = tm.cav; // v1.10.0 根因十四：骑兵科技（内核 spawn_unit 乘骑挪门）
         cvTech[c * 24 + 5] = tm.repro; cvTech[c * 24 + 9] = tm.repair;
         cvTech[c * 24 + 13] = tm.archer; cvTech[c * 24 + 14] = tm.plague; cvTech[c * 24 + 15] = tm.range;
         cvTech[c * 24 + 18] = engine.ideaModsOf(c).repro ?? 0;
@@ -1309,6 +1331,9 @@ class WbBatch {
     // 旧 WP_HOT 全行灌装（~35 列 × n ≈0.17ms/tick）+ WP_META 脏行重灌 + rowDirty 行级增量 +
     // 哨兵抽样自检（sentryWarn）全部删除：JS 写点即 arena 写点，无镜像相位、无漏斗、无漂移面。
     // 派生列（USEP/URAD/UBOAT 内核视图/UGRAB 门）由各输入字段 setter 就地重算（unit-store.computeSepRad）。
+    // v1.10.0【跨路径根因十三】：wb_pack_end 前保底拍桶快照（常规已由 engine.tick() 顶拍过——
+    //   幂等门直跳；冷启动/重试启动的批首 tick 在此补拍——网格构建读 BKLX/BKLY，不拍则读到上拍陈值）
+    this.snapBuckets(engine);
     ex.wb_pack_end(n);
     this.batchReady = true;
     this.lastPackTick = engine.tickCount; // v0.99 A3：镜像新鲜度戳（物理内核前置条件）
@@ -1764,6 +1789,7 @@ class WbBatch {
           const flip = a[p + 80] !== 0;
           const parity = a[p + 81];
           const infected = a[p + 82] !== 0;
+          const mount = a[p + 83] !== 0; // v1.10.0 根因十四：乘骑位（内核已乘 speed×1.45/dmg×1.2 于列——壳仅取旗）
           const fam = dv.getInt32(p + 84, true);
           const fgn = dv.getInt32(p + 88, true);
           const tDmg = dv.getFloat64(p + 96, true);
@@ -1782,6 +1808,7 @@ class WbBatch {
           // 现列即真相：回放只建壳 + 瞬态字段（tDmg/tHp 不入列，动作携带）+ 渲染锚点，不触碰任何列。
           const u = makeUnitShellNoRow(engine.units.length);
           u.tDmg = tDmg; u.tHp = tHp;
+          if (mount) u.mount = 1; // 乘骑旗（渲染骑兵精灵/存档 mount 稀疏对/军团冲锋计数）
           u.rx = u.x; u.ry = u.y; // 渲染锚点（读列现值——若已被批处理则为处理后位）
           ensureJsRowColumns(engine.units.length); // JS 真相列 + 派生列兜底（内核不写——脏行残留会污染分离/繁衍闸）
           engine.units.push(u);

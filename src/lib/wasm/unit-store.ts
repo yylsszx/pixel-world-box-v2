@@ -351,6 +351,7 @@ export function ensureJsRowColumns(s: number): void {
   UBOATR[s] = 0; UBTL[s] = 0;
   UBEACHT[s] = 0;
   UBEACHTX[s] = NaN; UBEACHTY[s] = NaN; UBEACHTGT[s] = -1; // v1.9.0：beach 真相列同步兜底
+  UBKLX[s] = NaN; UBKLY[s] = NaN; // v1.10.0 根因十三：内核出生行同拍不入桶/网格（与内核 spawn_unit 对偶——防御旧档行残留）
   UHASPANIC[s] = 0; UPANIC[s] = 0;
   computeBoatView(s);
   computeSepRad(s);

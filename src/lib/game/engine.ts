@@ -4100,7 +4100,17 @@ export class GameEngine {
     this.fireTick();
     const tB = performance.now();
     // 【v1.3 懒重建】批内核接管时桶按需重建（ensureBuckets）；扫描镜像模式保持每 tick 全量（WB.pack 依赖）
+    // 【v1.10.0 跨路径根因十三】桶快照（BKLX/BKLY）前移 tick 顶（船预通道前）——与 js 桶重建同点。
+    //   修正 v1.9.0 两处代际错位：① 预通道消费者（updateUnit→ensureBuckets）读到上拍快照（一拍陈旧）；
+    //   ② 快照点在预通道后——预通道内 TS 繁衍出生的新生儿与船移进入快照/网格，而 js tick 顶桶不含
+    //   （新生儿同拍分离/船格位错位——水生定向探针 t144 双胞胎首裂根因）。修复后：批路径桶与内核
+    //   CELL 网格成员资格恒 tick 顶（NaN=快照后出生不入），双侧与 js 路径恒同代际。
     this._bucketsFresh = false;
+    this._bucketSrcValid = false;
+    if (WBB.active()) {
+      WBB.snapBuckets(this); // tick 顶快照（幂等门：每 tick 至多一次；冷启动边角由 pack2 补拍）
+      this._bucketSrcValid = WBB.batchReady;
+    }
     if (!WBB.batchReady) this.rebuildBuckets();
     const tC = performance.now();
     // —— 空海军军册（v1.3）：4 tick 一刷的活载具清单（空战索敌/猎杀扫描 O(军)）+ 敌对缓存 ——
@@ -4947,8 +4957,9 @@ export class GameEngine {
     const st = this.bucketStampArr;
     for (let ci = 0; ci < buckets.length; ci++) buckets[ci].length = 0;
     st.fill(cur);
-    // 【v1.9.0 桶懒重建】批内核 tick：从 tick 起点位快照重建（BKLX/BKLY——与 JS 路径
-    //   主循环首单位时点的桶代际恒同；bail 接力/风暴尾/箭矢结算等任意消费者时点皆位等）。
+    // 【v1.9.0 桶懒重建 → v1.10.0 根因十三修正】批内核 tick：从 tick 顶快照重建（BKLX/BKLY，
+    //   船预通道前拍摄——与 JS 路径 L4104 桶重建同代际；预通道消费者不再读到上拍陈值，
+    //   预通道出生/船移不再入桶）；bail 接力/风暴尾/箭矢结算等任意消费者时点皆位等。
     //   新生行（NaN）不入桶——与「桶建后出生不入」的旧语义一致。moveRow 随行搬移快照 →
     //   收尸换行后仍对位。
     if (this._bucketSrcValid) {
@@ -4996,10 +5007,11 @@ export class GameEngine {
    * 语义：tick 起点置脏；首位消费者（updateUnit/effectsTick/物理/低频 tick）进门即重建 →
    * 消费时序与旧版逐字一致（重建发生在首个消费者之前，而非 tick 固定点），位等不破坏。
    * 常态收益：和平无船无箭的世界（内核接管全部单位），桶重建完全跳过（实测 0.24-0.34ms/tick）。
-   * v1.9.0：批内核 tick 从 tick 起点快照重建（BKLX/BKLY）——任意消费时点代际恒同；
-   *   v1.5 的批前强制对齐重建（根因十一）随之退役（快照源即同代际）。 */
+   * v1.10.0【根因十三】：批内核 tick 从 tick 顶快照重建（BKLX/BKLY，预通道前拍摄）——
+   *   任意消费时点代际恒同且与 JS 路径 tick 顶重建恒同；内核 CELL 网格（wb_pack_end）
+   *   同源同代（NaN 新生行双侧同排除）。 */
   private _bucketsFresh = true;
-  /** v1.9.0：本 tick 是否有批内核快照源（tick 顶置位；JS 回退路径走现位重建） */
+  /** v1.10.0：本 tick 是否有批内核快照源（tick 顶置位——预通道前；JS 回退/Stage1 路径走现位重建） */
   private _bucketSrcValid = false;
   ensureBuckets() {
     if (!this._bucketsFresh) this.rebuildBuckets();
@@ -5203,13 +5215,15 @@ export class GameEngine {
       }
       this._wbBatch = wbSaved;
     }
-    // —— v1.9.0 桶懒重建：船预通道后记快照（BKLX/BKLY）——与 v1.8.0 批前对齐重建（根因十一）
-    //    及 JS 路径「主循环首单位时点」代际恒同（船/商队已在预通道移动——快照必须在其后）；
-    //    首个桶消费者（bail 接力/箭矢/箭塔…）从快照重建，无消费者 tick 零成本。新生行 NaN 不入桶。
+    // —— 【v1.9.0 桶懒重建 → v1.10.0 根因十三修正】快照点已前移 tick 顶（船预通道前）——
+    //    本块默认快照退役；仅保留 PWB_BUCKET_LEGACY=1 隔离旗的 v1.8.0 语义：
+    //    预通道后现位重建（直调 snapBucketSrc 绕过幂等门 = 旧网格时点），供对照实验。
     const bucketLegacy = typeof process !== 'undefined' && process.env?.PWB_BUCKET_LEGACY === '1';
-    this._bucketSrcValid = !bucketLegacy && WBB.batchReady;
-    if (this._bucketSrcValid) snapBucketSrc(this.units.length);
-    if (bucketLegacy) this.ensureBuckets(); // v1.8.0 语义（隔离实验用）
+    if (bucketLegacy) {
+      snapBucketSrc(this.units.length); // 预通道后补拍（绕过幂等门）
+      this._bucketSrcValid = false; // 现位源（v1.8.0 批前对齐重建语义）
+      this.ensureBuckets();
+    }
     // —— Stage 2：Rust 批内核接管（位精确；稀疏路径 bail → JS 接力 → 续批）——
     // 【性能修复 v74】guard 触发后不再永久放弃批内核 —— 冷却到期 retryDue 自动重试（指数退避），
     // 避免长会话（海军/商队风暴一次触发）永久跌回慢速 JS 路径（实测吞吐直接砍半）

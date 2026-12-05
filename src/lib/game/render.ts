@@ -1587,9 +1587,11 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   }
 
   // ground items（宝物：在单位之下、建筑之上）
+  // v1.10.0 渲染台账收官（v0.97 遗留②）：地面物品接入档位 LOD —— MINI 档简化为稀有色微光点
+  //   （旧版全档画满细节艺术，远距 4-8px 细节在下采样带摩尔纹/不可读）；DOT 档 1px 稀有色点
   for (const it of engine.items) {
     if (it.x < x0 - 1 || it.x > x1 + 1 || it.y < y0 - 1 || it.y > y1 + 1) continue;
-    drawItem(wc, it, frameCount);
+    drawItem(wc, it, frameCount, tier);
   }
 
   // —— Task 48-B1：脚印（雪/沙/湿地渐消足迹；最底层的地面 decals） ——
@@ -1956,7 +1958,10 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   const blitY1 = Math.min(H2 * 2, Math.ceil((ch - oy) * kInv));
   const blitClipped = blitX1 > blitX0 && blitY1 > blitY0;
   // 缩放动画期间临时双线性：推拉镜头平滑无摩尔纹；静止回最近邻保持像素锐利
-  const zoomSmoothing = engine.zoomAnim != null;
+  // v1.10.0 渲染台账收官（v0.97 遗留①）：FULL 档 5.85-8 区间（blit scale 0.73-1.0× 降采样带）
+  //   静止也用双线性 —— 最近邻在该带随机丢行/列（1px 描边与高频细节的摩尔纹 shimmer）；
+  //   ≥8 整数倍放大保持最近邻锐利；MINI 档（<5.85）大块面艺术维持最近邻（现感零变化）
+  const zoomSmoothing = engine.zoomAnim != null || (tier >= LOD_TIER.FULL && zoom < 8);
   ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
   ctx.imageSmoothingEnabled = zoomSmoothing;
   // Task 71 性能：地形+道具预合成 staticCanvas（syncStatic 增量维护）→ 单次裁剪 blit

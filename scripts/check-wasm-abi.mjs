@@ -20,7 +20,7 @@ const WASM_PATH = path.join(ROOT, 'public/wasm/wbcore.wasm');
 const REBUILD = process.argv.includes('--rebuild');
 
 /** TS 侧期望的 wb_version（与 src/lib/wasm/wbspatial.ts boot 校验成对——升版必同步） */
-const EXPECT_WB_VERSION = 13;
+const EXPECT_WB_VERSION = 14; // v1.10.0：网格改读 BKLX/BKLY tick 顶快照（根因十三）
 
 const REQUIRED_EXPORTS = [
   'wb_version', 'wb_init', 'wb_reset', 'wb_off', 'wb_arena_ptr', 'wb_max_units',

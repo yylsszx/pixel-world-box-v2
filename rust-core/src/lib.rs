@@ -811,7 +811,9 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    13 // v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192 段尾追加
+    14 // v1.10.0【跨路径根因十三】：wb_pack_end 网格改读 BKLX/BKLY tick 顶快照（NaN=新生行不入网格）；
+    //        内核 spawn_unit 新行 BKLX/BKLY=NaN（与 TS allocRow 对偶）——网格/桶代际双侧恒 tick 顶
+    // v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192 段尾追加
     //        （wb_beach_tick 水生搁浅通道内核化 + 桶懒重建 tick 起点位快照）；
     //        is_enemy_slot 位置依赖对（鲨/鳄 × 陆行非飞行）改绕行 LUT 直评（陈旧缓存语义根除——TS isEnemyFast 成对）
 }
@@ -1488,13 +1490,22 @@ pub extern "C" fn wb_pack_end(n: u32) {
     st.live_len = n as u32;
     let cells = st.cells as usize;
     let cs = st.offs[OFF_CELL_START as usize] as usize;
-    // v1.3（Phase 1 镜像税首刀）：cell 不再由 JS 逐单位灌包——核内从 x/y 现算
-    // （calc_cell 与 JS pack2 旧代码 trunc+clamp 逐字一致，位等不破坏；JS 侧热循环省 1 写 + 分支链）
+    // v1.3（Phase 1 镜像税首刀）：cell 不再由 JS 逐单位灌包——核内现算
+    //   （calc_cell 与 JS pack2 旧代码 trunc+clamp 逐字一致，位等不破坏；JS 侧热循环省 1 写 + 分支链）
     // v1.4 Phase 2 续：计数清零稀疏化——上 tick 脏格清单替代全格网清零
-    // （cells = bw×bh 全格网 40960 → 脏格数 ≈ 有效占据格 ~ 数百；不变量建立在纯计数段 CELLCNT 上：
-    //  任意格要么恒 0（从未脏过），要么在脏格清单里（下次起点清零）；cell_start 不参与不变量
-    //  ——它被前缀和每 tick 全量覆写。清零+计数+前缀结果与旧版全量清零逐字节一致）
+    //   （cells = bw×bh 全格网 40960 → 脏格数 ≈ 有效占据格 ~ 数百；不变量建立在纯计数段 CELLCNT 上：
+    //    任意格要么恒 0（从未脏过），要么在脏格清单里（下次起点清零）；cell_start 不参与不变量
+    //    ——它被前缀和每 tick 全量覆写。清零+计数+前缀结果与旧版全量清零逐字节一致）
+    // v1.10.0【跨路径根因十三：网格代际 = tick 起点位】：网格改读 BKLX/BKLY tick 顶快照
+    //   （NaN = 快照后出生的新生行——跳过，与 JS 路径「桶建后出生不入桶」语义一致），不再读
+    //   UX/UY 现位。病灶：批内核网格在 pack 时点（船预通道后）构建——预通道内 TS 繁衍出生的
+    //   新生儿进入网格（js 桶在 tick 顶重建、不含它们）→ wb_physics_tick 同拍分离新生儿而 js
+    //   不分离（t144 双胞胎首裂：商队母亲预通道产子 + 弓手兄长 0.032 格对顶推开）；同时预通道
+    //   船移使船的格位与 js 桶错位，bail 重打包的网格随批内位移漂移。修复后：网格成员资格恒
+    //   tick 顶（与 js 桶恒同），距离仍读 UX/UY 现位（与 js 分离/KB/扫描的现位判定同构）。
     let (bwi, bhi) = (st.bw as i32, st.bh as i32);
+    let bkx = st.offs[OFF_BKLX as usize] as usize;
+    let bky = st.offs[OFF_BKLY as usize] as usize;
     let cdl = st.offs[OFF_CELLDIRTY as usize] as usize;
     let cc0 = st.offs[OFF_CELLCNT as usize] as usize;
     unsafe {
@@ -1514,7 +1525,12 @@ pub extern "C" fn wb_pack_end(n: u32) {
         }
     }
     for s in 0..n {
-        let c = units::calc_cell(f64_at(OFF_UX, s), f64_at(OFF_UY, s), bwi, bhi) as usize;
+        let bx = f64_at(OFF_BKLX, s);
+        let by = f64_at(OFF_BKLY, s);
+        if bx.is_nan() || by.is_nan() {
+            continue; // 本 tick 新生行（快照后出生）——不入网格（js 桶同语义）
+        }
+        let c = units::calc_cell(bx, by, bwi, bhi) as usize;
         if c >= cells {
             continue;
         }
@@ -1553,8 +1569,14 @@ pub extern "C" fn wb_pack_end(n: u32) {
         std::ptr::copy_nonoverlapping(src, dst, cells + 1);
     }
     let ci = st.offs[OFF_CELL_ITEMS as usize] as usize;
+    let _ = (bkx, bky); // 段基址仅作文档锚点（f64_at 宏内部自取）
     for s in 0..n {
-        let c = units::calc_cell(f64_at(OFF_UX, s), f64_at(OFF_UY, s), bwi, bhi) as usize;
+        let bx = f64_at(OFF_BKLX, s);
+        let by = f64_at(OFF_BKLY, s);
+        if bx.is_nan() || by.is_nan() {
+            continue; // 与计数相位同语义：新生行不入网格
+        }
+        let c = units::calc_cell(bx, by, bwi, bhi) as usize;
         if c >= cells {
             continue;
         }

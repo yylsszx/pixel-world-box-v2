@@ -3801,11 +3801,35 @@ export function drawMage(ctx: CanvasRenderingContext2D, u: Unit, frame: number) 
 import { ITEM_DEFS, RARITY_META } from './items';
 
 /** 地面物品：悬浮呼吸 + 稀有度辉光 + 史诗/传说星点（102 件通用渲染） */
-export function drawItem(ctx: CanvasRenderingContext2D, item: GroundItem, frame: number) {
+export function drawItem(ctx: CanvasRenderingContext2D, item: GroundItem, frame: number, tier: number = 2) {
   const px = Math.round(item.x * 2);
   const py = Math.round(item.y * 2);
   const bob = Math.floor(frame / 12) % 2;
   const y = py - bob;
+  // —— v1.10.0 渲染台账收官（v0.97 遗留②）：档位 LOD ——
+  //   MINI 档（zoom 2.35-5.85）：稀有色微光点（2×2 主色 + 1px 点缀 + 微浮）；细节艺术
+  //     在该档屏幕尺寸 1-2px/细节像素，下采样摩尔纹且不可读——微光点远距可读且零 shimmer；
+  //   DOT 档（zoom < 2.35）：1×1 稀有色点（宝物在超远景的存在感指示）。
+  if (tier <= 1) {
+    if ((item.kind as string) === 'meat') {
+      if (tier === 1) { ctx.fillStyle = '#9a5a2c'; ctx.fillRect(px - 1, y, 2, 1); }
+      return; // 肉块超远景不画（非宝物，DOT 档无信息量）
+    }
+    const defM = ITEM_DEFS[item.kind as string];
+    if (!defM) return;
+    const col = RARITY_META[defM.rarity].color;
+    if (tier === 1) {
+      ctx.fillStyle = 'rgba(0,0,0,0.2)';
+      ctx.fillRect(px - 1, py + 1, 3, 1);
+      ctx.fillStyle = col;
+      ctx.fillRect(px - 1, y - 1, 2, 2);
+      if (defM.rarity >= 2) { ctx.fillStyle = defM.rarity >= 3 ? '#ffd93d' : '#e8f0ff'; ctx.fillRect(px + 1, y - 2 + bob, 1, 1); }
+    } else {
+      ctx.fillStyle = col;
+      ctx.fillRect(px, y, 1, 1);
+    }
+    return;
+  }
   // —— P2：肉（猎杀掉落鸡腿：棕肉 + 白骨端；非装备 → 走独立绘制） ——
   if ((item.kind as string) === 'meat') {
     // 掉落阴影
