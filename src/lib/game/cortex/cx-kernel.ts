@@ -38,6 +38,29 @@ interface RawExports {
   memory: WebAssembly.Memory;
 }
 
+/** 单批前向（≤ maxN 个文明）：权重逐文明写入内核缓冲区，整批一次过线 */
+function forwardChunk(
+  ex: RawExports,
+  w: Float32Array,
+  x: Float32Array,
+  y: Float32Array,
+  views: () => void,
+  weights: Float32Array[],
+  xs: Float32Array,
+  maxN: number,
+): Float32Array {
+  views();
+  const cnt = Math.min(weights.length, maxN);
+      for (let k = 0; k < cnt; k++) {
+        const wk = weights[k];
+        if (wk.length !== CX_PARAMS) throw new Error(`[cortex] 权重长度 ${wk.length} ≠ ${CX_PARAMS}`);
+        w.set(wk, k * CX_PARAMS);
+      }
+      x.set(xs.subarray(0, cnt * CX_IN));
+      ex.cx_forward(cnt);
+      return y.slice(0, cnt * CX_OUT);
+}
+
 let cached: Promise<CxKernel | null> | null = null;
 
 /** 从已编译模块实例化（结构指纹校验失败 → null） */
@@ -76,15 +99,23 @@ export function kernelFromModule(mod: WebAssembly.Module): CxKernel | null {
   return {
     forward(weights, xs) {
       views();
-      const cnt = Math.min(weights.length, maxN);
-      for (let k = 0; k < cnt; k++) {
-        const wk = weights[k];
-        if (wk.length !== CX_PARAMS) throw new Error(`[cortex] 权重长度 ${wk.length} ≠ ${CX_PARAMS}`);
-        w.set(wk, k * CX_PARAMS);
+      // 超过单批上限（MAXN）时分块推理——任何文明都不会因批大小被丢弃
+      if (weights.length <= maxN) return forwardChunk(ex, w, x, y, views, weights, xs, maxN);
+      const out = new Float32Array(weights.length * CX_OUT);
+      for (let base = 0; base < weights.length; base += maxN) {
+        const part = forwardChunk(
+          ex,
+          w,
+          x,
+          y,
+          views,
+          weights.slice(base, base + maxN),
+          xs.subarray(base * CX_IN, Math.min(weights.length, base + maxN) * CX_IN),
+          maxN,
+        );
+        out.set(part, base * CX_OUT);
       }
-      x.set(xs.subarray(0, cnt * CX_IN));
-      ex.cx_forward(cnt);
-      return y.slice(0, cnt * CX_OUT);
+      return out;
     },
     mutate(src, sig, scale, rng) {
       views();

@@ -70,6 +70,10 @@ const goodVerdict = checkGrounding(goodReport, results);
 check('⑦ 正确的分国报告通过校验', goodVerdict.ok, goodVerdict.suspects.join(' / '));
 check('⑧ 没有任何工具回执时不作数据核对（闲聊 / 预言不误伤）', checkGrounding('第 3000 年将有 99999 人', []).ok);
 // —— 只读意图 ——
+// —— 清洗规则不得跨围栏：回执块之前的 JSON 示例与中间正文必须保留 ——
+const mixed = ['```json', '{"example": 1}', '```', '这是中间的正文。', '```json', '{"tool_results": [{"id": "c1", "ok": true}]}', '```', '这是结尾。'].join('\n');
+const mixedOut = stripToolBlocks(mixed);
+check('⑫ 清洗不跨围栏：JSON 示例与中间正文保留，仅剥离回执块', mixedOut.includes('中间的正文') && mixedOut.includes('这是结尾') && mixedOut.includes('example') && !mixedOut.includes('tool_results'), mixedOut.replace(/\n/g, '⏎'));
 check('⑨ 只读意图：显式「只查询，不要改动」识别', wantsReadOnly('现在世界上有哪些王国？只查询，不要改动世界。'));
 check('⑩ 只读意图：普通指令不误判为只读', !wantsReadOnly('给我造一个冰霜巨兽'));
 check('⑪ 只读意图：「只告诉我」识别', wantsReadOnly('只告诉我现在第几年'));

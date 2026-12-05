@@ -227,9 +227,9 @@ export function extractToolCalls(content: string): ToolParseOutcome {
 /** 剥离工具协议块后的干净文本（最终回答兜底清洗：围栏工具块 + 裸 tool_calls/tool_call 对象 + 裸单对象调用） */
 export function stripToolBlocks(content: string): string {
   // v3 守卫：模型自己想象的工具回执块（文本协议泄漏）同样剥离
-  const noEcho = content.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{[\s\S]*?"tool_results"[\s\S]*?\}\s*```/g, '');
-  let out = noEcho.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{[\s\S]*?"tool_calls"[\s\S]*?\}\s*```/g, '');
-  out = out.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{[\s\S]*?"tool_call"[\s\S]*?\}\s*```/g, '');
+  const noEcho = content.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{(?:(?!```)[\s\S])*?"tool_results"(?:(?!```)[\s\S])*?\}\s*```/g, '');
+  let out = noEcho.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{(?:(?!```)[\s\S])*?"tool_calls"(?:(?!```)[\s\S])*?\}\s*```/g, '');
+  out = out.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{(?:(?!```)[\s\S])*?"tool_call"(?:(?!```)[\s\S])*?\}\s*```/g, '');
   for (;;) {
     const idx = out.indexOf('{"tool_calls"');
     if (idx < 0) break;

@@ -254,6 +254,20 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
       for (let j = 0; j < CX_OUT; j++) maxDiff = Math.max(maxDiff, Math.abs(yj[j] - yr[k * CX_OUT + j]));
     }
     check('⑰ 前向对账：Rust 与 JS 路径输出一致（<1e-4）', maxDiff < 1e-4, `最大偏差 ${maxDiff.toExponential(2)}`);
+    // 超过单批上限（MAXN=128）：129 个文明分两批，末尾文明的策略不得丢失
+    const wide = Array.from({ length: 129 }, (_, i) => {
+      const r = mulberry32(7000 + i);
+      const w = cxInit(r, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+      for (let j = 0; j < w.length; j++) w[j] += (r() - 0.5) * 0.4;
+      return w;
+    });
+    const xw = new Float32Array(129 * CX_IN);
+    for (let i = 0; i < xw.length; i++) xw[i] = rng() * 2 - 1;
+    const yb = kernel.forward(wide, xw);
+    const yLastJs = cxForward(wide[128], xw.subarray(128 * CX_IN), sc);
+    let lastDiff = 0;
+    for (let j = 0; j < CX_OUT; j++) lastDiff = Math.max(lastDiff, Math.abs(yLastJs[j] - yb[128 * CX_OUT + j]));
+    check('⑰ 分块推理：129 个文明时第 129 个仍得到自己的策略输出', yb.length === 129 * CX_OUT && lastDiff < 1e-4, `最大偏差 ${lastDiff.toExponential(2)}`);
     // 变异决定论 + 步长自适应
     const sv = cxSigmaInit();
     const r1 = kernel.mutate(ws[0], sv, 1, mulberry32(5));
