@@ -84,6 +84,11 @@ export let UGRABN: Float64Array; // OFF_UGRABN=181（NaN=undefined —— JS u.g
 export let UTHRT: Float64Array; // OFF_UTHRT=182（NaN=undefined —— JS u.thrT 真相）
 export let UCVN2: Float64Array; // OFF_UCVN2=183（NaN=undefined —— JS u.caravan 真相）
 export let UKBCD: Int32Array; // OFF_UKBCD=184（击退冷却；0=无冷却 —— JS u.kbCd 真相；wb_kb_tick 内核主路径 + JS 回退路径同列）
+export let UBEACHTX: Float64Array; // OFF_BEACHTX=187（猎游/游走目标 x——NaN=undefined；wb_beach_tick 内核主路径 + JS 回退同列）
+export let UBEACHTY: Float64Array; // OFF_BEACHTY=188（同上 y）
+export let UBEACHTGT: Int32Array; // OFF_BEACHTGT=189（粘性目标稳定 id；-1=undefined）
+export let UBKLX: Float64Array; // OFF_BKLX=190（桶懒重建 tick 起点位快照 x——纯 JS 读写；NaN=本 tick 新生行不入桶）
+export let UBKLY: Float64Array; // OFF_BKLY=191（同上 y）
 export let USEP: Uint8Array; // OFF_USEP=152（可分离 —— setter 派生）
 export let URAD: Float64Array; // OFF_URAD=153（碰撞半径 —— setter 派生）
 
@@ -215,6 +220,7 @@ export interface ArenaViews {
   beachT: Float64Array; sleep: Uint8Array; stasis: Float64Array; haste: Float64Array;
   grab: Uint8Array; grabN: Float64Array; thrT: Float64Array; cvn2: Float64Array;
   sep: Uint8Array; rad: Float64Array; kbcd: Int32Array;
+  beachTx: Float64Array; beachTy: Float64Array; beachTgt: Int32Array; bklx: Float64Array; bkly: Float64Array;
 }
 
 function bindAll(a: ArenaViews, isArena: boolean): void {
@@ -230,6 +236,7 @@ function bindAll(a: ArenaViews, isArena: boolean): void {
   UGLN = a.gln; UGIDS = a.gids; UGVAL = a.gval; UBEACHT = a.beachT; USLEEP = a.sleep;
   USTASIS = a.stasis; UHASTE = a.haste; UGRAB = a.grab; UGRABN = a.grabN; UTHRT = a.thrT; UCVN2 = a.cvn2;
   USEP = a.sep; URAD = a.rad; UKBCD = a.kbcd;
+  UBEACHTX = a.beachTx; UBEACHTY = a.beachTy; UBEACHTGT = a.beachTgt; UBKLX = a.bklx; UBKLY = a.bkly;
   ROW_VIEWS = [
     { v: UX, stride: 1 }, { v: UY, stride: 1 }, { v: UPANIC, stride: 1 }, { v: UHASPANIC, stride: 1 },
     { v: UCIV, stride: 1 }, { v: URACE, stride: 1 }, { v: UID, stride: 1 }, { v: UCELL, stride: 1 },
@@ -247,6 +254,8 @@ function bindAll(a: ArenaViews, isArena: boolean): void {
     { v: UBEACHT, stride: 1 }, { v: USLEEP, stride: 1 }, { v: USTASIS, stride: 1 }, { v: UHASTE, stride: 1 },
     { v: UGRAB, stride: 1 }, { v: UGRABN, stride: 1 }, { v: UTHRT, stride: 1 }, { v: UCVN2, stride: 1 },
     { v: USEP, stride: 1 }, { v: URAD, stride: 1 }, { v: UKBCD, stride: 1 },
+    { v: UBEACHTX, stride: 1 }, { v: UBEACHTY, stride: 1 }, { v: UBEACHTGT, stride: 1 },
+    { v: UBKLX, stride: 1 }, { v: UBKLY, stride: 1 },
   ];
   bound = true;
   arena = isArena;
@@ -258,7 +267,7 @@ export function bindArena(a: ArenaViews): void {
     throw new Error(`[unit-store] arena NU=${a.x.length} ≠ TS UNIT_STORE_NU=${UNIT_STORE_NU}（TS/Rust 成对更新契约被破坏）`);
   }
   const hadJs = bound && !arena;
-  const src = hadJs ? { x: UX, y: UY, panic: UPANIC, hasPanic: UHASPANIC, civ: UCIV, race: URACE, id: UID, cell: UCELL, dead: UDEAD, tx: UTX, ty: UTY, hp: UHP, maxHp: UMAXHP, dmg: UDMG, speed: USPEED, age: UAGE, maxAge: UMAXAGE, kills: UKILLS, cd: UCD, fd: UFD, breath: UBREATH, lx: ULX, ly: ULY, sxk: USXK, syk: USYK, stk: USTK, atk: UATK, chill: UCHILL, fleet: UFLEET, bless: UBLESS, curse: UCURSE, fert: UFERT, detour: UDETOUR, hurt: UHURT, job: UJOB, trait: UTRAIT, inf: UINF, flip: UFLIP, par: UPAR, boat: UBOAT, boatR: UBOATR, btl: UBTL, army: UARMY, gear: UGEAR, gene: UGENE, fam: UFAM, fgn: UFGN, name: UNAME, gln: UGLN, gids: UGIDS, gval: UGVAL, beachT: UBEACHT, sleep: USLEEP, stasis: USTASIS, haste: UHASTE, grab: UGRAB, grabN: UGRABN, thrT: UTHRT, cvn2: UCVN2, sep: USEP, rad: URAD, kbcd: UKBCD } as ArenaViews : null;
+  const src = hadJs ? { x: UX, y: UY, panic: UPANIC, hasPanic: UHASPANIC, civ: UCIV, race: URACE, id: UID, cell: UCELL, dead: UDEAD, tx: UTX, ty: UTY, hp: UHP, maxHp: UMAXHP, dmg: UDMG, speed: USPEED, age: UAGE, maxAge: UMAXAGE, kills: UKILLS, cd: UCD, fd: UFD, breath: UBREATH, lx: ULX, ly: ULY, sxk: USXK, syk: USYK, stk: USTK, atk: UATK, chill: UCHILL, fleet: UFLEET, bless: UBLESS, curse: UCURSE, fert: UFERT, detour: UDETOUR, hurt: UHURT, job: UJOB, trait: UTRAIT, inf: UINF, flip: UFLIP, par: UPAR, boat: UBOAT, boatR: UBOATR, btl: UBTL, army: UARMY, gear: UGEAR, gene: UGENE, fam: UFAM, fgn: UFGN, name: UNAME, gln: UGLN, gids: UGIDS, gval: UGVAL, beachT: UBEACHT, sleep: USLEEP, stasis: USTASIS, haste: UHASTE, grab: UGRAB, grabN: UGRABN, thrT: UTHRT, cvn2: UCVN2, sep: USEP, rad: URAD, kbcd: UKBCD, beachTx: UBEACHTX, beachTy: UBEACHTY, beachTgt: UBEACHTGT, bklx: UBKLX, bkly: UBKLY } as ArenaViews : null;
   bindAll(a, true);
   if (src) {
     // 整列上载（~2MB 一次性 memcpy；此后 JS 缓冲让渡 GC）
@@ -291,6 +300,7 @@ export function bindJs(): void {
     beachT: f64(NU), sleep: u8(NU), stasis: f64(NU), haste: f64(NU),
     grab: u8(NU), grabN: f64(NU), thrT: f64(NU), cvn2: f64(NU),
     sep: u8(NU), rad: f64(NU), kbcd: i32(NU),
+    beachTx: f64(NU), beachTy: f64(NU), beachTgt: i32(NU), bklx: f64(NU), bkly: f64(NU),
   };
   bindAll(a, false);
 }
@@ -316,6 +326,8 @@ export function allocRow(s: number): void {
   UHASPANIC[s] = 0; UPANIC[s] = 0; USLEEP[s] = 0; USTASIS[s] = NaN; UHASTE[s] = NaN;
   UBEACHT[s] = 0; UGRAB[s] = 0; UFAM[s] = -1; UFGN[s] = -1; UGLN[s] = -1;
   UKBCD[s] = 0; // v1.8.0：击退冷却归零（新行无冷却）
+  UBEACHTX[s] = NaN; UBEACHTY[s] = NaN; UBEACHTGT[s] = -1; // v1.9.0：beach 通道三真相列（新行无目标）
+  UBKLX[s] = NaN; UBKLY[s] = NaN; // v1.9.0：桶快照（新行本 tick 不入桶）
   UGENE[s * 4] = NaN; UGENE[s * 4 + 1] = NaN; UGENE[s * 4 + 2] = NaN; UGENE[s * 4 + 3] = NaN;
   for (let k = 0; k < 7; k++) UGEAR[s * 7 + k] = -1;
   UNAME[s * 32 + 31] = 0;
@@ -338,6 +350,7 @@ export function ensureJsRowColumns(s: number): void {
   UTHRT[s] = NaN; UCVN2[s] = NaN;
   UBOATR[s] = 0; UBTL[s] = 0;
   UBEACHT[s] = 0;
+  UBEACHTX[s] = NaN; UBEACHTY[s] = NaN; UBEACHTGT[s] = -1; // v1.9.0：beach 真相列同步兜底
   UHASPANIC[s] = 0; UPANIC[s] = 0;
   computeBoatView(s);
   computeSepRad(s);
@@ -361,6 +374,13 @@ export function moveRow(to: number, from: number): void {
 export function snapLxly(n: number): void {
   const m = Math.min(n, UNIT_STORE_NU);
   for (let i = 0; i < m; i++) { ULX[i] = UX[i]; ULY[i] = UY[i]; }
+}
+
+/** tick 起点桶快照（v1.9.0 桶懒重建源——批内核路径下首个消费者读 tick 起点位桶，
+ *  与 JS 路径「主循环首单位时点」代际恒同；NaN 行 = 本 tick 新生，不入桶） */
+export function snapBucketSrc(n: number): void {
+  const m = Math.min(n, UNIT_STORE_NU);
+  for (let i = 0; i < m; i++) { UBKLX[i] = UX[i]; UBKLY[i] = UY[i]; }
 }
 
 /** 世界重置：清残留行（新世界 units 全量重灌前，arena 不得带旧数据） */

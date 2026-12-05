@@ -207,7 +207,7 @@ fn tile_y(i: usize) -> i32 {
 }
 
 #[inline(always)]
-fn rng_next() -> f64 {
+pub(crate) fn rng_next() -> f64 {
     let mut a = u32_at(OFF_RNGS, 0);
     let v = mulberry32_next(&mut a);
     set_u32_at(OFF_RNGS, 0, a);

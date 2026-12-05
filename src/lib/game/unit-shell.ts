@@ -22,6 +22,7 @@ import {
   USTK, UATK, UCHILL, UFLEET, UBLESS, UCURSE, UFERT, UDETOUR, UHURT, UJOB, UTRAIT,
   UINF, UFLIP, UPAR, UBOAT, UBOATR, UBTL, UARMY, UGEAR, UFAM, UFGN, UBEACHT,
   USLEEP, USTASIS, UHASTE, UGRAB, UGRABN, UTHRT, UCVN2, UKBCD, raceVirt,
+  UBEACHTX, UBEACHTY, UBEACHTGT,
   traitKeys, traitIdMap, gearIds, gearIdMap, syncTraitTable,
   allocRow, computeSepRad, computeBoatView, encodeName, decodeName, getGene, setGene, syncGrudge, bumpDeadPending,
 } from '@/lib/wasm/unit-store';
@@ -44,9 +45,8 @@ export class UnitShell implements Unit {
   goHomeAt: number | undefined;
   rebirths: number | undefined;
   gen: number | undefined;
-  beachTx: number | undefined;
-  beachTy: number | undefined;
-  beachTargetId: number | undefined;
+  // （v1.9.0：beachTx/beachTy/beachTargetId 迁入 BEACHTX@187/BEACHTY@188/BEACHTGT@189 列
+  //  —— wb_beach_tick 内核主路径与 JS 回退路径同列真相）
   ammo: number | undefined;
   airCd: number | undefined;
   homeCarrier: number | undefined;
@@ -58,6 +58,7 @@ export class UnitShell implements Unit {
   tDmg: number | undefined;
   tHp: number | undefined;
   _ufl: number | undefined;
+  _uflRace: number | undefined;
   gIds: number[] | undefined;
   gVal: number[] | undefined;
   king: boolean | undefined;
@@ -118,6 +119,13 @@ export class UnitShell implements Unit {
   set ly(v: number | undefined) { ULY[this.slot] = v == null ? NaN : v; }
   get beachT(): number { return UBEACHT[this.slot]; }
   set beachT(v: number | undefined) { UBEACHT[this.slot] = v == null ? 0 : v; }
+  // v1.9.0：beach 通道三真相列（NaN=undefined / -1=undefined 哨兵折叠 —— 与内核同列读写）
+  get beachTx(): number | undefined { const v = UBEACHTX[this.slot]; return v === v ? v : undefined; }
+  set beachTx(v: number | undefined) { UBEACHTX[this.slot] = v == null ? NaN : v; }
+  get beachTy(): number | undefined { const v = UBEACHTY[this.slot]; return v === v ? v : undefined; }
+  set beachTy(v: number | undefined) { UBEACHTY[this.slot] = v == null ? NaN : v; }
+  get beachTargetId(): number | undefined { const v = UBEACHTGT[this.slot]; return v >= 0 ? v : undefined; }
+  set beachTargetId(v: number | undefined) { UBEACHTGT[this.slot] = v == null || v < 0 ? -1 : v; }
   get sleep(): number | undefined { return USLEEP[this.slot] === 1 ? 1 : undefined; }
   set sleep(v: number | undefined) { USLEEP[this.slot] = v ? 1 : 0; computeSepRad(this.slot); }
   get stasis(): number | undefined { const v = USTASIS[this.slot]; return v === v ? v : undefined; }
@@ -253,7 +261,7 @@ export const UNIT_SHELL_KEYS = [
   'bts', 'rng', 'amu', 'trk', 'atk', 'sleep', 'goHome', 'goHomeAt', 'rebirths',
   'gen', 'beachT', 'beachTx', 'beachTy', 'beachTargetId', 'ammo', 'airCd',
   'homeCarrier', 'shellCd', 'shipState', 'shipTargetId', 'diveT', 'tDmg', 'tHp',
-  'chill', 'army', '_ufl', 'bless', 'curse', 'stasis', 'haste', 'food', 'stk',
+  'chill', 'army', '_ufl', '_uflRace', 'bless', 'curse', 'stasis', 'haste', 'food', 'stk',
   'sxk', 'syk', 'detour', 'fert', 'gene', 'panic', 'gIds', 'gVal', 'fam', 'fgn',
   'king', 'grab', 'thrT', 'thrVx', 'thrVy', 'thrX0', 'thrY0', 'umbrellaT',
 ] as (keyof Unit)[];

@@ -543,6 +543,8 @@ interface WbExports2 extends WbExports {
   wb_physics_tick(): number;
   /** v1.8.0 A4：受击击退一步（收尸后；n = 压缩后存活行数）→ 击退单位数 */
   wb_kb_tick(n: number): number;
+  /** v1.9.0：水生搁浅通道一步（每 tick；n = 当前 units.length）→ 处理行数（含跳过） */
+  wb_beach_tick(n: number): number;
   /** v1.8.0：收尸换行重定向登记（WBB.moveRow 列搬移后调用——JS 侧 last.slot = i 的内核镜像） */
   wb_redirect(from: number, to: number): void;
   /** v1.8.0 ACT 事件流正式化：自描述协议表（boot/CI 漂移检测） */
@@ -694,7 +696,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 12) throw new Error('wbcore v12 mismatch'); // v1.8.0：UKBCD@184 + KDEAD@185 + RIDX@186（wb_kb_tick/mark_dead/重定向）；ACT_PROTO_VER=1
+        if (ex.wb_version() !== 13) throw new Error('wbcore v13 mismatch'); // v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
         // v1.8.0 P2.1：ACT 事件流自描述校验（内核表 vs TS act-protocol.ts —— 陈旧 wasm 零存活窗口）
         const actErr = verifyActProtocol(ex.wb_act_proto(), ex.wb_act_schema_len(), (i) => ex.wb_act_schema(i));
         if (actErr) throw new Error(`wbcore ACT 协议不匹配：${actErr}`);
@@ -809,6 +811,12 @@ class WbBatch {
     const vUkbcd = new Int32Array(m, A(184), NU);
     this.vKdead = new Uint32Array(m, A(185), 1);
     this.vKdead[0] = 0;
+    // v1.9.0：beach 通道三真相列（187-189）+ 桶懒重建快照双列（190-191）
+    const vUbeachTx = new Float64Array(m, A(187), NU);
+    const vUbeachTy = new Float64Array(m, A(188), NU);
+    const vUbeachTgt = new Int32Array(m, A(189), NU);
+    const vUbklx = new Float64Array(m, A(190), NU);
+    const vUbkly = new Float64Array(m, A(191), NU);
     // v1.7.0 wild/spb 写透视图（初灌 + JS 写点直写）
     this.vWild = new Int32Array(m, A(OFF_WILD), 512);
     this.vSpb = new Float64Array(m, A(OFF_SPB), 512 * 4);
@@ -830,6 +838,7 @@ class WbBatch {
       beachT: this.vBeachT, sleep: this.vUsleep, stasis: this.row.stasis, haste: this.row.haste,
       grab: this.vUgrab, grabN: vUgrabN, thrT: vUthrT, cvn2: vUcvn2,
       sep: this.vUsep, rad: this.vUrad, kbcd: vUkbcd,
+      beachTx: vUbeachTx, beachTy: vUbeachTy, beachTgt: vUbeachTgt, bklx: vUbklx, bkly: vUbkly,
     });
     this.bw = engine.bw; this.bh = engine.bh;
     return true;
@@ -1086,7 +1095,8 @@ class WbBatch {
       for (const [id, d] of engine.dynRaces) { if (id >= 0 && id < 512) dpar[id] = d.parent; }
     }
 
-    // —— 文明 ——
+    // —— 文明（v1.9.0 签名记忆化：原始字段 + 派生输入版本进签名，行值未变 → 跳过重灌；
+    //    派生输入的变异漏斗由引擎维护——techs/infEra/ideas 长度直入签名，旨意/生态账本用版本计数器）——
     const c0 = performance.now();
     if (sections & WP_CIV) {
       const civn = Math.min(engine.civs.length, 64);
@@ -1101,7 +1111,11 @@ class WbBatch {
       const cvDir = this.cU8(OFF_CVDIR, 64);
       const cvPc = this.cF64(OFF_CVPC, 64);
       const cvMkt = this.cI32(OFF_CVMKT, 64);
+      const memoOff = typeof process !== 'undefined' && process.env?.PWB_CIV_NOMEMO === '1';
       for (let c = 0; c < civn; c++) {
+        const sig = engine.civPackSig(c);
+        if (!memoOff && this.civSigMemo[c] === sig) continue; // 行值未变（含派生输入版本）——内核列即上拍真相
+        this.civSigMemo[c] = memoOff ? '' : sig;
         const civ = engine.civs[c];
         cvPop[c] = civ.pop; cvHou[c] = civ.houses; cvGld[c] = civ.gold ?? 0;
         cvCap[c] = civ.capital; cvAl[c] = civ.alive ? 1 : 0; cvGov[c] = civ.gov ?? 0;
@@ -1116,26 +1130,29 @@ class WbBatch {
       }
     }
 
-    // —— 家族 ——
+    // —— 家族（v1.9.0 版本门：家族账本无变异 → 整段跳过；变异漏斗 = 新建/修剪/出生/死亡/里程碑/复仇/读档）——
     if (sections & WP_FAM) {
-      const fams = engine.families;
-      const fn = Math.min(fams.size, MAX_FAM);
-      this.cI32(OFF_FAMN, 1)[0] = fn;
-      const fmId = this.cI32(OFF_FMID, MAX_FAM);
-      const fmRace = this.cI32(OFF_FMRACE, MAX_FAM);
-      const fmNum = this.cF64(OFF_FMNUM, MAX_FAM * 6);
-      let fi = 0;
-      for (const f of fams.values()) {
-        if (fi >= MAX_FAM) break;
-        fmId[fi] = f.id; fmRace[fi] = f.race;
-        fmNum[fi * 6] = f.members; fmNum[fi * 6 + 1] = f.heroes; fmNum[fi * 6 + 2] = f.kills;
-        fmNum[fi * 6 + 3] = f.peak; fmNum[fi * 6 + 4] = f.milestones; fmNum[fi * 6 + 5] = f.founded;
-        fi++;
+      if (engine.famPackVer !== this.lastFamPackVer || (typeof process !== 'undefined' && process.env?.PWB_FAM_NOMEMO === '1')) {
+        this.lastFamPackVer = engine.famPackVer;
+        const fams = engine.families;
+        const fn = Math.min(fams.size, MAX_FAM);
+        this.cI32(OFF_FAMN, 1)[0] = fn;
+        const fmId = this.cI32(OFF_FMID, MAX_FAM);
+        const fmRace = this.cI32(OFF_FMRACE, MAX_FAM);
+        const fmNum = this.cF64(OFF_FMNUM, MAX_FAM * 6);
+        let fi = 0;
+        for (const f of fams.values()) {
+          if (fi >= MAX_FAM) break;
+          fmId[fi] = f.id; fmRace[fi] = f.race;
+          fmNum[fi * 6] = f.members; fmNum[fi * 6 + 1] = f.heroes; fmNum[fi * 6 + 2] = f.kills;
+          fmNum[fi * 6 + 3] = f.peak; fmNum[fi * 6 + 4] = f.milestones; fmNum[fi * 6 + 5] = f.founded;
+          fi++;
+        }
+        this.cI32(OFF_FMSEQ, 1)[0] = engine.familySeq;
       }
-      this.cI32(OFF_FMSEQ, 1)[0] = engine.familySeq;
     }
 
-    // —— 建筑 ——
+    // —— 建筑（v1.9.0：per-civ bhp 提升——techModsOf 调用从每建筑一次降为每文明一次）——
     const c1 = performance.now();
     if (sections & WP_BLD) {
       const bl = engine.buildings;
@@ -1145,11 +1162,16 @@ class WbBatch {
       const blXY = this.cI32(OFF_BLDXY, MAX_BLD * 2);
       const blC = this.cI32(OFF_BLDC, MAX_BLD);
       const blHp = this.cF64(OFF_BLDHP, MAX_BLD);
+      // per-civ bhp 缓存（本拍局部；techModsOf 有引擎级缓存——此处仅消除重复 Map.get + 属性链）
+      const bhpArr = this.bhpScratch;
+      const civN2 = Math.min(engine.civs.length, 64);
+      for (let c = 0; c < civN2; c++) bhpArr[c] = engine.techModsOf(c).bhp;
       for (let b = 0; b < bn; b++) {
         const bd = bl[b];
         blI[b] = bd.i; blXY[b * 2] = bd.x; blXY[b * 2 + 1] = bd.y; blC[b] = bd.civ;
         const def = BUILDING_DEFS[bd.kind];
-        blHp[b] = engine.bHp.get(bd.i) ?? Math.round((def?.hp ?? 70) * engine.techModsOf(bd.civ).bhp);
+        const bhp = bd.civ >= 0 && bd.civ < civN2 ? bhpArr[bd.civ] : engine.techModsOf(bd.civ).bhp;
+        blHp[b] = engine.bHp.get(bd.i) ?? Math.round((def?.hp ?? 70) * bhp);
       }
       // damagedSet 有序镜像
       const dn = Math.min(engine.damagedSet.size, MAX_BLD);
@@ -1372,11 +1394,30 @@ class WbBatch {
     return this.ex!.wb_kb_tick(n);
   }
 
+  /** v1.9.0：水生搁浅通道一步（每 tick；beach 通道在 unitsTick 之后的引擎通道层）。
+   *  rng 双向同步（atmTick 同款契约）：JS 侧自 postBatchSync 后的消耗接上，通道后回写。
+   *  返回处理行数；-1 = 内核不可用（JS 回退参考实现）。 */
+  beachTick(engine: GameEngine, n: number): number {
+    if (!this.mirrorFresh(engine)) return -1;
+    this.vRng[0] = engine.rngA >>> 0; // arena ← JS（接力段/后续通道的流位接续）
+    const r = this.ex!.wb_beach_tick(n);
+    engine.rngA = this.getRng(); // JS ← arena（通道消耗回写）
+    return r;
+  }
+
   /** v1.8.0 死亡门：内核击杀待收尸计数（mark_dead 0→1 跳变累计；reap 消费后归零） */
   kernelDeadPending(): number {
     if (!this.ready || this.failed || !this.ex) return 0;
     return this.vKdead[0];
   }
+
+  // ══════════ v1.9.0 段打包记忆化（civ 签名 / fam 版本门 / bhp 提升）══════════
+  /** civ 行签名缓存（engine.civPackSig 输出；行值未变 → pack2 跳过该行重灌） */
+  private civSigMemo: string[] = [];
+  /** fam 段版本门（engine.famPackVer —— 家族账本无变异 → 整段跳过） */
+  private lastFamPackVer = -1;
+  /** per-civ bhp 提升缓存（BLD 段局部使用） */
+  private bhpScratch = new Float64Array(64);
 
   /** v1.8.0 死亡门：内核计数归零（unitsReap 消费后 / 世界重置时） */
   resetKernelDead(): void {

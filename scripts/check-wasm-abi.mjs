@@ -20,12 +20,13 @@ const WASM_PATH = path.join(ROOT, 'public/wasm/wbcore.wasm');
 const REBUILD = process.argv.includes('--rebuild');
 
 /** TS 侧期望的 wb_version（与 src/lib/wasm/wbspatial.ts boot 校验成对——升版必同步） */
-const EXPECT_WB_VERSION = 12;
+const EXPECT_WB_VERSION = 13;
 
 const REQUIRED_EXPORTS = [
   'wb_version', 'wb_init', 'wb_reset', 'wb_off', 'wb_arena_ptr', 'wb_max_units',
   'wb_units_batch', 'wb_grow', 'wb_pack_end',
   'wb_physics_tick', 'wb_kb_tick', 'wb_redirect', // v1.8.0 A4
+  'wb_beach_tick', // v1.9.0：水生搁浅通道内核化
   'wb_atm_step',
   'wb_act_proto', 'wb_act_schema_len', 'wb_act_schema', // v1.8.0 P2.1
   'wb_lut_clear', 'wb_scan', // Stage-1 兼容面（WB 扫描镜像）

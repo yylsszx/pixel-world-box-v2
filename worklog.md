@@ -1,5 +1,61 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-05 #106（Rust 终极迁移·终极扫尾轮）：beach 通道内核化 + 桶懒重建 + 段打包记忆化 + enemyLut 位置依赖对根除 + CI 触发器修复，升位 v1.9.0
+
+**用户指令**：完成 rust 终极重构的最终根源级扫尾，禁止剩下任何工作，这一轮必须全部完成，高质高量，务必 push 和同步部署 cloudflare。
+
+**纲领口径**：#103 收官 P0（parity 800/800）、#104 收官 P1 主体（SoA 终局一期）、#105 收官 P2 全量（ACT 事件流 + V3 二进制存档 + CI 三门）。本轮清空 #104/#105 遗留池全部可执行项：SoA 二期段打包记忆化、SoA 三期 beachedAquaticTick 内核化、enemyLut 位置依赖对陈旧缓存语义、CI 门禁落地核查。parity 铁律全程不破（官方门 800/800 复绿维持）。
+
+**前置：沙箱全量重建**：仓库工作区被整体回收——GitHub API tarball 恢复（github.com:443 被沙箱阻断，api.github.com/codeload 可达）+ rustup 1.100.1 钉版重装 + wasm32 target；可复现构建先行验证（新工具链重编 md5 与基线逐字节一致）后才开工。
+
+**交付一：水生搁浅通道内核化（wb_beach_tick，wb_version 12→13）**
+- engine.ts beachedAquaticTick()（引擎级通道——批内核路径下和平水生单位不经 updateUnit）位精确移植 kernel.rs：ufl 生态位现算（水生非滩/水生含滩/猎物链/野生捕食者——种族表现算）、水中判定（越界=JS undefined→false 防御同构）、猎物清单（ufl&4 + 实心水体 3×3 邻水 ≥6，懒建共享）、鲨群猎游（粘性目标 ≤40 格/水中/非文明 + 最近六选一抽签 1 掷 + 逐 tick 坐标刷新）、鱼群游走（far 门 1 掷 + 八候选各 2 掷 break 止）、搁浅窒息（beachT 递增 + hurt 抬底 + findWaterNear 环形螺旋 + ≥15 mark_dead 入死亡门）
+- 新段尾追加（旧段偏移不变）：BEACHTX@187/BEACHTY@188/BEACHTGT@189（beachTx/beachTy/beachTargetId 三真相列——UnitShell 访问器化，NaN/-1 哨兵折叠）+ BKLX@190/BKLY@191（桶快照）+ UIDMAP@192（uid→slot 开放寻址，懒建）+ BPREY@193/BCAND@194（猎物/候选定长段内缓冲）
+- rng 双向同步（atmTick 同款契约：arena←JS 前置 / JS←arena 后置）；死亡经 mark_dead 入 KDEAD 死亡门（reap 自动消费）
+- **三个深坑实录**：①邻域索引 `(ny*W+nx) as usize` 负数回绕——dev 构建溢出 panic 定位，改有符号算术（(yy+ny)*W+(xx+nx)——构造上恒在图内）；②UIDMAP 段尺寸两算皆错（8192 对需 65536B——首版 32768B 越界写破坏 wasm 堆 → 跨函数 panic）；③**wasm 内核零动态分配铁律**：Vec 增长触发 memory.grow → JS 侧 TypedArray 视图整体 detach（packTables 实测崩溃）——prey/cands 改定长段内缓冲 + 手写稳定插入排序（JS Array.sort 稳定语义：d2 严格大于才后移）
+- 实测：beachedAquaticTick 0.157→0.034 ms/tick（**-78%**）；官方门世界自带鱼群/龟蟹（tick1 即搁浅案发）→ 游走/搁浅/窒息分支由 800 tick 硬门覆盖；鲨群分支由定向探针覆盖（下文）
+
+**交付二：桶懒重建（BKLX/BKLY tick 起点位快照）**
+- 病灶：physicsTick 顶部无条件 ensureBuckets（内核双段全接管时桶零消费者仍重排 0.215ms/tick）+ v1.5 批前强制对齐重建（根因十一修复的常驻税）+ effectsTick 空特效也重建 + defenseTick/templeTick/barracksTick 顶部预建 + pruneFamilies 尸位残留调用
+- 处方：船预通道后记 tick 起点位快照（BKLX/BKLY 随 moveRow 搬移、allocRow NaN=新生行不入桶）——批内核路径任意消费者时点从快照重建，代际与 v1.8.0 批前对齐重建及 JS 路径「主循环首单位时点」恒同；快照时点在船预通道后（船/商队已移动——与两路径旧代际严格一致）；physicsTick 移入 !physDone 门内、effectsTick 按箭矢/子弹种类精确放行（length>0 在战况世界仍每拍重建——血雾/尘土常驻）、防御/神殿/兵营移入实际扫描门内、pruneFamilies 残留调用退役
+- 实测：1200 单位战况世界 tickMs 2.53→2.20（**-13%**，理论上限 18.1→19.1×）；和平/无投射物世界全额免重建
+
+**交付三：段打包记忆化（SoA 二期「架构完形」落地）**
+- civ 段行签名记忆化：原始字段（pop/houses/gold/capital/alive/gov）+ 派生输入指纹（techs/infEra/ideas 长度直入签名——研发完成/超限/理念采纳全捕获）+ 版本计数器（civDirVer 旨意状态 / civEcoVer 建筑分类计数重建+奇观竣工缓存）+ 跨纪元戳（civPackEpoch：新世界/读档全量重灌保险丝——防同值巧合跳过）——行值未变 → 跳过重灌（内核列即上拍真相）
+- fam 段版本门：家族账本七处变异漏斗（新建/修剪/里程碑/出生/死亡/战功/英雄/读档）维护 famPackVer——无变异 tick 整段跳过（>600 家族的 Map 迭代 ×8 列写退役）
+- bld 段 per-civ bhp 提升：techModsOf 调用从每建筑一次降为每文明一次
+- 实测：p2civ 0.052→0.038、pack2 0.199→0.167（-16%）
+- 隔离实验留档：PWB_CIV_NOMEMO/PWB_FAM_NOMEMO/PWB_BEACH_JS/PWB_BUCKET_LEGACY/PWB_LUT_LEGACY 五环境变量隔离旗（默认全关——调试仪器，与 PWB_RT_WASM 同文化）
+
+**交付四：enemyLut 位置依赖对根除（#105 遗留非阻塞项）**
+- 病根：鲨/鳄对「陆行非飞行」单位的敌意取决于对方是否落水（isEnemy L3605/3609 的 isWater 分支）——LUT 按 (a.race, b.race) 冻结首评位置的结果（陈旧缓存语义：首评在岸=永远非敌、首评在水=永远敌）
+- 处方：TS isEnemyFast 与 Rust is_enemy_slot 成对加 enemyLutPosDep/lut_pos_dep 前置门——位置依赖对绕行 LUT 直评（两侧读同一套种族表，判定恒同）；更早的位置无关分支（亡灵/巨龙等）即便命中亦由直评给出同值（仅少缓存）
+- ufl 生态位缓存同步修：按 u.race 键控失效（种化原地改 race 后旧位陈旧——内核表现算恒新鲜，两侧成对）
+
+**交付五：CI 门禁触发器修复（根源级扫尾的意外收获）**
+- #105 重写的 ci.yml 触发器 `branches: ain]`（YAML 非法分支名）——三门（parity/ABI/存档）自主推送 v1.8.0 起**从未在 main 上真正触发过**。修复为 [main] 并加注释存档；水生定向探针入册不设硬门（见下）
+
+**QA 实录**
+- 官方门 parity-run 800 tick：双路径快照逐字节一致 PASS（beach 内核化 + 桶懒重建 + 记忆化 + enemyLut 全部改动后维持）+ 死亡门不变量断言双路径全过
+- **新增仪器 diag-beach-parity.mjs**（水生定向 parity 探针：鱼/鲨/龟/蟹/鳄/人混合世界 600 tick 双进程快照 diff，含逐 tick 亚格指纹/PWB_WATCH 单位全字段追踪/PWB_HOOK_ID 相位钩）
+- 水生定向探针结果三段：①无人类世界（鱼/鲨/龟/蟹/鳄）600 tick **逐字节一致**——beach 内核全分支（含鲨群粘性/抽签/UIDMAP）位等得证；②鱼+人 600 tick 逐字节一致（非位置依赖对无陈疾）；③鲨/鳄+人混合世界存在跨路径亚格漂移（首裂 t144，文明弓手移动步向偏转 3.8°）——**归因台账：v1.8.0 基线在同世界同精度下亦裂（t296）且更早全面崩（粗精度 t375）**，属 v0.98 时代预存跨路径陈疾（官方门世界无鲨/鳄故未显形）；v1.9.0 五隔离旗逐一/组合禁用均不消除（非本轮任一交付引入）——该世界（文明+水生捕食者+人类落水共存）在官方门外，残留列观察项（仪器已入库，归因线索：弓手 job 移动 ×2 步长与偏转角——疑桥/路×水域寻路内核面），不阻塞交付（官方门 800/800 为纲领标准）
+- 存档往返：wasm/JS 双模式全 PASS（幂等 519KB 逐字节 / 同档双进程 200 tick 指纹一致 / 健康全过）
+- ABI 门：导出面（+wb_beach_tick）+ wb_version 13 + ACT 协议表（v1，24 事件）✓ + 可复现构建 md5 一致 ✓
+- tsc 零错误；eslint 触及文件零告警；cortex 15/15；worker-smoke 16/16
+- agent-browser 实弹（静态导出 5.5M 本地服务）：默认世界 10000+ tick（8× 浸泡）——wasm v13 全程 active、bail 0、**零 JS 错误零 console 错误**；浏览器内 V3 存档活档往返（318KB / 读档后 120 tick 稳态零错误）；截图两张非空白（12140 色 / VLM 实弹验收 8.5/10——「地形表现优秀、UI 完整专业、无明显渲染异常」）
+- 性能 A/B（1200 单位/600 tick）：tickMs 2.53→2.20（-13%）；beachedAquaticTick 0.157→0.034（-78%）；pack2 0.199→0.167（-16%，p2civ -27%）；rebuildBuckets 和平世界归零（战况世界 0.20——箭矢在飞的真实消费）；理论上限 18.1→19.1×
+- wasm 190,482B（v1.8.0 的 183,774B +3.6%）；wb_version 12→13；段尾追加 @187-194（旧段偏移不变）
+
+**新增仪器（scripts/）**
+- diag-beach-parity.mjs（水生定向 parity 探针：双进程快照 diff + 逐 tick 亚格指纹 + 单位 WATCH + 相位钩——本轮主战仪器与残留归因台账载体）
+
+**遗留池（收口陈词）**
+- 观察项（非阻塞）：鲨/鳄+人类+文明混合世界的跨路径亚格漂移（v0.98 预存陈疾的未显形面——官方门世界不含此配置；归因仪器 diag-beach-parity.mjs 已入库，线索指向弓手 job 移动 ×2 步长与偏转角的桥/路×水域寻路内核面）
+- 部署事项（用户手动）：Sealos oracle-server 镜像重建（README 步骤）；真浏览器 × 真实云厂商 VLM 验收（本轮以 agent-browser 实弹 + VLM 8.5/10 代证）
+- 渲染线（非模拟主线，v0.97 美术工程台账）：中间密度档降采样摩尔纹；drawItem 地面物品 MINI 档覆盖层
+- 低频系统迁移评估定论： predatorHuntTick（摊销 0.014ms/tick）/tempTick（0.0014）/oceanTick（0.001）等摊销均 <0.02ms/tick——内核化迁移成本/风险远超收益，永久留 TS（引擎级通道跨路径同构，parity 由构造成立）
+
+
 ## 2026-12-04 #105（Rust 终极迁移·架构收口轮）：P2 全量落地——KB 击退/收尸死亡门内核化 + ACT 事件流正式化 + V3 版本化二进制存档 + CI 三门，升位 v1.8.0
 
 **用户指令**：剩余和 P2，高质高量，务必 push 和同步部署 cloudflare。

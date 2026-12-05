@@ -306,6 +306,15 @@ pub const OFF_UKBCD: u32 = 184; // i32 × MAX_UNITS（击退冷却——JS u.kbC
 pub const OFF_KDEAD: u32 = 185; // u32 × 1（内核击杀待收尸计数——mark_dead 0→1 跳变时 +1；JS reap 消费后归零）
 pub const OFF_RIDX: u32 = 186; // u32 × MAX_UNITS（收尸换行重定向表：pack_end 恒等初始化，wb_redirect(from,to) 登记；
                                 // KB 网格候选是 pack 时 slot——JS 桶候选经对象 .slot 读新行，内核经本表读同一行）
+// v1.9.0 终极扫尾：水生搁浅通道内核化（wb_beach_tick）+ 桶懒重建快照
+pub const OFF_BEACHTX: u32 = 187; // f64 × MAX_UNITS（JS u.beachTx 真相——NaN=undefined；内核读写同列）
+pub const OFF_BEACHTY: u32 = 188; // f64 × MAX_UNITS（JS u.beachTy 真相——NaN=undefined）
+pub const OFF_BEACHTGT: u32 = 189; // i32 × MAX_UNITS（JS u.beachTargetId 真相——-1=undefined；粘性目标稳定 id）
+pub const OFF_BKLX: u32 = 190; // f64 × MAX_UNITS（桶懒重建 tick 起点位快照——纯 JS 读写，内核零逻辑；NaN=本 tick 新生行不入桶）
+pub const OFF_BKLY: u32 = 191; // f64 × MAX_UNITS（同上 y）
+pub const OFF_UIDMAP: u32 = 192; // u8 × MAX_UNITS × 16（beach 粘性目标 uid→slot 开放寻址表：8192 对 × (key u32 + value u32)——每次 wb_beach_tick 按需重建）
+pub const OFF_BPREY: u32 = 193; // u32 × 1（count）+ u32 × MAX_UNITS（beach 猎物清单 slot——定长段内缓冲，零动态分配）
+pub const OFF_BCAND: u32 = 194; // u32 × 1（count）+ f64 × MAX_UNITS（候选 d2）+ u32 × MAX_UNITS（候选 slot——稳定插入排序原地）
 pub const TRACEP_CAP: usize = 16384;
 static mut TRACEP_N: usize = 0;
 pub fn trace_push_post(slot: u32, x: f64, y: f64) {
@@ -352,7 +361,7 @@ pub fn trace_push_scan(slot: u32, enemy: i32, d: f64) {
     }
 }
 
-pub const N_REGIONS: usize = 187; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链；v1.7.0 +180-183 SoA 真相列；v1.8.0 +184-186 UKBCD/KDEAD/RIDX（末尾追加，旧偏移不变）
+pub const N_REGIONS: usize = 195; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链；v1.7.0 +180-183 SoA 真相列；v1.8.0 +184-186 UKBCD/KDEAD/RIDX；v1.9.0 +187-192 beach 三真相列+桶快照双列+UIDMAP（末尾追加，旧偏移不变）
 
 // —— v0.99 A3 物理内核段 ——
 pub const OFF_USEP: u32 = 152; // u8 × MAX_UNITS（可分离标志，hot）
@@ -747,6 +756,12 @@ pub fn is_enemy_slot(a: usize, b: usize) -> bool {
     if i32_at(OFF_UCIV, a) < 0 && i32_at(OFF_UCIV, b) < 0 {
         let ra = u32_at(OFF_URACE, a) as usize;
         let rb = u32_at(OFF_URACE, b) as usize;
+        // v1.9.0：位置依赖对不进 LUT——鲨/鳄对「陆行非飞行」的敌意取决于 b 是否落水
+        //（slot_in_water），首评位置会冻结缓存值（陈旧语义）；此类对绕行直评。
+        // 更早的位置无关分支（亡灵/巨龙等）即便命中也由 is_enemy_full 现算——结果恒同，仅少缓存。
+        if lut_pos_dep(ra, rb) {
+            return is_enemy_full(a, b);
+        }
         let key = ra * MAX_RACES + rb;
         match lut_get(key) {
             1 => false,
@@ -760,6 +775,20 @@ pub fn is_enemy_slot(a: usize, b: usize) -> bool {
     } else {
         is_enemy_full(a, b)
     }
+}
+
+/// 位置依赖对判定（与 TS isEnemyFast 的 enemyLutPosDep 成对——两侧读同一套种族表，判定恒同）
+#[inline(always)]
+pub fn lut_pos_dep(ra: usize, rb: usize) -> bool {
+    // 鲨：鱼群/水生/飞行位位置无关；其余陆行 → 落水与否决定敌意
+    if ra == R_SHARK && rb != R_FISH && !race_aquatic(rb) && !race_flying(rb) {
+        return true;
+    }
+    // 鳄：食草层（is_herbivore 位独立）位置无关；其余陆行非飞行 → 落水与否
+    if ra == R_CROCODILE && !race_aquatic(rb) && !race_flying(rb) && !is_herbivore(rb as u32) {
+        return true;
+    }
+    false
 }
 
 static mut LUT_OFF: usize = 0;
@@ -782,8 +811,9 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    12 // v1.8.0：UKBCD @184 + KDEAD @185 段尾追加（wb_kb_tick 击退内核化 + mark_dead 死亡门）；
-    //        ACT 事件流正式化（ACT_PROTO_VER=1 自描述 schema 表）；TBF byte1 bit16 虚拟船位
+    13 // v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192 段尾追加
+    //        （wb_beach_tick 水生搁浅通道内核化 + 桶懒重建 tick 起点位快照）；
+    //        is_enemy_slot 位置依赖对（鲨/鳄 × 陆行非飞行）改绕行 LUT 直评（陈旧缓存语义根除——TS isEnemyFast 成对）
 }
 
 // ---------------- v1.8.0 收尸死亡门：内核击杀计数 ----------------
@@ -1332,6 +1362,24 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     place!(OFF_KDEAD, 4);
     align8!();
     place!(OFF_RIDX, MAX_UNITS as usize * 4);
+    // v1.9.0：beach 通道三真相列 + 桶快照双列 + uid 映射表（尾追加——旧段偏移不变）
+    align8!();
+    place!(OFF_BEACHTX, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_BEACHTY, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_BEACHTGT, MAX_UNITS as usize * 4);
+    align8!();
+    place!(OFF_BKLX, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_BKLY, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_UIDMAP, MAX_UNITS as usize * 16); // 8192 对 × 8B（key u32 + value u32——开放寻址容量 2×NU，装载因子 ≤50%）
+    // v1.9.0：beach 猎物/候选定长缓冲（wasm 内核零动态分配铁律——Vec 增长会 memory.grow → JS 视图 detach）
+    align8!();
+    place!(OFF_BPREY, 4 + MAX_UNITS as usize * 4);
+    align8!();
+    place!(OFF_BCAND, 4 + MAX_UNITS as usize * 8 + MAX_UNITS as usize * 4);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1

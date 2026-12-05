@@ -32,11 +32,11 @@ import { WB, WBB, WP_WAR, WP_CIV, WP_FAM, WP_ITEM, WP_SCAL, WP_HOT, WP_META, WB_
 import { makeUnitShell, normalizeUnitShell, unitSnapshot, syncGrudgeOf } from './unit-shell';
 import { encodeUnitsBin, decodeUnitsBin, binRleEncode, binRleDecode } from './savebin'; // v1.8.0 P2.2：版本化二进制快照
 import {
-  snapLxly, UX as USTORE_X, UY as USTORE_Y, UDEAD as USTORE_DEAD, UHURT as USTORE_HURT,
+  snapLxly, snapBucketSrc, UX as USTORE_X, UY as USTORE_Y, UDEAD as USTORE_DEAD, UHURT as USTORE_HURT,
   ULX as USTORE_LX, ULY as USTORE_LY, UBOATR as USTORE_BOATR, URACE as USTORE_RACE,
-  UFLIP as USTORE_FLIP, UCIV as USTORE_CIV,
+  UFLIP as USTORE_FLIP, UCIV as USTORE_CIV, UBKLX as USTORE_BKLX, UBKLY as USTORE_BKLY,
   getDeadPending, resetDeadPending, recountDeadPending,
-} from '@/lib/wasm/unit-store'; // v1.7.0 SoA：列直读（桶重建/快照/四热循环/敌意谓词）；v1.8.0 死亡门计数
+} from '@/lib/wasm/unit-store'; // v1.7.0 SoA：列直读（桶重建/快照/四热循环/敌意谓词）；v1.8.0 死亡门计数；v1.9.0 桶快照源
 import { getCreation, parseCreationTool, addCreation, patchCreation, type SpeciesCreation } from './creations';
 import {
   onlineSnapshot, setOnline, setIntensity, setFrozen, rollback as onlineRollback, resetToOffline,
@@ -962,6 +962,7 @@ export class GameEngine {
     this.lastFireOutEventTick = -2400;
     this.lastRepairEventTick = -2400;
     this.techModCache.clear();
+    this.civPackEpoch++; this.famPackVer++; // v1.9.0：跨纪元戳（段记忆化全量重灌的保险丝）
     this.govCache.clear();
     this.lastGovEventTick.clear();
     // 进化 / 生态状态重置（亚种基线与历史曲线不跨世界）
@@ -1290,21 +1291,23 @@ export class GameEngine {
       milestones: 0,
     };
     this.families.set(f.id, f);
+    this.famPackVer++; // v1.9.0：新家族（WP_FAM 版本门漏斗）
     this.pruneFamilies();
     return f;
   }
 
   /** 家族 LRU：超 240 时清除已绝嗣且无战功的最老 20 家（名门史官只记两百家） */
   pruneFamilies() {
-    this.ensureBuckets(); // v1.3 懒重建：家族并扫是桶消费者
+    // v1.9.0：ensureBuckets 退役（函数体无桶消费——旧版重扫的残留；省一次无谓重建触发）
     if (this.families.size <= 240) return;
     const dead = [...this.families.values()].filter((f) => f.members <= 0 && f.kills < 10).sort((a, b) => a.id - b.id);
     for (let i = 0; i < 20 && i < dead.length; i++) this.families.delete(dead[i].id);
+    if (dead.length > 0) this.famPackVer++; // v1.9.0：修剪（WP_FAM 版本门漏斗）
   }
 
   /** 家族里程碑：峰值更新 + 人口达 12/24/40 时「枝繁叶茂」播报（一次性） */
   private familyMilestone(f: Family) {
-    if (f.members > f.peak) f.peak = f.members;
+    if (f.members > f.peak) { f.peak = f.members; this.famPackVer++; } // v1.9.0：里程碑（WP_FAM 版本门漏斗）
     const marks = [12, 24, 40];
     while (f.milestones < marks.length && f.members >= marks[f.milestones]) {
       const m = marks[f.milestones++];
@@ -1552,7 +1555,7 @@ export class GameEngine {
       u.fam = opts.fam;
       u.fgn = opts.fgn ?? 1;
       const f = this.families.get(opts.fam);
-      if (f) { f.members++; this.familyMilestone(f); }
+      if (f) { f.members++; this.familyMilestone(f); this.famPackVer++; } // v1.9.0：出生（WP_FAM 版本门漏斗）
     } else if (!def.undead && this.rng() < 0.06) {
       const f = this.newFamily(race, u);
       u.fam = f.id;
@@ -2447,6 +2450,7 @@ export class GameEngine {
         // 竣工缓存维护（幂等）
         if (this.wonderDone.get(b.civ) !== b.kind) {
           this.wonderDone.set(b.civ, b.kind);
+          this.civEcoVer++; // v1.9.0：奇观加成入口（popCapOf 派生输入）
         }
         continue;
       }
@@ -2465,6 +2469,7 @@ export class GameEngine {
         // —— 竣工：全文明加成激活 + 庆典 ——
         this.bHp.set(b.i, maxHp);
         this.wonderDone.set(b.civ, b.kind);
+        this.civEcoVer++; // v1.9.0：奇观竣工（popCapOf 派生输入）
         const def = BUILDING_DEFS[b.kind];
         if (civ?.alive) {
           this.addEvent('build', `「${civ.name}」的${def.name}落成——旷世奇观，万民同庆！${def.desc}`, { colorHex: civ.colorHex, x: b.x, y: b.y });
@@ -2476,7 +2481,7 @@ export class GameEngine {
     }
     // 亡国奇观的竣工缓存清理
     for (const [cid] of this.wonderDone) {
-      if (!this.civs[cid]?.alive) this.wonderDone.delete(cid);
+      if (!this.civs[cid]?.alive) { this.wonderDone.delete(cid); this.civEcoVer++; } // v1.9.0：奇观失效（popCapOf 派生输入）
     }
   }
 
@@ -2487,7 +2492,7 @@ export class GameEngine {
     for (const b of this.buildings) {
       if (!WONDERS_SET.has(b.kind)) continue;
       const maxHp = BUILDING_DEFS[b.kind].hp * this.techModsOf(b.civ).bhp;
-      if ((this.bHp.get(b.i) ?? 0) >= maxHp) this.wonderDone.set(b.civ, b.kind);
+      if ((this.bHp.get(b.i) ?? 0) >= maxHp) { this.wonderDone.set(b.civ, b.kind); this.civEcoVer++; } // v1.9.0：读档奇观补登记
     }
   }
 
@@ -3459,6 +3464,26 @@ export class GameEngine {
   }
 
   /** 王国人口容量：住宅 + 王都 + 农田（各类建筑 popCap 求和；住宅容量随房屋阶位提升：4→5→6→7） */
+  // ─── v1.9.0 段打包记忆化（pack2 civ 签名 / fam 版本门的变异漏斗） ───
+  /** 跨纪元戳：新世界/读档 +1（防同值巧合跳过——全量重灌的保险丝） */
+  civPackEpoch = 1;
+  /** 旨意状态版本（颁布/结算/清理 +1——activeDirective 的输入集变化） */
+  civDirVer = 0;
+  /** 生态账本版本（civBuildCounts/marketIdx 重建 + 奇观竣工缓存变化 +1——popCapOf 输入） */
+  civEcoVer = 0;
+  /** 家族账本版本（新建/修剪/出生/死亡/里程碑/复仇/读档 +1——WP_FAM 段版本门） */
+  famPackVer = 0;
+
+  /** civ 行打包签名（pack2 记忆化）：原始字段 + 派生输入指纹直入（techs/infEra/ideas 长度），
+   *  旨意/生态账本用版本计数器，跨纪元戳防同值巧合。行值未变 → 内核列即上拍真相（跳过重灌）。 */
+  civPackSig(c: number): string {
+    const cv = this.civs[c];
+    if (!cv) return 'x';
+    return `${cv.pop}|${cv.houses}|${cv.gold ?? 0}|${cv.capital}|${cv.alive ? 1 : 0}|${cv.gov ?? 0}`
+      + `|${(cv.techs ?? []).length}|${cv.infEra ?? 0}|${(cv.ideas ?? []).length}`
+      + `|${this.civDirVer}|${this.civEcoVer}|${this.civPackEpoch}`;
+  }
+
   popCapOf(civ: Civ): number {
     const bonus = this.houseTierOf(civ);
     const counts = this.civBuildCounts.get(civ.id);
@@ -3483,6 +3508,7 @@ export class GameEngine {
 
   /** 重建各文明建筑分类计数（civsTick 每 5 tick 调一次） */
   rebuildCivBuildCounts() {
+    this.civEcoVer++; // v1.9.0：popCap/marketIdx 派生输入变化（civ 签名记忆化漏斗）
     this.civBuildCounts.clear();
     this.marketIdx.clear();
     for (const b of this.buildings) {
@@ -3553,6 +3579,16 @@ export class GameEngine {
    *  （种族定义静态、dynRaces 只增不改 → 缓存永不过期）；桶扫描每 tick 数千次调用的大头 */
   private enemyLut = new Map<number, boolean>();
 
+  /** v1.9.0：位置依赖对判定（与 rust lut_pos_dep 成对——鲨/鳄对陆行非飞行单位的敌意取决于落水与否，
+   *  首评位置会冻结 LUT 缓存值 → 陈旧语义；此类对绕行直评。两侧读同一套种族表，判定恒同） */
+  private enemyLutPosDep(ar: number, br: number): boolean {
+    const db = RACES[br];
+    if (!db) return false;
+    if (ar === R.SHARK && br !== R.FISH && !db.aquatic && !db.flying) return true;
+    if (ar === R.CROCODILE && !db.aquatic && !db.flying && !this.isHerbivoreRace(br)) return true;
+    return false;
+  }
+
   /** isEnemy 快速通道（updateUnit 桶扫描专用）：野生 vs 野生命中 LUT，其余回退原判定 */
   isEnemyFast(a: Unit, b: Unit): boolean {
     // v1.7.0 SoA：civ/race 列直读（访问器税最大户——nearestFoe/物理/JS 扫描环共用谓词）
@@ -3562,6 +3598,8 @@ export class GameEngine {
     if (ac < 0 && bc < 0) {
       const ar = as !== undefined ? USTORE_RACE[as] : a.race;
       const br = bs !== undefined ? USTORE_RACE[bs] : b.race;
+      // v1.9.0：位置依赖对不进 LUT（落水与否决定敌意——缓存首评位置会冻结陈旧值）
+      if (!(typeof process !== 'undefined' && process.env?.PWB_LUT_LEGACY === '1') && this.enemyLutPosDep(ar, br)) return this.isEnemy(a, b);
       const key = ar * 65536 + br;
       const hit = this.enemyLut.get(key);
       if (hit !== undefined) return hit;
@@ -4047,6 +4085,7 @@ export class GameEngine {
   tick() {
     const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
     this.tickCount++;
+    this._kernelTick = false; // v1.9.0：tick 顶复位（防上拍残留——批未跑的 tick 不得享内核接管门控）
     // 渲染插值快照：记录本 tick 起始位置 → 渲染帧在 lx→x 间插值（WorldBox 式丝滑移动）
     // v1.7.0 SoA：列直拷单趟（ULX[i]=UX[i]——免 n×4 访问器调用）
     const tS = t0;
@@ -4908,6 +4947,28 @@ export class GameEngine {
     const st = this.bucketStampArr;
     for (let ci = 0; ci < buckets.length; ci++) buckets[ci].length = 0;
     st.fill(cur);
+    // 【v1.9.0 桶懒重建】批内核 tick：从 tick 起点位快照重建（BKLX/BKLY——与 JS 路径
+    //   主循环首单位时点的桶代际恒同；bail 接力/风暴尾/箭矢结算等任意消费者时点皆位等）。
+    //   新生行（NaN）不入桶——与「桶建后出生不入」的旧语义一致。moveRow 随行搬移快照 →
+    //   收尸换行后仍对位。
+    if (this._bucketSrcValid) {
+      const units = this.units;
+      const n = units.length;
+      const bw = this.bw;
+      const bh = this.bh;
+      const maxY = bh - 1;
+      const maxX = bw - 1;
+      const BKX = USTORE_BKLX; const BKY = USTORE_BKLY;
+      for (let i = 0; i < n; i++) {
+        const bx0 = BKX[i];
+        if (bx0 !== bx0) continue; // NaN = 本 tick 新生行（快照后出生）——不入桶
+        let cx = (bx0 / 4) | 0;
+        let cy = (BKY[i] / 4) | 0;
+        if (cx > maxX) cx = maxX; else if (cx < 0) cx = 0;
+        if (cy > maxY) cy = maxY; else if (cy < 0) cy = 0;
+        buckets[cy * bw + cx].push(units[i]);
+      }
+    } else {
     // v1.7.0 SoA：列直读单趟（UX/UY typed array —— 免逐单位属性链/访问器调用，~3-4× 提速；
     // 值与 calc_cell 逐位同源 —— 桶内容与内核 counting-sort 网格按构造一致）
     const units = this.units;
@@ -4924,6 +4985,7 @@ export class GameEngine {
       if (cy > maxY) cy = maxY; else if (cy < 0) cy = 0;
       buckets[cy * bw + cx].push(units[i]);
     }
+    }
     // WASM 空间内核镜像打包（Task 45-a：SoA 镜像 + counting-sort 网格；扫描环位精确替代）
     if (WB.active() && !WBB.batchReady) WB.pack(this); // 批内核就绪后由 pack2 全量接管（Stage 1 扫描镜像停更）
     this._bucketsFresh = true;
@@ -4933,8 +4995,12 @@ export class GameEngine {
    *
    * 语义：tick 起点置脏；首位消费者（updateUnit/effectsTick/物理/低频 tick）进门即重建 →
    * 消费时序与旧版逐字一致（重建发生在首个消费者之前，而非 tick 固定点），位等不破坏。
-   * 常态收益：和平无船无箭的世界（内核接管全部单位），桶重建完全跳过（实测 0.24-0.34ms/tick）。 */
+   * 常态收益：和平无船无箭的世界（内核接管全部单位），桶重建完全跳过（实测 0.24-0.34ms/tick）。
+   * v1.9.0：批内核 tick 从 tick 起点快照重建（BKLX/BKLY）——任意消费时点代际恒同；
+   *   v1.5 的批前强制对齐重建（根因十一）随之退役（快照源即同代际）。 */
   private _bucketsFresh = true;
+  /** v1.9.0：本 tick 是否有批内核快照源（tick 顶置位；JS 回退路径走现位重建） */
+  private _bucketSrcValid = false;
   ensureBuckets() {
     if (!this._bucketsFresh) this.rebuildBuckets();
   }
@@ -4970,7 +5036,9 @@ export class GameEngine {
   /** v1.8.0 A4：本 tick 击退已由内核完成（wb_kb_tick 第二相位——收尸后；JS 回退段据此跳过） */
   private _kbKernelDone = false;
   physicsTick() {
-    this.ensureBuckets(); // v1.3 懒重建：软分离/击退是桶消费者
+    // 【v1.9.0 桶懒重建】ensureBuckets 移入消费段门内（旧顶部无条件调用——内核双段
+    //   （wb_physics_tick + wb_kb_tick）接管时桶零消费者仍重排 0.2ms/tick 的冤枉税）；
+    //   JS 击退段经 nearestFoe 自带 ensureBuckets，无需前置
     const units = this.units;
     const n = units.length;
     const physDone = n >= 2 ? this._physKernelDone : false;
@@ -4980,6 +5048,7 @@ export class GameEngine {
     const bh = this.bh;
     // —— ① 软分离：同桶两两互推（桶 4×4 tile；每桶限 24 只防密集风暴） ——
     if (!physDone) {
+    this.ensureBuckets(); // v1.3 懒重建：软分离是桶消费者（v1.9.0：门内按需）
     for (let cy = 0; cy < bh; cy++) {
       for (let cx = 0; cx < bw; cx++) {
         const ci = cy * bw + cx;
@@ -5134,18 +5203,21 @@ export class GameEngine {
       }
       this._wbBatch = wbSaved;
     }
+    // —— v1.9.0 桶懒重建：船预通道后记快照（BKLX/BKLY）——与 v1.8.0 批前对齐重建（根因十一）
+    //    及 JS 路径「主循环首单位时点」代际恒同（船/商队已在预通道移动——快照必须在其后）；
+    //    首个桶消费者（bail 接力/箭矢/箭塔…）从快照重建，无消费者 tick 零成本。新生行 NaN 不入桶。
+    const bucketLegacy = typeof process !== 'undefined' && process.env?.PWB_BUCKET_LEGACY === '1';
+    this._bucketSrcValid = !bucketLegacy && WBB.batchReady;
+    if (this._bucketSrcValid) snapBucketSrc(this.units.length);
+    if (bucketLegacy) this.ensureBuckets(); // v1.8.0 语义（隔离实验用）
     // —— Stage 2：Rust 批内核接管（位精确；稀疏路径 bail → JS 接力 → 续批）——
     // 【性能修复 v74】guard 触发后不再永久放弃批内核 —— 冷却到期 retryDue 自动重试（指数退避），
     // 避免长会话（海军/商队风暴一次触发）永久跌回慢速 JS 路径（实测吞吐直接砍半）
     if (WBB.active() || WBB.retryDue(this.tickCount)) {
       const uT0 = performance.now();
-      // 【v1.5 parity 根因十一号修复】批路径桶对齐重建：js 路径的桶在主循环首单位 rebuild（tick 起点位），
-      //   批路径无 JS 主循环——懒重建的首消费者退化为批后 pass（击退 nearestFoe）→ 读到批后位桶
-      //   （js 读 tick 起位桶）→ 击退方向亚格位差被后续 draw 放大（官方门 t4 首裂根因）。
-      //   批前对齐重建：与 js 首单位同时点（预通道后、批前），两侧桶代际恒同。
-      //   代价：v1.3「和平 tick 免重建」优化在批路径回退（~0.14ms/tick）——正确性优先；
-      //   后续可将桶重建并入 pack2 单趟（worklog 台账）。
-      this.ensureBuckets();
+      // 【v1.9.0 桶懒重建】v1.5 的批前对齐重建退役（根因十一的修复由 BKLX/BKLY tick 起点
+      //   快照源接管：任意消费者时点重建的代际恒同——见 rebuildBuckets / ensureBuckets）；
+      //   无 bail 无箭矢的和平 tick 桶重建完全免路费。
       WBB.pack2(this); // 首次 pack 建立镜像并置 batchReady；失败则回退 JS
       const uT1 = performance.now();
       if (WBB.active() && WBB.batchReady) {
@@ -5491,7 +5563,7 @@ export class GameEngine {
       // 家族送葬：族人倒下（僵尸转化不触发此处 —— 血脉延续到亡者军团，家族成员数不减）
       if (u.fam != null) {
         const df = this.families.get(u.fam);
-        if (df) df.members--;
+        if (df) { df.members--; this.famPackVer++; } // v1.9.0：死亡（WP_FAM 版本门漏斗）
       }
       this.fx('skull', u.x, u.y, 46);
       // 深度打磨：商队遇袭 → 贸易中断 + 两国外交降温（劫掠后果链）
@@ -6133,8 +6205,10 @@ export class GameEngine {
                 const rf = this.families.get(u.fam);
                 if (rf) {
                   rf.kills++;
+                  this.famPackVer++; // v1.9.0：战功（WP_FAM 版本门漏斗）
                   if (u.kills === 10) {
                     rf.heroes++;
+                    this.famPackVer++; // v1.9.0：英雄（WP_FAM 版本门漏斗）
                     this.addEvent('lineage', `「${rf.name}」家族的 ${u.name} 阵斩十敌，成为家族英雄（先祖 ${rf.founder}）`, { x: u.x, y: u.y });
                   }
                 }
@@ -6868,7 +6942,7 @@ export class GameEngine {
   // ---------------- 建筑运转：防御/经济/神殿/兵营 ----------------
   /** 箭塔/城堡：每 10 tick 自动射击射程内敌人（守城力量，让攻城付出代价） */
   defenseTick() {
-    this.ensureBuckets(); // v1.3 懒重建：箭塔索敌是桶消费者
+    // v1.9.0 桶懒重建：ensureBuckets 移入箭塔/城堡索敌门内（顶部簿记段无桶消费）
     // —— 守土簿维护：兵临登记重建 + 破口名册过期清理 + 战位校验（每 10 tick；全瞬态不入档）——
     //    兵临判据与解围驰援同源：交战敌军团旗距王都 14 格内（团结御侮的同一份军情快报）
     this.civSiege.clear();
@@ -6904,6 +6978,7 @@ export class GameEngine {
     for (const b of this.buildings) {
       if (b.kind !== BUILD_KINDS.TOWER && b.kind !== BUILD_KINDS.CASTLE) continue;
       if (!this.civs[b.civ]?.alive) continue;
+      this.ensureBuckets(); // v1.9.0 桶懒重建：门内按需（首个箭塔/城堡索敌时——无塔 tick 免重建）
       const range = b.kind === BUILD_KINDS.CASTLE ? 5.5 : 4.5;
       const dmg = b.kind === BUILD_KINDS.CASTLE ? 12 : 7;
       // 空间分桶检索最近敌人
@@ -6988,11 +7063,12 @@ export class GameEngine {
 
   /** 神殿：每 120 tick 治疗光环（半径 4 内友军回复） */
   templeTick() {
-    this.ensureBuckets(); // v1.3 懒重建：神殿治疗波是桶消费者
+    // v1.9.0 桶懒重建：门内按需（无神殿 tick 免重建）
     for (const b of this.buildings) {
       if (b.kind !== BUILD_KINDS.TEMPLE) continue;
       const civ = this.civs[b.civ];
       if (!civ?.alive) continue;
+      this.ensureBuckets();
       const bx0 = Math.max(0, Math.floor((b.x - 4) / 4));
       const bx1 = Math.min(this.bw - 1, Math.floor((b.x + 4) / 4));
       const by0 = Math.max(0, Math.floor((b.y - 4) / 4));
@@ -7958,11 +8034,12 @@ export class GameEngine {
 
   /** 兵营：每 200 tick 把附近的平民训练为战士（战时优先扩军，和平期低概率维持常备） */
   barracksTick() {
-    this.ensureBuckets(); // v1.3 懒重建：兵营征兵是桶消费者
+    // v1.9.0 桶懒重建：门内按需（无兵营 tick 免重建）
     for (const b of this.buildings) {
       if (b.kind !== BUILD_KINDS.BARRACKS) continue;
       const civ = this.civs[b.civ];
       if (!civ?.alive) continue;
+      this.ensureBuckets();
       const atWar = this.civAtWar(b.civ);
       if (!atWar && this.rng() > 0.25) continue; // 和平期仅 25% 概率出兵员
       // 找 3.5 格内的本国平民 → 转职战士
@@ -11369,6 +11446,7 @@ export class GameEngine {
       text: this.describeDirective(civ, kind, p, target),
     };
     this.directives.push(d);
+    this.civDirVer++; // v1.9.0：旨意状态变化（activeDirective 输入集——civ 签名漏斗）
     this.applyDirectiveImpulse(d, civ);
     this.addEvent('decree', d.text, { colorHex: civ.colorHex });
     this.toast(`「${civ.name}」奉神谕：${meta.label}`, 'info');
@@ -11456,7 +11534,7 @@ export class GameEngine {
       const d = this.directives[i];
       if (d.status !== 'active') {
         // 已结算的旨意保留 200 tick 供 UI 展示后清理
-        if (d.endTick != null && this.tickCount - d.endTick > 200) this.directives.splice(i, 1);
+        if (d.endTick != null && this.tickCount - d.endTick > 200) { this.directives.splice(i, 1); this.civDirVer++; } // v1.9.0：旨意清理（civ 签名漏斗）
         continue;
       }
       const civ = this.civs[d.civ];
@@ -11546,6 +11624,7 @@ export class GameEngine {
   finishDirective(d: Directive, status: 'success' | 'failed', msg: string) {
     if (d.status !== 'active') return;
     d.status = status;
+    this.civDirVer++; // v1.9.0：旨意状态变化（civ 签名漏斗）
     d.endTick = this.tickCount;
     d.endText = msg;
     const civ = this.civs[d.civ];
@@ -13635,7 +13714,15 @@ export class GameEngine {
   }
 
   effectsTick() {
-    this.ensureBuckets(); // v1.3 懒重建：箭矢/炮弹结算是桶消费者
+    // 【v1.9.0 桶懒重建】门内按需：唯箭矢/子弹命中结算消费桶（L14282 起的 3×3 桶查）；
+    //   龙卷风/酸雨等场效果直扫 units 不经桶——无投射物的 tick 免重建（战况世界
+    //   常驻血雾/尘土特效，length>0 门槛仍会每拍重建；本门槛按种类精确放行）
+    if (this.effects.length > 0) {
+      for (let i = 0; i < this.effects.length; i++) {
+        const k = this.effects[i].kind;
+        if (k === 'arrow' || k === 'bullet') { this.ensureBuckets(); break; }
+      }
+    }
     for (let i = this.effects.length - 1; i >= 0; i--) {
       const e = this.effects[i];
       e.age++;
@@ -16824,8 +16911,10 @@ export class GameEngine {
    *  bit0 水生非滩栖 / bit1 水生含滩 / bit2 猎物链底层 / bit3 野生捕食者 —— 热循环免逐单位
    *  RACES 查表 + isHerbivoreRace 动态链徒步（水生/猎手世界的主扫成本）。 */
   private ufl(u: Unit): number {
+    // v1.9.0：缓存按 u.race 键控失效（种化原地改 race 后田值陈旧——内核侧种族表现算恒新鲜，
+    // 两侧成对修复：后裔生态位继承放行绝大多数场景，但 race 变化必重算保证恒同）
     let f = u._ufl;
-    if (f === undefined) {
+    if (f === undefined || u._uflRace !== u.race) {
       const def = RACES[u.race];
       f = 0;
       if (def) {
@@ -16835,11 +16924,15 @@ export class GameEngine {
         if (def.predator && !def.undead && !def.isCiv) f |= 8;
       }
       u._ufl = f;
+      u._uflRace = u.race;
     }
     return f;
   }
 
   private beachedAquaticTick() {
+    // v1.9.0：水生搁浅通道内核化（wb_beach_tick 位精确移植；rng 双向同步内建）。
+    // 内核不可用 → JS 参考实现（同时是跨路径 parity 的参照体）。
+    if (!(typeof process !== 'undefined' && process.env?.PWB_BEACH_JS === '1') && WBB.beachTick(this, this.units.length) >= 0) return;
     const retarget = this.tickCount % 20 === 0; // 目标采样每 20 tick 一次；断言逐 tick 廉价
     // 【v0.99 B1】①生态位缓存位快速过滤（旧版逐单位 RACES 查表 + 双属性读）
     // ②鲨群候选清单化：旧版每鲨全表扫描 ×9 邻域读；现一次构建共享（同集合同序——位等）
@@ -20016,6 +20109,7 @@ export class GameEngine {
   /** 读档：恢复世界状态并全量重绘。数据损坏时抛错（由调用方捕获后 toast 提示）
    *  兼容 v1（base64 平铺）与 v2（RLE 压缩）两种格式 */
   applySave(data: SaveData): void {
+    this.civPackEpoch++; // v1.9.0：跨纪元戳（读档全量重灌；famPackVer 在 civs 恢复段同步递增）
     const version = data.v;
     if (version !== 1 && version !== 2 && version !== 3) throw new Error(`不支持的存档版本: ${version}`);
     if (version !== 3 && (!Array.isArray(data.units) || !Array.isArray(data.civs) || !Array.isArray(data.buildings))) {
@@ -20276,6 +20370,7 @@ export class GameEngine {
     // 科技/政体缓存重建 + 研究中的科技校验（防旧档脏数据；v3：涌现科技同样合法）
     this.techModCache.clear();
     this.govCache.clear();
+    this.civPackEpoch++; this.famPackVer++; // v1.9.0：跨纪元戳（读档全量重灌——防同值巧合跳过）
     for (const c of this.civs) {
       if (c.research && !TECH_BY_KEY[c.research] && !this.emTechs.get(c.research)) { c.research = null; c.researchP = 0; }
       this.techModsOf(c.id); // v3：含涌现科技效果的完整重建
@@ -20384,6 +20479,7 @@ export class GameEngine {
       const [id, name, race, founded, founder, members, heroes, kills, peak, milestones] = row;
       this.families.set(id | 0, { id: id | 0, name: String(name), race: race | 0, founded: Number(founded) || 0, founder: String(founder), members: members | 0, heroes: heroes | 0, kills: kills | 0, peak: peak | 0, milestones: milestones | 0 });
     }
+    this.famPackVer++; // v1.9.0：读档家族恢复（WP_FAM 版本门漏斗）
     this.familySeq = Math.max(1, v3s.familySeq ?? 1, ...[...this.families.keys()].map((id) => id + 1));
     this.panicPeak = 0;
     this.panicEvents = 0;
