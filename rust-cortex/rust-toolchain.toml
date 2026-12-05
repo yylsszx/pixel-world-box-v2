@@ -1,0 +1,5 @@
+# 与 rust-core 同版钉版（可复现构建门的前提——CI 与本地构建产物 md5 一致）
+[toolchain]
+channel = "1.100.1"
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

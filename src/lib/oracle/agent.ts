@@ -17,6 +17,7 @@ import { AGENT_TOOLS, type ToolArgDef } from './tools';
 import { getEngine } from '@/store/gameStore';
 import { callLocalModel } from './local-provider';
 import { routeCallModel } from './direct-client';
+import { DANGEROUS_TOOLS, checkGrounding, groundingWarning, repairInstruction, sanitizeAnswer, wantsReadOnly, withWorldDigest } from './guard';
 
 /** 单条消息里携带的工具事件（面板气泡渲染用） */
 export interface OracleToolEvent {
@@ -36,6 +37,8 @@ export interface AgentTurnCallbacks {
   onToolResult?: (call: AgentToolCall, r: AgentToolResult) => void;
   /** 中止信号 */
   signal?: AbortSignal;
+  /** 破坏性工具执行前的用户确认（缺省 = 视为同意，保持「先执行后汇报」） */
+  confirmTool?: (name: string, args: Record<string, unknown>) => Promise<boolean>
 }
 
 export interface AgentTurnResult {
@@ -223,7 +226,9 @@ export function extractToolCalls(content: string): ToolParseOutcome {
 
 /** 剥离工具协议块后的干净文本（最终回答兜底清洗：围栏工具块 + 裸 tool_calls/tool_call 对象 + 裸单对象调用） */
 export function stripToolBlocks(content: string): string {
-  let out = content.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{[\s\S]*?"tool_calls"[\s\S]*?\}\s*```/g, '');
+  // v3 守卫：模型自己想象的工具回执块（文本协议泄漏）同样剥离
+  const noEcho = content.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{[\s\S]*?"tool_results"[\s\S]*?\}\s*```/g, '');
+  let out = noEcho.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{[\s\S]*?"tool_calls"[\s\S]*?\}\s*```/g, '');
   out = out.replace(/```[A-Za-z0-9#+._-]*[^\S\n]*\r?\n?\s*\{[\s\S]*?"tool_call"[\s\S]*?\}\s*```/g, '');
   for (;;) {
     const idx = out.indexOf('{"tool_calls"');
@@ -365,7 +370,7 @@ export function suggestTools(name: string): string[] {
 // ============ 四 · 写操作台账与幻觉检测 ============
 
 /** 写操作工具清单（回执台账用；与 prompt 的写操作铁律同源；v5 补图鉴四写） */
-const WRITE_TOOLS = new Set([
+export const WRITE_TOOLS = new Set([
   'terrain_paint', 'era_control', 'spawn_creatures', 'spawn_species', 'hybridize_species', 'set_unit_attr', 'teleport_unit', 'kill_units',
   'heal_area', 'gene_control', 'spawn_item', 'cast_fx', 'civ_control', 'issue_directive',
   'diplomacy_control', 'world_war_control', 'divine_power', 'clear_area', 'announce',
@@ -473,6 +478,8 @@ export async function runOracleAgentTurn(
   const lastUserMsg = [...history].reverse().find((m) => m.role === 'user')?.content ?? '';
   // v5 写意图正则大扩容：旧表漏了「放/来/给/弄/做/整/下/扔/丢/爆/炸/轰/劈/烧/淹/冻/唤/召/起/发/埋/种/布/撒/泼/掳」等高频动词
   // ——「放核弹」「来一场瘟疫」「给我造个武器」此前全部漏判 → 守卫不触发 → 「夸了一顿就没反应」的直接根因
+  // v3 守卫：用户显式声明「只查询 / 不要改动」→ 本轮写工具一律拦截
+  const readOnlyTurn = wantsReadOnly(lastUserMsg);
   const userAsksWrite =
     /(创建|新建|建立|改|修改|改写|更新|删除|移除|废除|撤销|重命名|改名|更名|宣战|议和|停战|结盟|退盟|合并|统一|生成|创造|召唤|唤来|传送|降下|施放|降落|落下|丢下|扔下|投掷|发射|发起|开启|打开|关闭|暂停|加速|减速|保存|存档|读档|设置|设为|加|减|写|书写|颁布|发令|下令|命令|让|使|令|赐|赏赐|处决|杀|灭|清空|点燃|引燃|烧掉|铸|造|做出|弄出|来一|来个|来场|给我|放上|放置|放个|放颗|放枚|投放|扔个|扔颗|丢个|爆|炸|轰炸|核平|轰击|轰|劈|雷击|淹没|冲毁|冻住|冰封|干旱|瘟疫|感染|变异|辐射|部署|布置|安排|种植|播撒|树立|封|解封|启动|停用|启用|禁用|觉醒|唤醒|编辑|再编辑|调整|调节|微调|强化|弱化|赐予|灌输|注入|赋予|附加)/.test(
       lastUserMsg,
@@ -484,6 +491,13 @@ export async function runOracleAgentTurn(
 
   // 工作副本：系统提示 + 历史
   const messages: AgentChatMessage[] = [...history];
+  // v3 守卫：本轮世界实况注入系统提示（事实锚——模型不查工具也拿得到真实列国 / 战火数据）
+  if (messages[0]?.role === 'assistant') {
+    messages[0] = { ...messages[0], content: withWorldDigest(messages[0].content, getEngine()) };
+  }
+  // v3 守卫：落地校验的事实来源（本轮全部成功回执）
+  const factResults: AgentToolResult[] = [];
+  let groundingRetried = 0;
   // v4 守卫状态：同签名连续失败计数（防死循环重试同一坏参数）+ 无进展轮数（防无限扩展任务）
   const failStreak = new Map<string, number>();
   let lastProgressTurn = 0;
@@ -536,7 +550,7 @@ export async function runOracleAgentTurn(
         continue;
       }
       // —— 最终回答 ——
-      const finalContent = stripLedgerEcho(stripToolBlocks(content));
+      const finalContent = sanitizeAnswer(content, stripLedgerEcho(stripToolBlocks(content)));
       // v5 兜底：用户要求写 + 全程零工具 + 两次纠错后仍是空谈 → 不返回模型空谈，返回系统级未执行声明
       if (userAsksWrite && toolEvents.length === 0 && answerClaimsDone(finalContent)) {
         return {
@@ -553,7 +567,23 @@ export async function runOracleAgentTurn(
           : allWritesFailed && answerClaimsDone(finalContent)
             ? '\n\n> ⚠ 造物主请注意：本轮全部写操作均告失败，上述「已完成」的表述与工具回执不符——请让神谕重试或换一种方式下达指令。'
             : '';
-      return { content: finalContent + warnSuffix, toolEvents, turns: turn, reasoning: model.reasoning };
+      // v3 守卫：落地校验——回答里的国名 / 大数字必须对得上本轮工具回执；不符则带着回执重答一次
+      let finalText = finalContent + warnSuffix;
+      const verdict = checkGrounding(finalText, factResults);
+      if (!verdict.ok && groundingRetried < 1 && !cb.signal?.aborted) {
+        groundingRetried++;
+        messages.push({ role: 'assistant', content: finalContent });
+        messages.push({ role: 'user', content: repairInstruction(verdict.suspects, factResults) });
+        const fix = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
+        if (fix.content) {
+          const fixed = sanitizeAnswer(fix.content, stripLedgerEcho(stripToolBlocks(fix.content)));
+          const again = checkGrounding(fixed, factResults);
+          finalText = again.ok ? fixed : fixed + groundingWarning(again.suspects);
+        }
+      } else if (!verdict.ok) {
+        finalText += groundingWarning(verdict.suspects);
+      }
+      return { content: finalText, toolEvents, turns: turn, reasoning: model.reasoning };
     }
 
     // —— 本地执行工具（活引擎 + 参数修复层） ——
@@ -574,8 +604,12 @@ export async function runOracleAgentTurn(
         };
       } else if (!eng) {
         r = { id: raw.id, ok: false, data: null, error: '世界引擎尚未就绪（先进入一个世界再召唤神谕）' };
-      } else {
-        r = executeOracleTool(eng, raw.name, args);
+      } else if (readOnlyTurn && WRITE_TOOLS.has(raw.name)) {
+          r = { id: raw.id, ok: false, data: null, error: `【只读守卫】用户本轮要求只查询、不改动世界——写工具「${raw.name}」已被拦截。请只用查询类工具回答。` };
+        } else if (DANGEROUS_TOOLS.has(raw.name) && cb.confirmTool && !(await cb.confirmTool(raw.name, args))) {
+          r = { id: raw.id, ok: false, data: null, error: `【用户拒绝】破坏性操作「${raw.name}」未获造物主确认，已取消。` };
+        } else {
+          r = executeOracleTool(eng, raw.name, args);
         if (!r.ok && r.error) {
           // 失败附收到的参数——模型可据此自我纠错
           const argsBrief = JSON.stringify(args).slice(0, 150);
@@ -584,6 +618,7 @@ export async function runOracleAgentTurn(
       }
       const withIdRes = { ...r, id: raw.id };
       results.push(withIdRes);
+      if (r.ok) factResults.push(withIdRes);
       toolEvents.push({ name: raw.name, args, ok: r.ok, summary: summarizeResult(withIdRes) });
       if (WRITE_TOOLS.has(raw.name)) {
         if (r.ok) writeLedger.push(ledgerLine(raw.name, withIdRes));

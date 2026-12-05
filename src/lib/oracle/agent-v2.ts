@@ -14,6 +14,9 @@
 import type { AgentChatMessage, OracleProviderConfig } from './types';
 import type { AgentTurnResult, AgentTurnCallbacks, OracleToolEvent } from './agent';
 import { AGENT_TOOLS, renderToolCatalog, type ToolArgDef, type ToolDef } from './tools';
+import { WRITE_TOOLS } from './agent';
+import { DANGEROUS_TOOLS, checkGrounding, groundingWarning, sanitizeAnswer, wantsReadOnly, withWorldDigest } from './guard';
+import { stripToolBlocks } from './agent';
 import { buildSystemPrompt } from './prompt';
 import { executeOracleTool } from './bridge';
 import { getEngine } from '@/store/gameStore';
@@ -62,6 +65,8 @@ export interface ToolSetHooks {
   onResult?: (call: { id: string; name: string; args: Record<string, unknown> }, ok: boolean, summary: string) => void;
   /** 工具事件流（AgentTurnResult.toolEvents 同形状） */
   onEvent?: (ev: OracleToolEvent) => void;
+  /** 成功回执的完整数据（落地校验的事实来源） */
+  onFact?: (data: unknown) => void;
 }
 
 /** 结果摘要（面板工具卡同款；与 v9 summarizeResult 对齐） */
@@ -76,7 +81,13 @@ function briefOf(ok: boolean, data: unknown, error?: string): string {
  *   受理上报 → executeOracleTool（活引擎零延迟）→ 事件上报 → 失败 throw（SDK 转成
  *   tool-error 回传模型自纠——v9 的「失败附参数回传」由协议层原生保证）。
  */
-export function buildOracleToolSet(hooks: ToolSetHooks = {}): Record<string, unknown> {
+/** 权柄约束（v3 守卫）：只读轮拦截写工具；破坏性工具执行前取得用户确认 */
+export interface ToolSetGuards {
+  readOnly?: boolean;
+  confirm?: (name: string, args: Record<string, unknown>) => Promise<boolean>;
+}
+
+export function buildOracleToolSet(hooks: ToolSetHooks = {}, guards: ToolSetGuards = {}): Record<string, unknown> {
   const set: Record<string, unknown> = {};
   for (const def of AGENT_TOOLS) {
     const inputSchema = toolDefToJsonSchema(def);
@@ -95,6 +106,12 @@ export function buildOracleToolSet(hooks: ToolSetHooks = {}): Record<string, unk
         let data: unknown = null;
         let error: string | undefined;
         try {
+          if (guards.readOnly && WRITE_TOOLS.has(def.name)) {
+            throw new Error(`【只读守卫】用户本轮要求只查询、不改动世界——写工具「${def.name}」已被拦截。请只用查询类工具回答。`);
+          }
+          if (DANGEROUS_TOOLS.has(def.name) && guards.confirm && !(await guards.confirm(def.name, call.args))) {
+            throw new Error(`【用户拒绝】破坏性操作「${def.name}」未获造物主确认，已取消。`);
+          }
           const eng = getEngine();
           const r = executeOracleTool(eng, def.name, call.args);
           ok = r.ok;
@@ -107,6 +124,7 @@ export function buildOracleToolSet(hooks: ToolSetHooks = {}): Record<string, unk
           error = e instanceof Error ? e.message : String(e);
           summary = briefOf(false, null, error);
         }
+        if (ok) hooks.onFact?.(data);
         hooks.onEvent?.({ name: def.name, args: call.args, ok, summary });
         hooks.onResult?.(call, ok, summary);
         if (!ok) throw new Error(error || '工具执行失败');
@@ -276,6 +294,7 @@ export async function runOracleAgentTurnV2(
 
   // —— 工具集（事件钩子直连面板回调；受理先于结果，UI 挂起芯片不会错序） ——
   const toolEvents: OracleToolEvent[] = [];
+  const factResults: Array<{ ok: boolean; data: unknown }> = [];
   const tools: Record<string, unknown> = {};
   const rawSet = buildOracleToolSet({
     onCall: (call) => cb.onToolCalls?.([{ id: call.id, name: call.name, args: call.args }]),
@@ -286,6 +305,10 @@ export async function runOracleAgentTurnV2(
       );
     },
     onEvent: (ev) => toolEvents.push(ev),
+    onFact: (data) => factResults.push({ ok: true, data }),
+  }, {
+    readOnly: wantsReadOnly([...history].reverse().find((m) => m.role === 'user')?.content ?? ''),
+    confirm: cb.confirmTool,
   });
   // jsonSchema() 包装：ToolDef 目录 → SDK Schema（与 FlexibleSchema 契约对齐）
   for (const [name, t] of Object.entries(rawSet)) {
@@ -310,7 +333,8 @@ export async function runOracleAgentTurnV2(
   try {
     const result = ai.streamText({
       model: model as Parameters<typeof ai.streamText>[0]['model'],
-      system: buildSystemPrompt(renderToolCatalog(), { nativeTools: true }),
+      // v3 守卫：本轮世界实况注入系统提示（事实锚）
+      system: withWorldDigest(buildSystemPrompt(renderToolCatalog(), { nativeTools: true }), getEngine()),
       messages: toModelMessages(history),
       tools: tools as Parameters<typeof ai.streamText>[0]['tools'],
       toolChoice: 'auto' as Parameters<typeof ai.streamText>[0]['toolChoice'],
@@ -367,6 +391,12 @@ export async function runOracleAgentTurnV2(
     }
     if (stoppedByCondition && content) {
       content += '\n\n> ⚠ 工具循环已达 40 步安全上限，以上为当前进度的总结——可继续下达指令接续。';
+    }
+    // v3 守卫：清洗协议泄漏 + 落地校验（回答里的国名 / 大数字须对得上本轮工具回执）
+    if (content) {
+      content = sanitizeAnswer(content, stripToolBlocks(content));
+      const verdict = checkGrounding(content, factResults);
+      if (!verdict.ok) content += groundingWarning(verdict.suspects);
     }
     if (!content && streamError) {
       return { content: '', toolEvents, turns, error: streamError, reasoning, engine: 'v2', route: route.kind };

@@ -1,0 +1,139 @@
+// ============ 文明皮层 · Rust/WASM 内核接线（Cortex Kernel） ============
+// rust-cortex/ → public/wasm/wbcore_cx.wasm 的 TS 侧薄封装：
+//   · forward(weights[], xs)：批量前向（每文明一份权重 + 一份输入，回 15 维策略输出）
+//   · mutate(src, sig, scale, rng)：高斯变异（逐参数步长）+ 噪声回执
+//   · adapt(sig, noise)：收编后的逐参数步长自适应
+// 不可用（加载失败 / 结构指纹不符 / Node 未注入）时返回 null——宿主自动走 nn.ts 的 JS 回退，
+// 功能不丢，只是热循环留在 JS。同一 URL 只实例化一次（Worker 与主线程各自持有自己的实例）。
+import { CX_ARCH_VERSION, CX_IN, CX_OUT, CX_PARAMS, CX_SV_MAX, CX_SV_MIN, CX_SV_TAU, type Rng } from './nn';
+
+/** 内核 URL：与游戏引擎 wasm 同目录（basePath 由调用方拼好） */
+export const CX_KERNEL_FILE = 'wasm/wbcore_cx.wasm';
+
+export interface CxKernel {
+  /** 批量前向：weights[k] × xs[k*IN..] → y[k*OUT..] */
+  forward(weights: Float32Array[], xs: Float32Array): Float32Array;
+  /** 变异：返回新权重与各坐标标准噪声（src 不动） */
+  mutate(src: Float32Array, sig: Float32Array, scale: number, rng: Rng): { w: Float32Array; noise: Float32Array };
+  /** 收编后逐参数步长自适应（就地改写 sig） */
+  adapt(sig: Float32Array, noise: Float32Array): void;
+  valid(w: Float32Array): boolean;
+}
+
+interface RawExports {
+  cx_abi(): number;
+  cx_in(): number;
+  cx_out(): number;
+  cx_params(): number;
+  cx_maxn(): number;
+  cx_bufw(): number;
+  cx_bufx(): number;
+  cx_bufy(): number;
+  cx_bufs(): number;
+  cx_bufn(): number;
+  cx_forward(n: number): number;
+  cx_valid(slot: number): number;
+  cx_mutate(slot: number, scale: number, rng: bigint): bigint;
+  cx_adapt(tau: number, lo: number, hi: number): void;
+  memory: WebAssembly.Memory;
+}
+
+let cached: Promise<CxKernel | null> | null = null;
+
+/** 从已编译模块实例化（结构指纹校验失败 → null） */
+export function kernelFromModule(mod: WebAssembly.Module): CxKernel | null {
+  let ex: RawExports;
+  try {
+    const inst = new WebAssembly.Instance(mod, {}) as unknown as { exports: RawExports };
+    ex = inst.exports;
+  } catch {
+    return null;
+  }
+  if (ex.cx_in() !== CX_IN || ex.cx_out() !== CX_OUT || ex.cx_params() !== CX_PARAMS) return null;
+  if ((ex.cx_abi() >>> 16) !== CX_ARCH_VERSION) return null;
+  const maxN = ex.cx_maxn();
+  // 内核缓冲区在首次调用时才分配（会增长 wasm 内存）——先触发全部分配，再取稳定指针
+  ex.cx_bufw();
+  ex.cx_bufx();
+  ex.cx_bufy();
+  ex.cx_bufs();
+  ex.cx_bufn();
+  let w = new Float32Array(ex.memory.buffer, ex.cx_bufw(), (maxN + 1) * CX_PARAMS);
+  let x = new Float32Array(ex.memory.buffer, ex.cx_bufx(), maxN * CX_IN);
+  let y = new Float32Array(ex.memory.buffer, ex.cx_bufy(), maxN * CX_OUT);
+  let s = new Float32Array(ex.memory.buffer, ex.cx_bufs(), CX_PARAMS);
+  let n = new Float32Array(ex.memory.buffer, ex.cx_bufn(), CX_PARAMS);
+  const views = (): void => {
+    // 内存增长后旧视图失效——按需重建
+    if (w.buffer !== ex.memory.buffer) {
+      w = new Float32Array(ex.memory.buffer, ex.cx_bufw(), (maxN + 1) * CX_PARAMS);
+      x = new Float32Array(ex.memory.buffer, ex.cx_bufx(), maxN * CX_IN);
+      y = new Float32Array(ex.memory.buffer, ex.cx_bufy(), maxN * CX_OUT);
+      s = new Float32Array(ex.memory.buffer, ex.cx_bufs(), CX_PARAMS);
+      n = new Float32Array(ex.memory.buffer, ex.cx_bufn(), CX_PARAMS);
+    }
+  };
+  return {
+    forward(weights, xs) {
+      views();
+      const cnt = Math.min(weights.length, maxN);
+      for (let k = 0; k < cnt; k++) {
+        const wk = weights[k];
+        if (wk.length !== CX_PARAMS) throw new Error(`[cortex] 权重长度 ${wk.length} ≠ ${CX_PARAMS}`);
+        w.set(wk, k * CX_PARAMS);
+      }
+      x.set(xs.subarray(0, cnt * CX_IN));
+      ex.cx_forward(cnt);
+      return y.slice(0, cnt * CX_OUT);
+    },
+    mutate(src, sig, scale, rng) {
+      views();
+      // 暂存槽 → 第 0 槽作源；结果落在 MAXN 槽
+      w.set(src, 0);
+      s.set(sig);
+      // 两个 f64 → 64 位状态（避免字面量语法：工程 tsconfig 目标低于 ES2020）
+      const hi = BigInt(Math.floor(rng() * 4294967296));
+      const lo = BigInt(Math.floor(rng() * 4294967296));
+      const rngState = hi * BigInt(4294967296) + lo;
+      ex.cx_mutate(0, scale, rngState);
+      return { w: w.slice(maxN * CX_PARAMS, (maxN + 1) * CX_PARAMS), noise: n.slice() };
+    },
+    adapt(sig, noise) {
+      views();
+      s.set(sig);
+      n.set(noise);
+      ex.cx_adapt(CX_SV_TAU, CX_SV_MIN, CX_SV_MAX);
+      sig.set(s);
+    },
+    valid(wk) {
+      views();
+      w.set(wk, 0);
+      return ex.cx_valid(0) === 1;
+    },
+  };
+}
+
+/**
+ * 加载内核（同一 URL 只加载一次）。wasmUrl 为完整路径；fetch 不可用或加载失败 → null。
+ */
+export function loadCxKernel(wasmUrl: string): Promise<CxKernel | null> {
+  if (!cached) {
+    cached = (async () => {
+      try {
+        if (typeof fetch !== 'function') return null;
+        const res = await fetch(wasmUrl);
+        if (!res.ok) return null;
+        const buf = await res.arrayBuffer();
+        const mod = await WebAssembly.compile(buf);
+        return kernelFromModule(mod);
+      } catch {
+        return null;
+      }
+    })();
+    // 失败不缓存：下次心跳可重试
+    void cached.then((k) => {
+      if (!k) cached = null;
+    });
+  }
+  return cached;
+}

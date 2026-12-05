@@ -1,7 +1,17 @@
-// ============ 文明皮层 · 超级决策神经网络核心（Cortex NN v2） ============
-// 「每文明一颗心」：v2 深残差网络——32 态 → 64 → 64（残差跳连）→ 15 策略，
-// 7247 参数 Float32Array 单段布局，前向 ~14k FLOPs（JS typed-array 实测 <2µs/次），
-// 依赖为零、可在 Worker 与 Node（测试）双端运行。
+// ============ 文明皮层 · 超级决策神经网络核心（Cortex NN v3） ============
+// 「每文明一颗心」：v3 记忆残差网络——46 态 → 64 → 64（残差跳连）→ 15 策略，
+// 8143 参数 Float32Array 单段布局。前向与变异的热循环在 Rust/WASM 内核
+// （rust-cortex/ → public/wasm/wbcore_cx.wasm，接线见 cx-kernel.ts）；本文件是
+//   · 数学定义的单一真相源（结构常量 / 解码 / 初始化 / JS 回退前向与变异）
+//   · WASM 不可用时的内联回退——同一数学式的 JS 实现（Worker / 主线程 / Node 通用）
+//
+// v3 相对 v2（32→64→64→15，7247 参数）的升级：
+//   · 记忆输入：32 维国情 + 6 维上次人格 + 8 维上次谕令 one-hot = 46 维——决策有了时间
+//     连续性（能表达「坚持」与「改弦更张」，而不只是对当前国情的无记忆反射）
+//   · 逐参数自适应步长：每个权重有自己的 σ（输出层初值小于隐层——出生人格不再被
+//     输出层噪声一代冲散）；收编后按各坐标的噪声幅度整形步长（Rust cx_adapt）
+//   · Rust 内核：批量前向 + 变异 + 步长自适应全部下沉 WASM（cx-kernel.ts）
+// v2 的既有能力（残差跳连 / 精英记忆 / 八类谕令）全部保留。
 //
 // v2 相对 v1（24→48→32→13）的升级（用户指令「超级决策网络」）：
 //   · 特征 24 → 32 维：新增海军/空军实力、敌国邻近度、盟友数、通商伙伴、军备等级、
@@ -19,7 +29,9 @@
 // 权重在此基础上靠变异探索超越——而不是从零随机人格开局。
 import type { CivBrain } from '../types';
 
-export const CX_IN = 32;
+/** 国情特征维数（features.ts 写入 x[0..31]；x[32..45] 是决策记忆，见 cxWriteContext） */
+export const CX_FEATS = 32;
+export const CX_IN = 46;
 export const CX_H1 = 64;
 export const CX_H2 = 64;
 export const CX_OUT = 15;
@@ -33,7 +45,7 @@ export const CX_O_B3 = CX_O_W3 + CX_H2 * CX_OUT;
 /** 参数总量（含全部偏置） */
 export const CX_PARAMS = CX_O_B3 + CX_OUT;
 /** 架构指纹（存档校验：结构变更则丢弃旧权重） */
-export const CX_ARCH_VERSION = 2;
+export const CX_ARCH_VERSION = 3;
 
 /** 谕令白名单（与 engine GameEngine.CIV_DIRECTIVES 键全序一致；索引 = 网络输出 6..13） */
 export const CX_DIRECTIVES = [
@@ -189,11 +201,60 @@ export function cxInit(rng: Rng, instinct: ArrayLike<number>): Float32Array {
   return w;
 }
 
-/** 高斯变异（返回新数组；src 不动）—— (1+1)-ES 的变异算子 */
-export function cxMutate(src: Float32Array, sigma: number, rng: Rng): Float32Array {
+/**
+ * 写入决策记忆（x[32..45]）：上次人格六维（0.05..0.95 → −1..1）+ 上次谕令 one-hot。
+ * 首次决策（无记忆）全写 0。
+ */
+export function cxWriteContext(
+  x: Float32Array,
+  off: number,
+  prevPersona: ArrayLike<number> | undefined,
+  prevDirective: number | undefined,
+): void {
+  const o = off + CX_FEATS;
+  for (let j = 0; j < 6; j++) x[o + j] = prevPersona ? (prevPersona[j] - 0.5) * 2 : 0;
+  for (let j = 0; j < CX_NDIR; j++) x[o + 6 + j] = 0;
+  if (prevDirective !== undefined && prevDirective >= 0 && prevDirective < CX_NDIR) x[o + 6 + prevDirective] = 1;
+}
+
+/**
+ * 初始逐参数步长向量（v3）：隐层 0.08；输出层权重 0.03、输出偏置 0.06——
+ * 输出层权重初值仅 ~0.008，与其同量级的步长才不会在一代之内把本能人格冲成噪声。
+ */
+export function cxSigmaInit(): Float32Array {
+  const s = new Float32Array(CX_PARAMS).fill(0.08);
+  s.fill(0.03, CX_O_W3, CX_O_B3);
+  s.fill(0.06, CX_O_B3, CX_PARAMS);
+  return s;
+}
+
+/** 逐参数步长向量的绝对钳制域 */
+export const CX_SV_MIN = 0.002;
+export const CX_SV_MAX = 0.5;
+/** 收编后逐参数自适应的学习率（τ；每代最多改动约 ±e^τ） */
+export const CX_SV_TAU = 0.08;
+
+/**
+ * 高斯变异（返回新数组；src 不动）—— (1+1)-ES 的变异算子。
+ * sig 为逐参数步长向量；scale 为全局倍率（全局 σ / σ0 × 用户倍率）。
+ * 同时把各坐标的标准噪声 ξ 写入 noise（收编后 cxAdaptSigma 用）。
+ */
+export function cxMutate(src: Float32Array, sig: Float32Array, scale: number, rng: Rng, noise: Float32Array): Float32Array {
   const w = new Float32Array(CX_PARAMS);
-  for (let i = 0; i < CX_PARAMS; i++) w[i] = src[i] + gauss(rng, sigma);
+  for (let i = 0; i < CX_PARAMS; i++) {
+    const xi = gauss(rng);
+    noise[i] = xi;
+    w[i] = src[i] + xi * sig[i] * scale;
+  }
   return w;
+}
+
+/** 收编后逐参数步长自适应：σ[i] *= exp(τ × (ξ[i]² − 1))，钳制到 [CX_SV_MIN, CX_SV_MAX] */
+export function cxAdaptSigma(sig: Float32Array, noise: Float32Array, tau: number): void {
+  for (let i = 0; i < CX_PARAMS; i++) {
+    const f = Math.exp(tau * (noise[i] * noise[i] - 1));
+    sig[i] = Math.min(CX_SV_MAX, Math.max(CX_SV_MIN, sig[i] * f));
+  }
 }
 
 /** 权重健全性（NaN/爆炸拒绝入库——与 neuro.ts 上线门同哲学） */
