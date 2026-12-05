@@ -1021,12 +1021,16 @@ function OracleBody() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // 恢复持久化的厂商配置与 dsh 会话面；探测同源后端能力（内置模型可用性徽章）
+  // 恢复持久化的厂商配置与 dsh 会话面；探测同源后端能力（内置模型可用性徽章）。
+  // v1.13.1 工具链偏差清偿：挂载后水合改为异步回调形态（localStorage 外部系统读取不占
+  // effect 提交期——语义仍是首帧后一拍水合，SSR 水合安全不变）
   useEffect(() => {
-    setProvider(loadProvider());
-    setKeyScope(loadKeyScope());
-    setDshOn(loadDshOn());
-    setSessionId(loadOrCreateSessionId());
+    void Promise.resolve().then(() => {
+      setProvider(loadProvider());
+      setKeyScope(loadKeyScope());
+      setDshOn(loadDshOn());
+      setSessionId(loadOrCreateSessionId());
+    });
     void probeBackendCapabilities().then(setCap);
   }, []);
 
@@ -1317,7 +1321,9 @@ function OracleBody() {
   useEffect(() => {
     if (!oraclePending || oracleBusy) return;
     const text = oraclePending;
-    setOraclePending(null);
+    // askAgent 入口内同步 setState（消息入列/置忙）——事件驱动命令消费的合法首拍；
+    // 队列必须同步清空：延后会与 oracleBusy 翻转的置评竞争导致双发。
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     void askAgent('create', text);
   }, [oraclePending, oracleBusy, askAgent, setOraclePending]);
 

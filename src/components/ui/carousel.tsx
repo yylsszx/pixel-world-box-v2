@@ -95,6 +95,9 @@ function Carousel({
 
   React.useEffect(() => {
     if (!api) return
+    // embla（外部系统）事件桥接：同步读一次当前可滚动态再订阅 select/reInit ——
+    // 「订阅外部系统」的合法同步初始化（shadcn 原装实现；v1.13.1 工具链偏差注记）
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     onSelect(api)
     api.on("reInit", onSelect)
     api.on("select", onSelect)

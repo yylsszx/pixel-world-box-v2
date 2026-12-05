@@ -1912,9 +1912,12 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   }
 
   // —— 军团方阵：军旗（旗杆 + 飘动三角旗 + 状态标记 + 士气条）——
+  // v1.13.1 远征军补给车队：先画车队（军旗之下——车队拖在纵队尾，旗在前辐在后）
   if (engine.armies.length > 0) {
+    const nightNowArmy = engine.dayPhase() > 0.545 && engine.dayPhase() < 0.865; // 与归家灯火同一夜窗
     for (const a of engine.armies) {
       if (a.x < x0 - 2 || a.x > x1 + 2 || a.y < y0 - 3 || a.y > y1 + 2) continue;
+      if (a.expedition && tier !== LOD_TIER.DOT) drawSupplyTrain(engine, a, wc, nightNowArmy);
       drawArmyBanner(engine, a, wc, zoom);
     }
   }
@@ -2410,6 +2413,180 @@ function drawArmyBanner(engine: GameEngine, a: Army, wc: CanvasRenderingContext2
     wc.arc(px, py, 10, 0, Math.PI * 2);
     wc.stroke();
     wc.setLineDash([]);
+  }
+}
+
+/** 十六进制国色明暗变换（-1 全黑 → +1 全白；带小缓存——车队篷布等每帧派生色免重复解析） */
+const _shadeCache = new Map<string, string>();
+function shadeColor(hex: string, f: number): string {
+  const key = `${hex}|${f}`;
+  const hit = _shadeCache.get(key);
+  if (hit) return hit;
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  const mix = (v: number): number => Math.round(f < 0 ? v * (1 + f) : v + (255 - v) * f);
+  const out = `#${((mix(r) << 16) | (mix(g) << 8) | mix(b)).toString(16).padStart(6, '0')}`;
+  if (_shadeCache.size > 256) _shadeCache.clear();
+  _shadeCache.set(key, out);
+  return out;
+}
+
+/** v1.13.1 远征军补给车队（#113 遗留池①）：授旗远征的劲旅身后拖着一条辎重纵队——
+ *  役牛拖车 ×1-2 + 押运兵 + 车辙扬尘 + 夜行挂灯。纯渲染层派生实体（零引擎逻辑变更——
+ *  不入 tick/不入档/parity 无涉），位置从军旗插值坐标沿行进反方向拖曳：
+ *    · 行军/集结（距目标 >2 格）：车队拖在行军纵队尾（旗在前、辐在后）
+ *    · 会战/围城驻定：车队靠本国一侧列队（补给线来自家的方向感）
+ *    · 无都可用：确定性哈希角（车队朝向稳定不闪变）
+ *  确定性变体（a.id 哈希）：车数 / 篷色深浅 / 货物形制（桶/箱/草捆）——同旗同形。
+ *  夜窗与归家灯火同一口径（dayPhase 0.545-0.865）：车队挂暖黄防风灯。 */
+function drawSupplyTrain(engine: GameEngine, a: Army, wc: CanvasRenderingContext2D, nightNow: boolean) {
+  if (a.naval) return; // 舰队渡海：辎重装载舱内（船体已绘），甲板上不摆车
+  const civ = engine.civs[a.civ];
+  if (!civ || !civ.alive) return;
+  const fc = engine.frameCount;
+  const tier = _lodTier;
+  const px = Math.round((a.ax ?? a.x) * 8) / 4;
+  const py = Math.round((a.ay ?? a.y) * 8) / 4;
+
+  // —— 车队朝向（拖曳方向 = 行进反方向）——
+  let dx = a.tx - a.x;
+  let dy = a.ty - a.y;
+  const dLen = Math.hypot(dx, dy);
+  if (dLen > 2) {
+    dx /= dLen;
+    dy /= dLen;
+  } else if (civ.capital >= 0) {
+    // 驻定（会战/围城）：车队靠本国一侧（从王都指向军旗 = 补给线来向）
+    const cx0 = (civ.capital % 256) + 0.5;
+    const cy0 = ((civ.capital / 256) | 0) + 0.5;
+    dx = a.x - cx0;
+    dy = a.y - cy0;
+    const l2 = Math.hypot(dx, dy);
+    if (l2 > 3) {
+      dx /= l2;
+      dy /= l2;
+    } else {
+      const hAng = (((a.id * 2654435761) >>> 0) % 360) * (Math.PI / 180);
+      dx = Math.cos(hAng);
+      dy = Math.sin(hAng);
+    }
+  } else {
+    const hAng = (((a.id * 2654435761) >>> 0) % 360) * (Math.PI / 180);
+    dx = Math.cos(hAng);
+    dy = Math.sin(hAng);
+  }
+  // 垂直分量（车队左右交错用的侧偏）
+  const ox = -dy;
+  const oy = dx;
+
+  // —— 确定性变体（同旗同形：车数/篷色/货物）——
+  const h = (a.id * 2654435761) >>> 0;
+  const nCarts = tier === LOD_TIER.MINI ? 1 : 1 + (h & 1); // MINI 档单辆简化
+  const tarpDark = ((h >> 3) & 1) === 1; // 篷布深浅两档
+  const cargo = (h >> 5) & 3; // 0 木桶 1 货箱 2 草捆 3 混载
+  const moving = a.state === 'march' || a.state === 'rally';
+  const retreating = a.state === 'retreat';
+
+  for (let c = 0; c < nCarts; c++) {
+    const dist = 4.5 + c * 5.5; // 与军旗的拖曳距离（半格像素单位）
+    const side = c % 2 === 0 ? 0.7 : -0.7; // 交错列队（蛇形纵队感）
+    const qx = px - dx * dist + ox * side;
+    const qy = py - dy * dist + oy * side;
+    const cx = Math.round(qx);
+    const cy = Math.round(qy);
+
+    if (tier === LOD_TIER.MINI) {
+      // MINI 档（超距）：2×1 辎重块 + 国色篷点 + 轮点（远看是一队拖着货的牛车）
+      wc.fillStyle = '#4a3626';
+      wc.fillRect(cx - 1, cy, 2, 1);
+      wc.fillStyle = tarpDark ? '#5a4433' : civ.colorHex;
+      wc.fillRect(cx, cy - 1, 1, 1);
+      wc.fillStyle = '#241c12';
+      wc.fillRect(cx - 1, cy + 1, 1, 1);
+      continue;
+    }
+
+    // —— FULL/FINE 档：完整辎重车（役牛 + 轭 + 车斗 + 双轮 + 货物）——
+    // 车轮辐条：8 帧相位转动的 1px 亮点（行军时才转）
+    const spoke = moving ? (fc >> 3) & 1 : 0;
+    // 役牛（在车前，朝行进方向）：躯体 2×1 + 头 1×1 + 行走摆腿
+    const bx = Math.round(cx + dx * 3);
+    const by = Math.round(cy + dy * 3);
+    wc.fillStyle = '#3d2c1c';
+    wc.fillRect(bx, by, 2, 1); // 牛身
+    wc.fillStyle = '#2c1f13';
+    wc.fillRect(Math.round(bx + dx), Math.round(by + dy - 1), 1, 1); // 牛头（略抬）
+    if (moving) {
+      const step = (fc >> 3) & 1;
+      wc.fillRect(bx - step, by + 1, 1, 1); // 前后腿交替
+      wc.fillRect(bx + 1 + (1 - step), by + 1, 1, 1);
+    } else {
+      wc.fillRect(bx, by + 1, 1, 1);
+      wc.fillRect(bx + 1, by + 1, 1, 1);
+    }
+    // 轭杆（牛 → 车斗的 1px 牵引线）
+    wc.fillStyle = '#6b5236';
+    wc.fillRect(Math.round((bx + cx) / 2), Math.round((by + cy) / 2), 1, 1);
+    // 车斗：3×2 木色 + 深描边
+    wc.fillStyle = '#241c12';
+    wc.fillRect(cx - 2, cy - 1, 4, 3);
+    wc.fillStyle = '#7a5c3e';
+    wc.fillRect(cx - 1, cy - 1, 3, 2);
+    // 篷布（国色，罩后半斗——远征军的家当随军）：深浅两档确定性变体
+    wc.fillStyle = tarpDark ? shadeColor(civ.colorHex, -0.35) : civ.colorHex;
+    wc.fillRect(cx - 1, cy - 1, 2, 1);
+    // 货物（斗前半：按 cargo 形制——桶/箱/草捆/混载）
+    if (cargo === 0 || cargo === 3) {
+      wc.fillStyle = '#8a6a42';
+      wc.fillRect(cx + 1, cy, 1, 1); // 木桶
+      if (cargo === 3) {
+        wc.fillStyle = '#c9b458';
+        wc.fillRect(cx + 1, cy - 1, 1, 1); // 草捆叠上
+      }
+    } else if (cargo === 1) {
+      wc.fillStyle = '#9c7c4e';
+      wc.fillRect(cx + 1, cy - 1, 1, 2); // 立箱
+    } else {
+      wc.fillStyle = '#c9b458';
+      wc.fillRect(cx + 1, cy - 1, 1, 1); // 草捆
+    }
+    // 双轮（车斗下方两侧；行军时辐条亮点转动）
+    wc.fillStyle = '#241c12';
+    wc.fillRect(cx - 2, cy + 2, 1, 1);
+    wc.fillRect(cx + 1, cy + 2, 1, 1);
+    if (spoke) {
+      wc.fillStyle = '#8f7a55';
+      wc.fillRect(cx - 2, cy + 2, 1, 1);
+    } else {
+      wc.fillStyle = '#8f7a55';
+      wc.fillRect(cx + 1, cy + 2, 1, 1);
+    }
+    // 车辙扬尘（行军中每 24 帧一撮；溃退时尘色更淡——仓皇撤离）
+    if (moving && fc % 24 < 5) {
+      wc.fillStyle = retreating ? 'rgba(160,150,135,0.28)' : 'rgba(180,160,130,0.4)';
+      wc.fillRect(Math.round(cx - dx * 3 + ox * 1.5), Math.round(cy - dy * 3 + oy * 1.5), 1, 1);
+      wc.fillRect(Math.round(cx - dx * 4 - ox * 1), Math.round(cy - dy * 4 - oy * 1), 1, 1);
+    }
+    // 押运兵（车间隙：2px 深影 + 国色矛缨——辎重有人护）
+    if (c + 1 < nCarts) {
+      const ex = Math.round(px - dx * (dist + 2.75) + ox * -side);
+      const ey = Math.round(py - dy * (dist + 2.75) + oy * -side);
+      wc.fillStyle = '#1d1710';
+      wc.fillRect(ex, ey - 1, 1, 3);
+      wc.fillStyle = civ.colorHex;
+      wc.fillRect(ex, ey - 2, 1, 1); // 矛缨
+    }
+    // 夜行挂灯（与归家灯火同一夜窗）：车斗前沿暖黄防风灯 + 2×2 微光晕
+    if (nightNow) {
+      const lx = Math.round(cx + dx * 1.5 + ox * 1.5);
+      const ly = Math.round(cy + dy * 1.5 + oy * 1.5);
+      wc.fillStyle = 'rgba(255,190,90,0.14)';
+      wc.fillRect(lx - 1, ly - 1, 3, 3);
+      wc.fillStyle = (fc >> 4) & 1 ? '#ffd27a' : '#ffc160'; // 灯焰微闪
+      wc.fillRect(lx, ly, 1, 1);
+    }
   }
 }
 

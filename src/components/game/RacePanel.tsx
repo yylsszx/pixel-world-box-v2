@@ -3,11 +3,14 @@
 // 种族系统 v2：六大文明种族 + 无限种化动态物种的完整名录 ——
 // 种族关系矩阵（世仇/盟好的外交底色）/ 性格八维（外交·好战·贪婪·虔诚·勤勉·奥术·繁衍·包容）/
 // 原型速写 / 夜视标记 / 灭绝墓碑 / 王国归属统计
-import { useMemo, useState } from 'react';
+// v1.13.1 战斗文化深度页（#113 遗留池②）：勇武/谨慎双权中轴条 + 文化原型分类 + 胜负势头 ——
+// 种族从实战中习得的战斗文化在图鉴里可读（不再是神经面板的专享摘要）
+import { useEffect, useMemo, useState } from 'react';
 import { useGameStore } from '@/store/gameStore';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
-import { Footprints, Users, X, Skull, Moon, Dna, Swords } from 'lucide-react';
+import { Footprints, Users, X, Skull, Moon, Dna, Swords, TrendingUp, TrendingDown, Minus } from 'lucide-react';
+import { tacArchetype, tacCulturesAll, type TacCulture } from '@/lib/game/tac-core';
 
 /** 性格维度中文标签（顺序与 stats.races[].persona 字段一致） */
 const PERSONA_KEYS: { key: keyof NonNullable<RaceRow['persona']>; label: string; color: string }[] = [
@@ -36,7 +39,7 @@ type RaceRow = {
   extinct: boolean;
 };
 
-type Filter = 'civ' | 'wild' | 'dyn';
+type Filter = 'civ' | 'wild' | 'dyn' | 'tac';
 
 /** 关系值 → 矩阵格子底色（深红世仇 → 深绿盟好） */
 function relColor(v: number): string {
@@ -55,8 +58,9 @@ function relTag(v: number): string {
   return '盟好';
 }
 
-/** 单张种族卡：名称/人口/王国数 + 原型 + 性格条 + 标记 */
-function RaceCard({ r }: { r: RaceRow }) {
+/** 单张种族卡：名称/人口/王国数 + 原型 + 性格条 + 标记 +（v1.13.1）战斗文化徽记 */
+function RaceCard({ r, tac }: { r: RaceRow; tac?: TacCulture }) {
+  const arch = tac ? tacArchetype(tac) : null;
   return (
     <li className={`rounded-sm border p-2 ${r.extinct ? 'border-zinc-800 bg-zinc-900/40 opacity-60' : r.isCiv ? 'border-zinc-700/80 bg-zinc-900/70' : 'border-zinc-800/60 bg-zinc-900/40'}`}>
       <div className="flex items-baseline justify-between gap-1">
@@ -77,6 +81,15 @@ function RaceCard({ r }: { r: RaceRow }) {
           {r.extinct ? '已灭绝' : `${r.pop} 口`}
         </span>
       </div>
+      {arch && tac && (tac.pursue !== 0 || tac.caution !== 0) && (
+        <span
+          className="mt-0.5 inline-flex w-fit items-center gap-1 rounded-sm border border-amber-800/50 bg-amber-950/30 px-1 text-[7.5px] font-bold text-amber-300"
+          title={`${arch.label}——勇武 ${tac.pursue >= 0 ? '+' : ''}${tac.pursue.toFixed(2)} / 谨慎 ${tac.caution >= 0 ? '+' : ''}${tac.caution.toFixed(2)}（详见「战斗文化」页签）`}
+        >
+          <Swords className="h-2 w-2" aria-hidden />
+          {arch.label}
+        </span>
+      )}
       <p className="mt-0.5 truncate text-[9px] leading-tight text-zinc-500" title={r.archetype}>{r.archetype}</p>
       <div className="mt-1 flex items-center justify-between gap-2">
         <span className="font-mono text-[9px] text-zinc-600">{r.isCiv ? `${r.kingdoms} 国` : '野生'}</span>
@@ -105,10 +118,73 @@ function RaceCard({ r }: { r: RaceRow }) {
   );
 }
 
+/** v1.13.1 双极权重条（中轴零点：左负右正——勇武/谨慎文化的矢量读数） */
+function BipolarBar({ v, color }: { v: number; color: string }) {
+  const w = Math.min(50, Math.abs(v) * 50);
+  return (
+    <span className="relative block h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-800">
+      <span className="absolute left-1/2 top-[-2px] h-[10px] w-px bg-zinc-600" aria-hidden />
+      <span
+        className="absolute top-0 h-full rounded-full"
+        style={{ width: `${w}%`, background: color, left: v >= 0 ? '50%' : undefined, right: v < 0 ? '50%' : undefined }}
+      />
+    </span>
+  );
+}
+
+/** 胜负势头箭头（vigor EMA：近期连胜上行 / 连败下行 / 平稳） */
+function VigorMark({ v }: { v: number }) {
+  if (v > 0.15) return <TrendingUp className="h-3 w-3 text-emerald-400" aria-label="势头上行" />;
+  if (v < -0.15) return <TrendingDown className="h-3 w-3 text-rose-400" aria-label="势头下行" />;
+  return <Minus className="h-3 w-3 text-zinc-600" aria-label="势头平稳" />;
+}
+
+/** v1.13.1 战斗文化卡（图鉴深度页）：文化原型 + 勇武/谨慎双极条 + 战绩账 + 势头 + 行为效应注解 */
+function TacRaceCard({ c, extinct }: { c: TacCulture; extinct: boolean }) {
+  const arch = tacArchetype(c);
+  const kd = c.d > 0 ? c.k / c.d : c.k > 0 ? Infinity : 0;
+  return (
+    <li className={`rounded-sm border p-2 ${extinct ? 'border-zinc-800 bg-zinc-900/40 opacity-60' : 'border-amber-900/50 bg-zinc-900/70'}`}>
+      <div className="flex items-baseline justify-between gap-1">
+        <span className="flex min-w-0 items-center gap-1">
+          <span className={`truncate text-[11px] font-bold ${extinct ? 'text-zinc-500 line-through' : 'text-zinc-100'}`}>{c.name}</span>
+          <VigorMark v={c.vigor} />
+        </span>
+        <span className="shrink-0 rounded-sm border border-amber-800/60 bg-amber-950/40 px-1 text-[8px] font-bold text-amber-300" title={arch.hint}>
+          {arch.label}
+        </span>
+      </div>
+      <div className="mt-1 flex items-center gap-1" title="勇武：正值追击更笃定、敢在劣势死战；负值收敛">
+        <span className="w-7 shrink-0 text-[7.5px] font-bold text-orange-300">勇武</span>
+        <BipolarBar v={c.pursue} color="#f97316" />
+        <span className="w-8 shrink-0 text-right font-mono text-[7.5px] text-zinc-400">{c.pursue >= 0 ? '+' : ''}{c.pursue.toFixed(2)}</span>
+      </div>
+      <div className="mt-0.5 flex items-center gap-1" title="谨慎：正值高估威胁、脱离更早；负值轻敌恋战">
+        <span className="w-7 shrink-0 text-[7.5px] font-bold text-sky-300">谨慎</span>
+        <BipolarBar v={c.caution} color="#38bdf8" />
+        <span className="w-8 shrink-0 text-right font-mono text-[7.5px] text-zinc-400">{c.caution >= 0 ? '+' : ''}{c.caution.toFixed(2)}</span>
+      </div>
+      <div className="mt-1 flex items-center justify-between font-mono text-[8px] text-zinc-500">
+        <span>杀 {c.k | 0} · 亡 {c.d | 0} · 交换比 {kd === Infinity ? '∞' : kd.toFixed(2)}</span>
+        <span>战例 {c.exp | 0}</span>
+      </div>
+      <p className="mt-0.5 text-[7.5px] leading-snug text-zinc-600" title={arch.hint}>{arch.hint}</p>
+    </li>
+  );
+}
+
 function RaceBody() {
   const stats = useGameStore((s) => s.stats);
   const [filter, setFilter] = useState<Filter>('civ');
   const [hoverRel, setHoverRel] = useState<{ a: string; b: string; v: number } | null>(null);
+  // v1.13.1 战斗文化页数据面（TACW 真相直读——与神经面板同源；1.2s 轮询无需订阅引擎事件）
+  const [tacRows, setTacRows] = useState<TacCulture[]>([]);
+  useEffect(() => {
+    const poll = () => setTacRows(tacCulturesAll());
+    poll();
+    const iv = setInterval(poll, 1200);
+    return () => clearInterval(iv);
+  }, []);
 
   const races = (stats?.races ?? []) as RaceRow[];
   const raceRelations = stats?.raceRelations ?? [];
@@ -125,8 +201,13 @@ function RaceBody() {
   const shown = useMemo(() => {
     if (filter === 'civ') return races.filter((r) => r.isCiv);
     if (filter === 'wild') return races.filter((r) => !r.isCiv);
-    return races.filter((r) => r.dynamic);
+    if (filter === 'dyn') return races.filter((r) => r.dynamic);
+    return [];
   }, [races, filter]);
+
+  // v1.13.1 双向 join 表：文化行 ↔ 图鉴行（人口/灭绝/徽记互查）
+  const raceById = useMemo(() => new Map(races.map((r) => [r.id, r])), [races]);
+  const tacById = useMemo(() => new Map(tacRows.map((c) => [c.race, c])), [tacRows]);
 
   const civTotal = races.filter((r) => r.isCiv).reduce((s, r) => s + r.pop, 0);
   const dynCount = races.filter((r) => r.dynamic).length;
@@ -136,6 +217,7 @@ function RaceBody() {
     { k: 'civ', label: '文明种族', n: races.filter((r) => r.isCiv).length },
     { k: 'wild', label: '野生动物', n: races.filter((r) => !r.isCiv).length },
     { k: 'dyn', label: '种化新种', n: dynCount },
+    { k: 'tac', label: '战斗文化', n: tacRows.length },
   ];
 
   return (
@@ -201,16 +283,18 @@ function RaceBody() {
         </div>
       )}
 
-      {/* 过滤器 */}
-      <div className="flex gap-1 border-b border-zinc-800 p-1.5">
+      {/* 过滤器（四页签网格：v1.13.1 新增「战斗文化」深度页） */}
+      <div className="grid grid-cols-4 gap-1 border-b border-zinc-800 p-1.5">
         {FILTERS.map((f) => (
           <button
             key={f.k}
             onClick={() => setFilter(f.k)}
             aria-pressed={filter === f.k}
-            className={`flex-1 rounded-sm border px-1 py-0.5 text-[9px] font-bold transition-colors ${
+            className={`rounded-sm border px-0.5 py-0.5 text-[8.5px] font-bold transition-colors ${
               filter === f.k
-                ? 'border-teal-500/60 bg-teal-500/15 text-teal-200'
+                ? f.k === 'tac'
+                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                  : 'border-teal-500/60 bg-teal-500/15 text-teal-200'
                 : 'border-zinc-800 bg-zinc-900/50 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
             }`}
           >
@@ -219,27 +303,46 @@ function RaceBody() {
         ))}
       </div>
 
-      {/* 种族卡列表 */}
-      <ul className="flex flex-col gap-1 p-1.5">
-        {shown.length === 0 ? (
-          <li className="flex flex-col items-center gap-1.5 py-6">
-            <span className="flex h-10 w-10 items-center justify-center rounded-sm border-2 border-zinc-800 bg-zinc-900/70">
-              <Footprints className="h-5 w-5 text-zinc-700" aria-hidden />
-            </span>
-            <p className="text-center text-[10px] leading-relaxed text-zinc-500">
-              此分类下暂无种族——<br />
-              <span className="text-zinc-600">换一个页签，或用「基因突变」神力孕育新种</span>
-            </p>
-          </li>
-        ) : (
-          shown.map((r) => <RaceCard key={r.id} r={r} />)
-        )}
-      </ul>
+      {/* 列表：战斗文化页（文化卡）/ 常规三页签（种族卡 + 文化徽记） */}
+      {filter === 'tac' ? (
+        <ul className="flex flex-col gap-1 p-1.5">
+          {tacRows.length === 0 ? (
+            <li className="flex flex-col items-center gap-1.5 py-6">
+              <span className="flex h-10 w-10 items-center justify-center rounded-sm border-2 border-zinc-800 bg-zinc-900/70">
+                <Swords className="h-5 w-5 text-zinc-700" aria-hidden />
+              </span>
+              <p className="text-center text-[10px] leading-relaxed text-zinc-500">
+                尚无种族从战事中习得文化——<br />
+                <span className="text-zinc-600">放置文明生物、燃起战争，胜败自会教书</span>
+              </p>
+            </li>
+          ) : (
+            tacRows.map((c) => <TacRaceCard key={c.race} c={c} extinct={raceById.get(c.race)?.extinct ?? false} />)
+          )}
+        </ul>
+      ) : (
+        <ul className="flex flex-col gap-1 p-1.5">
+          {shown.length === 0 ? (
+            <li className="flex flex-col items-center gap-1.5 py-6">
+              <span className="flex h-10 w-10 items-center justify-center rounded-sm border-2 border-zinc-800 bg-zinc-900/70">
+                <Footprints className="h-5 w-5 text-zinc-700" aria-hidden />
+              </span>
+              <p className="text-center text-[10px] leading-relaxed text-zinc-500">
+                此分类下暂无种族——<br />
+                <span className="text-zinc-600">换一个页签，或用「基因突变」神力孕育新种</span>
+              </p>
+            </li>
+          ) : (
+            shown.map((r) => <RaceCard key={r.id} r={r} tac={tacById.get(r.id)} />)
+          )}
+        </ul>
+      )}
 
       {/* 脚注 */}
       <p className="border-t border-zinc-800 p-1.5 text-[9px] leading-relaxed text-zinc-600">
         第 {year} 年 · 性格驱动外交/经济/军事/社会行为（兽人难交朋友，精灵长于奥术）；
         种族间王国的战争与贸易真实改变整个种族对彼此的看法；多族王国的稳定度取决于主种族的包容性。
+        <span className="text-amber-900/80">「战斗文化」页：胜败直接改写种族的勇武/谨慎权重（Rust 内核直读——行为真实变化），势头是近期胜负的动量。</span>
       </p>
     </div>
   );

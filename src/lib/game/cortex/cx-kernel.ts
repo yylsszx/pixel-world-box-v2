@@ -20,6 +20,10 @@ export interface CxKernel {
   valid(w: Float32Array): boolean;
   /** v4 世代内在线 actor-critic：w 就地更新（x = 转移态 s；a/logpOld/r/vNext 同宿主语义）→ δ（NaN = 拒绝） */
   acUpdate(w: Float32Array, x: Float32Array, action: number, logpOld: number, reward: number, vNext: number): number;
+  /** v4.1 经验回放批（#113 遗留池③）：w 就地更新 K 个回放样本——每样本先以现权重重估
+   *  v(s')（bufx 第 0 行前向 xn），再对转移态 x 做 cx_ac_update（off-policy 比率校正内建）。
+   *  权重只进出内核一次（批首写入/批尾读回）；任一样本 NaN → 不读回（宿主整批回滚）。 */
+  replayBatch(w: Float32Array, xs: Float32Array, xns: Float32Array, as: Int32Array, logps: Float32Array, rs: Float32Array): Float32Array;
 }
 
 interface RawExports {
@@ -151,6 +155,25 @@ export function kernelFromModule(mod: WebAssembly.Module): CxKernel | null {
       const delta = ex.cx_ac_update(0, action, logpOld, reward, vNext);
       if (Number.isFinite(delta)) wk.set(w.subarray(0, CX_PARAMS)); // 更新后的权重读回宿主
       return delta;
+    },
+    replayBatch(wk, xs, xns, as, logps, rs) {
+      views();
+      const k = as.length;
+      w.set(wk, 0); // 权重批首一次进内核（K 次更新共用槽 0——免逐样本 32KB 往返）
+      const deltas = new Float32Array(k);
+      let okAll = true;
+      for (let j = 0; j < k; j++) {
+        // v(s') 重估：现权重对后继态前向（bufx 第 0 行；bufy 第 0 槽回读）
+        x.set(xns.subarray(j * CX_IN, j * CX_IN + CX_IN), 0);
+        ex.cx_forward(1);
+        const vNext = Math.tanh(y[14]);
+        // 转移态更新：cx_ac_update 内建 off-policy 比率校正（clamp [0.25,4]）
+        x.set(xs.subarray(j * CX_IN, j * CX_IN + CX_IN), 0);
+        deltas[j] = ex.cx_ac_update(0, as[j], logps[j], rs[j], vNext);
+        if (!Number.isFinite(deltas[j])) okAll = false;
+      }
+      if (okAll) wk.set(w.subarray(0, CX_PARAMS)); // 全批健康才读回（任一 NaN：内核未写坏步 + 宿主整批回滚）
+      return deltas;
     },
   };
 }

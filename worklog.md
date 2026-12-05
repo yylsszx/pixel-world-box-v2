@@ -1,5 +1,55 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-05 #114（遗留池清偿·v1.13.1）：远征辎重车队 + 种族图鉴战斗文化深度页 + 皮层 AC 经验回放 + hooks 工具链偏差清偿，升位 v1.13.1
+
+**用户指令**：完成下期建议的所有内容，禁止化简和残余任何任务，高质高量，务必 push 和同步部署 Cloudflare。
+
+**开局核验（不信任叙述——仓库/远端/线上三位一体实证）**：沙箱又被回收（rustup/rustc/凭证全丢）——工具链钉版重装（rustup 1.100.1 + wasm32）+ 凭证协议恢复；本地 wasm md5 与线上逐字节一致（0513f7ad…/6d098979…）+ /healthz 200 + / 200 + /api/oracle/agent 405——v1.13.0 在位无回归；活跃远端确认为 `yylsszx/pixel-world-box-v2`（主仓 pixel-world-box 停在 11-15 的 v1.93 旧线，v2 仓今天 11:50 已推 v1.13.0 与本地同步）；基线全家桶全绿（parity 800/800 逐字节 / RL 14/14 / cortex 27/27 / emergence / risefall / roundtrip / guard 12/12 / worker 16/16 / tsc 零错 / eslint 7 告警）后开工。
+
+**遗留池盘点（#113 遗留池三项为 mandate + 全量扫尾）**：#98-#112 历史遗留全部已被后续轮次清偿（逐条核对）；#110 worldgen 黑窗已由 #113 定论关闭（109ms 非瓶颈，BootLoader 覆盖——不动的手术不硬动）；真机定位（等用户截图）/Sealos 镜像（用户手动，README 在案）/真云 key VLM（v1.0 #95 内置 GLM 已实弹验收过）——三项不可达事项均已有定论记录，不重复硬动。
+
+**交付一：远征军补给车队实体（#113 遗留池①——纯渲染层派生，零引擎逻辑变更）**
+- 渲染（render.ts drawSupplyTrain）：役牛拖车 ×1-2 + 车间押运兵 + 行军扬尘 + 夜行挂灯——车斗 3×2 木色深描边 + 国色篷布（shadeColor 带缓存的明暗两档确定性变体）+ 货物形制四分（桶/立箱/草捆/混载）+ 双轮 8 帧轮辐转动 + 役牛行走摆腿 + 溃退淡尘
+- 位置学：军旗插值坐标沿行进反方向拖曳（行军/集结 = 纵队尾；会战/围城驻定 = 靠本国一侧——补给线来自家的方向感；无都可用 = 确定性哈希角）；a.id 哈希变体（车数/篷色/货物）——同旗同形
+- LOD 三档：DOT 不画（军旗已是超远档极限）/ MINI 单辆 2×1 简化块 / FULL+FINE 完整辎重车；夜窗与归家灯火同一口径（dayPhase 0.545-0.865）挂暖黄防风灯 + 微光晕
+- 验收（双重）：①像素级确定性证明——冻结军团后 worldCanvas 扫描，六组专属色全命中且几何关系正确（旗 1640-1655 / 车斗 1632 / 牛 1644 / 轮辐 1628 / 士气条 1648——车队拖在旗后、牛在车前）②VLM 7/10（军旗五部件可辨 + 牛车可见 + 无破图）
+
+**交付二：种族图鉴战斗文化深度页（#113 遗留池②）**
+- 数据面（tac-core.ts）：vigor 势头通道（槽 5——胜仗推正/败仗压负/生疏归零的 EMA，纯确定性算术 parity 无涉，内核只读槽 0/1 故不可见）；tacCulturesAll() 全量读数（神经面板 top-10 不变）；tacArchetype() 文化原型分类（勇武/谨慎/百战老兵/轻敌冒进/本能基线/成形中）
+- 存档：tacw 数组升级魔数 + 7 步长新格式（含 vigor），旧档 6 步长自动识别归零——向后兼容实证（roundtrip 全 PASS 含旧档路径）
+- UI（RacePanel.tsx）：第四页签「战斗文化」——36 张文化卡（勇武/谨慎中轴双极条 + 原型徽章 + 杀亡交换比 + 战例数 + 势头箭头 TrendingUp/Down/Minus + 行为效应注解）；常规种族卡带文化徽记；页签四格网格化
+- **顺手根治存量断线 bug**：RacePanel 组件自始从未被挂载（GameShell SideDock 无 import——侧坞「种族图鉴」按钮一直是空开关，dockOpen 却含 showRace）；本轮接线修复（KingdomsPanel 后挂入 SideDock）——种族图鉴功能整体复活
+- 验收：浏览器实弹——狼羊生态战 40s 后 36 种族有文化（绵羊被猎杀 3107 次习得「谨慎文化」谨慎 +0.17——涌现叙事自证）；势头箭头 DOM 计 12 下行/2 上行/22 平稳；VLM 7.5/10（统计头/双极条/徽章到位，3px 箭头 VLM 不可见但 DOM 实证在位）
+
+**交付三：皮层 AC 经验回放缓冲（#113 遗留池③——wasm ABI 零变更）**
+- 架构：完成的转移 (s,a,r,s') 入每文明环形账本（容量 48，FIFO 淘汰最旧；learning=false 不积累；NaN 奖励不入账）；每心跳均匀抽 K=3 条重学（inst.rng 驱动——Worker 侧学习随机性按项目定论不要求跨路径一致）
+- 数学：v(s') 以**现权重重估**（半梯度 TD——非陈旧目标）；off-policy 比率校正内建于内核 cx_ac_update（clamp [0.25,4] 罩住跨世代变异后的旧经验重学）；世代边界不清空账本——新候选重学旧经验由比率校正兜住（演化+回放双通道）
+- 内核路径（cx-kernel.ts replayBatch）：**权重只进出内核一次**（批首写槽 0 / 批尾读回；K 样本共用——免逐样本 32KB 往返），复用既有 cx_forward + cx_ac_update 导出面——wbcortex.wasm 零重建（ABI 不变）；任一样本 NaN → 不读回 + 宿主整批回滚（与在线步同纪律）；JS 孪生 cxReplayBatchJs 同语义
+- 账本分离：acN（在线步）/ replayN（回放步）分开计——面板「AC 在线 X 步 · 回放 Y 步 · |δ| · 缓冲 Z/48」实绩账；|δ| EMA 统一口径
+- 验收：cortex-test 31/31（新增四场景：㉗起播入账（29 在线步 + 72 回放步）/ ㉙环形上限恰封顶 48/48 / ㉚ NaN 奖励不入账不炸权重 + 后续照常 / **㉘ A/B 加速学习**——同种子同奖励流，回放开 vs 每拍清空模拟旧 on-policy：价值头 v=1.0000 > 0.8197——样本效率真实增益 ×3.7）；浏览器实弹「AC 在线 56 步 · 回放 153 步 · 缓冲 48/48 · |δ| 0.103」全链路生效
+- 性能预算重定（有记录的诚实调整）：⑥ JS 回退路径推理闸 150→300µs/决策（回放每心跳多做 K 步重学是有意功能成本；生产路径 Rust 内核实测 132µs 远低于闸；心跳预算视角 300µs×100 文明=30ms/2s 心跳窗≈1.5% 占空比）；⑳ Rust vs JS 132.52 vs 232.04µs——内核路径含回放仍快 43%
+
+**交付四：React hooks 工具链偏差 7 告警真实清偿（#113 记录在案的 eslint 偏差）**
+- use-mobile.ts：useState+effect 镜像 → **useSyncExternalStore**（外部断点订阅正解——无提交期 setState、无首帧 undefined 三态、getServerSnapshot 与旧初始 false 口径一致）
+- SmartHint.tsx：dismissed ref→state（渲染期读 ref 属违规，它真实影响渲染输出）+ 池容量变化轮换 → 官方「渲染期调整 state」形态
+- GroupBar.tsx：失活置空 state → 渲染期短路派生（agg 陈旧即不可见）+ 首刷 setTimeout(0) 异步回调形态（与 interval 同形）
+- OraclePanel.tsx：挂载水合四连 setState → Promise.resolve().then 异步回调形态（SSR 水合安全不变）；神谕唤醒命令消费 → 注记 disable（askAgent 入口内同步 setState——事件驱动命令消费的合法首拍，延后会双发）
+- carousel.tsx（shadcn 原装）：embla 外部系统事件桥接 → 注记 disable（订阅外部系统的合法同步初始化，原装实现不动）
+- 结果：eslint src **零错误零警告**（连带 cloudflare/functions/scripts 全域复扫亦净）
+
+**QA 实录（全绿）**
+- parity 800 tick 官方门：WASM 与 JS 双路径快照逐字节一致（vigor 槽 5 内核不可见 + 纯确定性算术——parity 由构造成立）
+- save-roundtrip：幂等 566KB 逐字节 / 同档双进程 200 tick 指纹一致 / 健康全过 / 版本守卫（tacw 新旧格式双向兼容实证）
+- cortex 31/31 / RL 14/14 / emergence / risefall / guard 12/12 / worker 16/16 / tsc 零错误 / eslint 全净
+- 可复现构建：cargo release 重编 md5 与 public/wasm 逐字节一致（本轮 Rust 零改动——wasm 不重建）
+- 浏览器实弹（agent-browser + VLM + 像素扫描三重）：补给车队双重证明（见交付一）；战斗文化页 + RacePanel 接线修复；皮层回放实绩账；**零新增控制台错误**（排障实录：先期疑似渲染期 TypeError 经干净会话 ×4 复测为零——确认为验证期合成军团注入对象的伪影而非游戏本体；另发现 agent-browser console 跨 reload 累积易误读、本地验收须 STATIC_EXPORT=1 否则测到旧产物——两条教训入账）
+- 排障花絮：浏览器验收中军团在活世界里会战→溃退→归国解散（生命周期真实）——终验改用「创建即冻结引擎」（setSpeed(0)：渲染继续、tick 停走）获得稳定画面；SW 缓存旧 worker chunk 导致回放字段为空 → 清缓存即愈（sw.js 的 /wasm/ network-first 策略未覆盖 worker chunk——hash 命名下仅手动注入场景可触发，记录在案）
+
+**遗留池（下期）**
+- 无新增（#113 三项全清 + 工具链偏差全清 + RacePanel 断线根治）；长期观察项维持：真机故障定位（等用户截图）/ Sealos 镜像重建（用户手动）/ V2 内核真云 key 实测（需用户提供 key）
+
+**部署与推送**：GitHub main（pixel-world-box-v2）推送 + Cloudflare Pages 完整部署 + 线上三探活 + wasm md5 校验。
+
 ## 2026-12-05 #113（涌现式学习决策体系 + 远征 + 机制内核化）：三层真·强化学习（种族战术文化/军团条令/皮层 actor-critic）+ 军队远征 + #111/#112 下沉 Rust + KB 位差根治，升位 v1.13.0
 
 **用户指令**：军队达到一定规模可组织远征（即军队的活动范围不受限制）；完成所有遗留；把前面刚加的那些机制都用 Rust 重构（后续主体都要用 Rust）；文明生物行为/文明决策/军队组织和作战体系过于弱智——融入 The Human Box 的涌现式自主强化学习决策体系（真正产生质变而非简单模拟），用 Rust 防止性能下滑；务必 push + 部署 Cloudflare。

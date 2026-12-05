@@ -3,7 +3,7 @@
 // 类「智能助手」的世界感知层：从世界实况（战争/火情/灰烬/风暴/人口）派生
 // 上下文洞察 + 一键动作；无事件时轮换高价值操作提示。
 // 出现位置：桌面工具坞上方居中 / 移动端工具坞上方；参数面板弹出时让位隐藏。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useGameStore } from '@/store/gameStore';
 import { Flame, Swords, CloudRain, Tornado, Sailboat, Sprout, Command, Camera, Sparkles, MousePointerClick, SquareDashed, X, Lightbulb } from 'lucide-react';
 
@@ -55,7 +55,9 @@ export function SmartHint() {
   const commandMode = useGameStore((s) => s.commandMode); // 【75】简洁模式推荐开启指挥模式
 
   const [idx, setIdx] = useState(0);
-  const dismissed = useRef<Set<string>>(new Set());
+  // v1.13.1 工具链偏差清偿：已关闭集合 ref → state（ref 在渲染期读取属违规；
+  // 它真实影响渲染输出——本就该是 state）
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
 
   /** 事件洞察（优先）+ 轮换提示（兜底） */
   const hints = useMemo<Hint[]>(() => {
@@ -115,12 +117,18 @@ export function SmartHint() {
   }, [stats, commandMode]);
 
   // 轮换：未被关闭的提示池中每 12s 前进一格
-  const pool = hints.filter((h) => !dismissed.current.has(h.id));
+  const pool = hints.filter((h) => !dismissed.has(h.id));
   useEffect(() => {
     const t = window.setInterval(() => setIdx((i) => i + 1), 12000);
     return () => window.clearInterval(t);
   }, []);
-  useEffect(() => { setIdx((i) => i + 1); }, [hints.length]);
+  // 提示池容量变化 → 前进一格（官方「渲染期调整 state」形态：池变化时立即轮换，
+  // 不经 effect 提交——v1.13.1 工具链偏差清偿）
+  const [prevPoolLen, setPrevPoolLen] = useState(hints.length);
+  if (prevPoolLen !== hints.length) {
+    setPrevPoolLen(hints.length);
+    setIdx((i) => i + 1);
+  }
 
   if (!stats || boot !== 'game' || cinema) return null;
   if (tool !== 'select' || viewMode) return null; // 参数面板/观察模式让位
@@ -128,7 +136,11 @@ export function SmartHint() {
 
   const hint = pool[idx % pool.length];
   const dismiss = () => {
-    dismissed.current.add(hint.id);
+    setDismissed((prev) => {
+      const nx = new Set(prev);
+      nx.add(hint.id);
+      return nx;
+    });
     setIdx((i) => i + 1);
   };
 

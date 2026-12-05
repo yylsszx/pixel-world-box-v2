@@ -16,6 +16,7 @@ import { Inspector } from './Inspector';
 import { HelpDialog } from './HelpDialog';
 import { Chronicle } from './Chronicle';
 import { KingdomsPanel } from './KingdomsPanel';
+import { RacePanel } from './RacePanel';
 import { CivPanel } from './CivPanel';
 import { EcologyPanel } from './EcologyPanel';
 import { EvolutionPanel } from './EvolutionPanel';
@@ -104,6 +105,7 @@ export function GameShell() {
             {/* —— 一体化侧边坞：导航轨 + 坞内十面板同壳（Task 69） —— */}
             <SideDock>
               <KingdomsPanel />
+              <RacePanel />
               <EcologyPanel />
               <EvolutionPanel />
               <SocietalPanel />

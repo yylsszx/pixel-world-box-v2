@@ -83,16 +83,20 @@ export function GroupBar() {
   const commandMode = useGameStore((s) => s.commandMode);
   const [agg, setAgg] = useState<GroupAgg | null>(null);
 
-  // 500ms 低频轮询聚合（战斗中 HP/击杀会变动；单位死亡后计数收缩）
+  // 500ms 低频轮询聚合（战斗中 HP/击杀会变动；单位死亡后计数收缩）。
+  // v1.13.1 工具链偏差清偿：effect 提交期不再同步 setState——首刷走 setTimeout(0) 异步回调
+  // （与 interval 同形态）；失活时不置空 state，改由下方渲染期短路派生（agg 陈旧即不可见）。
+  const active = commandMode && groupSel.length > 0;
   useEffect(() => {
-    if (!commandMode || groupSel.length === 0) {
-      setAgg(null);
-      return;
-    }
-    setAgg(aggregate(groupSel));
-    const t = window.setInterval(() => setAgg(aggregate(groupSel)), 500);
-    return () => window.clearInterval(t);
-  }, [groupSel, commandMode]);
+    if (!active) return;
+    const refresh = () => setAgg(aggregate(groupSel));
+    const first = window.setTimeout(refresh, 0);
+    const t = window.setInterval(refresh, 500);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(t);
+    };
+  }, [active, groupSel]);
 
   if (!commandMode || groupSel.length === 0) return null;
 

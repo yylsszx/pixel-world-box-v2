@@ -59,6 +59,21 @@ export const CX_DIFFUSE_P = 0.08;
 export const CX_DIFFUSE_SIGMA_MUL = 1.5;
 /** 适应度历史保留长度（面板 sparkline） */
 export const CX_HIST_LEN = 40;
+/** v4.1 经验回放缓冲（#113 遗留池③）：每文明转移环形账本容量 / 起播门槛 / 每心跳回放样本数。
+ *  样本效率三倍化：每条转移不再只学一次——off-policy 比率校正（内核内建 clamp [0.25,4]）
+ *  罩住跨世代回放（变异后的新候选重学旧经验依然成立）；v(s') 以现权重重估（半梯度 TD）。 */
+export const CX_REPLAY_LEN = 48;
+export const CX_REPLAY_MIN = 6;
+export const CX_REPLAY_K = 3;
+
+/** 回放样本（转移的完整快照：s / s' / a / log π_old(a|s) / r） */
+interface CxReplayT {
+  x: Float32Array;
+  xn: Float32Array;
+  a: number;
+  logp: number;
+  r: number;
+}
 
 // ---------------- 消息协议（client ↔ host；typed-array 载荷走 Transferable） ----------------
 export interface CxCivSeed {
@@ -113,6 +128,9 @@ export interface CxCivSnap {
   /** v4 世代内在线 actor-critic：累计学习步数 / |δ| EMA（真·强化学习的实绩账） */
   acN: number;
   acDelta: number;
+  /** v4.1 经验回放：累计回放步数 / 缓冲填充度（样本效率的实绩账） */
+  acR: number;
+  replayFill: number;
   hist: number[];
 }
 export interface CxSnapshot {
@@ -216,6 +234,11 @@ interface CxInst {
   /** 在线学习累计步数 / |δ| EMA（面板） */
   acN: number;
   acDelta: number;
+  // —— v4.1 经验回放缓冲（#113 遗留池③）：在线步完成的转移入环形账本，每心跳抽样重学 ——
+  /** 回放环形账本（学习关闭时不积累；世代边界不清空——跨代回放由比率校正罩住） */
+  replay: CxReplayT[];
+  /** 回放累计步数（面板实绩账：与 acN 分开计——在线步与回放步各自司职） */
+  replayN: number;
 }
 
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
@@ -322,6 +345,8 @@ export class CortexHost {
       lastSeenSeq: 0,
       // v4 在线 actor-critic 转移账本（首心跳只建账不更新）
       pendX: null, pendA: 0, pendLogp: 0, pendV: 0, pendR: 0, pendW: false, acN: 0, acDelta: 0,
+      // v4.1 经验回放缓冲（新鲜实例零账本）
+      replay: [], replayN: 0,
     };
   }
 
@@ -430,7 +455,8 @@ export class CortexHost {
 
   /** 候选路径的执政账本更新（自我评估 / 人格 / 谕令 / 休眠计时）。
    *  v4：先完成上心跳的在线 actor-critic 转移（δ = pendR + γ·v(s') − v(s)，off-policy
-   *  比率校正 + 价值 TD + 熵正则——内核 cx_ac_update / JS 孪生 cxACUpdate），再记新转移。 */
+   *  比率校正 + 价值 TD + 熵正则——内核 cx_ac_update / JS 孪生 cxACUpdate），再记新转移。
+   *  v4.1：完成的转移入回放缓冲（#113 遗留池③）——缓冲达起播门槛后每心跳抽 K 条重学。 */
   private noteInfer(inst: CxInst, out: ArrayLike<number>, seq: number, x: ArrayLike<number>, kernel: CxKernel | null): void {
     const vNext = Math.tanh(out[14]);
     // —— 完成转移 (s, a, r, s')：世代内在线学习（演化之外的终身学习腿）——
@@ -445,6 +471,10 @@ export class CortexHost {
       } else {
         inst.candidate = backup; // 坏步丢弃：权重与账本双回滚
       }
+      // v4.1 回放缓冲：完成的转移入环形账本（s = pendX 快照 / s' = 当前特征包 / r = 本窗奖励）
+      this.pushReplay(inst, inst.pendX, x, inst.pendA, inst.pendLogp, inst.pendR);
+      // v4.1 经验回放：账本达起播门槛 → 每心跳抽 K 条重学（v' 现权重重估）
+      if (inst.learning && inst.replay.length >= CX_REPLAY_MIN) this.replayStep(inst);
     }
     inst.lastValue = vNext;
     for (let j = 0; j < 6; j++) inst.lastPersona[j] = out[j];
@@ -459,6 +489,50 @@ export class CortexHost {
     inst.pendW = true;
     inst.dormant = false;
     inst.lastSeenSeq = seq;
+  }
+
+  /** v4.1 回放缓冲入账：完成的转移快照入环形账本（超容满则海汰最旧——先进先出的经验带） */
+  private pushReplay(inst: CxInst, x: ArrayLike<number>, xn: ArrayLike<number>, a: number, logp: number, r: number): void {
+    if (!inst.learning) return; // 学习关闭 = 学习机械完全不活动（缓冲不积累；重启后从新经验续账）
+    if (!Number.isFinite(r)) return; // 坏奖励的转移不入账（NaN 防御与在线步同纪律）
+    if (inst.replay.length >= CX_REPLAY_LEN) inst.replay.splice(0, inst.replay.length - CX_REPLAY_LEN + 1);
+    inst.replay.push({ x: Float32Array.from(x), xn: Float32Array.from(xn), a, logp, r });
+  }
+
+  /** v4.1 经验回放步：从环形账本均匀抽 K 条重学（有放回；inst.rng 驱动——学习随机性在
+   *  Worker 侧，按项目定论不要求跨路径一致）。内核路径权重只往返一次；JS 孪生同语义。
+   *  任一样本 NaN → 整批回滚（候选权重回到批前——与在线步同纪律）。 */
+  private replayStep(inst: CxInst): void {
+    const buf = inst.replay;
+    const k = Math.min(CX_REPLAY_K, buf.length);
+    if (k <= 0) return;
+    const xs = new Float32Array(k * CX_IN);
+    const xns = new Float32Array(k * CX_IN);
+    const as = new Int32Array(k);
+    const lps = new Float32Array(k);
+    const rs = new Float32Array(k);
+    for (let j = 0; j < k; j++) {
+      const t = buf[(inst.rng() * buf.length) | 0] ?? buf[0];
+      xs.set(t.x, j * CX_IN);
+      xns.set(t.xn, j * CX_IN);
+      as[j] = t.a;
+      lps[j] = t.logp;
+      rs[j] = t.r;
+    }
+    const backup = inst.candidate.slice();
+    const deltas = this.kernel !== null
+      ? this.kernel.replayBatch(inst.candidate, xs, xns, as, lps, rs)
+      : cxReplayBatchJs(inst.candidate, inst.scratch, xs, xns, as, lps, rs);
+    let ok = true;
+    for (let j = 0; j < k; j++) {
+      if (!Number.isFinite(deltas[j])) { ok = false; break; }
+    }
+    if (ok) {
+      inst.replayN += k;
+      inst.acDelta = inst.acDelta * 0.85 + avgAbs(deltas) * 0.15; // |δ| EMA 同账（健康度统一口径）
+    } else {
+      inst.candidate = backup; // 坏批整批丢弃：权重回滚
+    }
   }
 
   /** 奖励入账（r = 本窗适应度；v = 本窗开始时网络的自我评估）。
@@ -602,6 +676,8 @@ export class CortexHost {
         directiveP: i.lastDirP,
         acN: i.acN,
         acDelta: Math.round(i.acDelta * 1000) / 1000,
+        acR: i.replayN,
+        replayFill: i.replay.length,
         hist: i.hist.slice(-CX_HIST_LEN),
       });
     }
@@ -672,6 +748,25 @@ export class CortexHost {
 }
 
 // ---------------- 小工具 ----------------
+/** |δ| 批均值（回放步的 |δ| EMA 输入） */
+function avgAbs(xs: Float32Array): number {
+  let s = 0;
+  for (let j = 0; j < xs.length; j++) s += Math.abs(xs[j]);
+  return xs.length > 0 ? s / xs.length : 0;
+}
+
+/** v4.1 JS 回退路径的回放批（与内核 replayBatch 同语义：v' 现权重重估 + off-policy 校正 + NaN 前拒绝） */
+function cxReplayBatchJs(w: Float32Array, s: CxScratch, xs: Float32Array, xns: Float32Array, as: Int32Array, lps: Float32Array, rs: Float32Array): Float32Array {
+  const k = as.length;
+  const deltas = new Float32Array(k);
+  for (let j = 0; j < k; j++) {
+    const outN = cxForward(w, xns.subarray(j * CX_IN, j * CX_IN + CX_IN), s);
+    const vNext = Math.tanh(outN[14]);
+    deltas[j] = cxACUpdate(w, xs.subarray(j * CX_IN, j * CX_IN + CX_IN), s, as[j], lps[j], rs[j], vNext);
+  }
+  return deltas;
+}
+
 function sig(z: number): number {
   return z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z));
 }

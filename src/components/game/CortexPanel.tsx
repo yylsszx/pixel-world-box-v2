@@ -116,6 +116,11 @@ function CivRow({ c, maxAbsFit }: { c: CxCivSnap; maxAbsFit: number }) {
             <span>自评 value {c.value >= 0 ? '+' : ''}{c.value.toFixed(2)}</span>
             <span>{dead ? '已灭亡' : c.dormant ? '休眠（沿用上次人格）' : '活跃'}</span>
           </div>
+          {/* v4.1 在线 AC + 经验回放实绩账（真·强化学习的样本效率读数） */}
+          <div className="flex items-center justify-between font-mono text-[8px] text-zinc-600" title="在线步 = 每心跳完成一次转移的 actor-critic 更新；回放步 = 从环形账本抽样的离线重学（v' 以现权重重估 + off-policy 比率校正）">
+            <span>AC 在线 {c.acN} 步 · 回放 {c.acR} 步</span>
+            <span>|δ| {c.acDelta.toFixed(3)} · 缓冲 {c.replayFill}/48</span>
+          </div>
           <FitSpark hist={c.hist} />
         </div>
       )}

@@ -129,12 +129,16 @@ export function tacLearnTick(
     Wt[base + 4] = d0 + dd; // 累计阵亡（展示口径）
     const active = dkRaw + dd >= 4;
     if (!active) {
-      // 生疏：长期无战事 → 战斗文化向本能漂移
+      // 生疏：长期无战事 → 战斗文化向本能漂移（势头同步衰减归零）
       if (Wt[base] !== 0 || Wt[base + 1] !== 0) {
         Wt[base] *= 0.94;
         Wt[base + 1] *= 0.94;
         if (Math.abs(Wt[base]) < 0.01) Wt[base] = 0;
         if (Math.abs(Wt[base + 1]) < 0.01) Wt[base + 1] = 0;
+      }
+      if (Wt[base + 5] !== 0) {
+        Wt[base + 5] *= 0.86;
+        if (Math.abs(Wt[base + 5]) < 0.01) Wt[base + 5] = 0;
       }
       continue;
     }
@@ -142,7 +146,8 @@ export function tacLearnTick(
     const expAcc = Wt[base + 2] + dkRaw + dd;
     Wt[base + 2] = Math.min(4000, expAcc);
     const lr = 0.06 / (1 + expAcc / 64);
-    if (dkRaw > 0.8 * dd) {
+    const won = dkRaw > 0.8 * dd;
+    if (won) {
       // 胜势：勇武生长、谨慎消退
       Wt[base] = Math.min(1, Wt[base] + lr * margin);
       Wt[base + 1] = Math.max(-1, Wt[base + 1] - lr * margin * 0.5);
@@ -151,6 +156,9 @@ export function tacLearnTick(
       Wt[base + 1] = Math.min(1, Wt[base + 1] + lr * margin);
       Wt[base] = Math.max(-1, Wt[base] - lr * margin * 0.5);
     }
+    // v1.13.1 战斗文化动量（vigor，槽 5）：近期胜负势头的 EMA——胜仗推正、败仗压负，
+    // 生疏拍向 0 漂移。种族图鉴「势头」箭头的数据面（有界 ±1，纯确定性算术——parity 无涉）
+    Wt[base + 5] = Math.max(-1, Math.min(1, Wt[base + 5] * 0.72 + (won ? 1 : -1) * margin * 0.42));
   }
   tacResetLedger();
 }
@@ -165,10 +173,17 @@ export interface TacCulture {
   exp: number;
   k: number;
   d: number;
+  /** v1.13.1 近期胜负势头（±1 EMA——胜仗推正、败仗压负、生疏归零；旧档缺省 0） */
+  vigor: number;
 }
 
 /** 战斗文化读数（生态/文明面板）：仅列出有权重或战史的种族 */
 export function tacCultures(): TacCulture[] {
+  return tacCulturesAll().slice(0, 10);
+}
+
+/** v1.13.1 全量战斗文化读数（种族图鉴「战斗文化」页）：不限条目——文化深度页的数据面 */
+export function tacCulturesAll(): TacCulture[] {
   const Wt = w();
   const out: TacCulture[] = [];
   for (let race = 0; race < TAC_RACES; race++) {
@@ -176,32 +191,62 @@ export function tacCultures(): TacCulture[] {
     if (Wt[base + 3] === 0 && Wt[base + 4] === 0 && Wt[base] === 0 && Wt[base + 1] === 0) continue;
     const def = RACES[race];
     if (!def) continue;
-    out.push({ race, name: def.name, pursue: Wt[base], caution: Wt[base + 1], exp: Wt[base + 2], k: Wt[base + 3], d: Wt[base + 4] }); // k=在册击杀和 d=累计阵亡
+    out.push({ race, name: def.name, pursue: Wt[base], caution: Wt[base + 1], exp: Wt[base + 2], k: Wt[base + 3], d: Wt[base + 4], vigor: Wt[base + 5] }); // k=在册击杀和 d=累计阵亡
   }
   out.sort((a, b) => (b.k + b.d) - (a.k + a.d));
-  return out.slice(0, 10);
+  return out;
 }
 
-/** 存档序列化（稀疏行：仅非零种族） */
+/** v1.13.1 战斗文化原型分类（种族图鉴）：从权重组合读出文化形态学标签 */
+export function tacArchetype(c: { pursue: number; caution: number }): { label: string; hint: string } {
+  const pu = c.pursue;
+  const ca = c.caution;
+  if (pu > 0.12 && ca > 0.12) return { label: '百战老兵', hint: '又敢打又惜命——胜势中保持清醒，硬仗与撤退的时机都拿捏得准' };
+  if (pu > 0.12) return { label: '勇武文化', hint: '常胜放大了胆气：追击更笃定、低估己方伤势、敢在劣势中死战' };
+  if (ca > 0.12) return { label: '谨慎文化', hint: '败仗教会了保命：高估敌方威胁、脱离更早、伤重即退不再硬撑' };
+  if (pu < -0.08 || ca < -0.08) return { label: '轻敌冒进', hint: '胜仗冲昏了头或代价教育不足：低估危险、恋战不退——骄兵之势' };
+  if (Math.abs(pu) < 0.01 && Math.abs(ca) < 0.01) return { label: '本能基线', hint: '尚未从战事中习得明显倾向——或久疏战阵文化已生疏归零' };
+  return { label: '文化成形中', hint: '战例尚少，倾向初露——再打几仗图谱会给出定论' };
+}
+
+/** v1.13.1 存档魔数（首元素）：出现即 7 步长新格式（含 vigor），否则旧 6 步长（vigor 归 0） */
+const TAC_SAVE_MAGIC = 8727;
+
+/** 存档序列化（稀疏行：仅非零种族；v1.13.1 起首带魔数 + 7 步长含 vigor） */
 export function tacSerialize(): number[] {
   const Wt = w();
-  const rows: number[] = [];
+  const rows: number[] = [TAC_SAVE_MAGIC];
   for (let race = 0; race < TAC_RACES; race++) {
     const base = race * TAC_STRIDE;
     let any = false;
     for (let k = 0; k < 6; k++) if (Wt[base + k] !== 0) { any = true; break; }
-    if (!any) continue;
-    rows.push(race, Wt[base], Wt[base + 1], Wt[base + 2], Wt[base + 3], Wt[base + 4]);
+    if (!any && Wt[base + 5] === 0) continue;
+    rows.push(race, Wt[base], Wt[base + 1], Wt[base + 2], Wt[base + 3], Wt[base + 4], Wt[base + 5]);
   }
-  return rows;
+  return rows.length === 1 ? [] : rows;
 }
 
-/** 读档回灌（applySave；行序 [race, pu, ca, exp, k, d] × N） */
+/** 读档回灌（applySave；新格式 = [魔数, [race, pu, ca, exp, k, d, vigor] × N]；
+ *  旧格式 = [race, pu, ca, exp, k, d] × N（vigor 归 0——旧档势头自然从零再学）） */
 export function tacApply(rows: unknown): void {
   ensureTacJs();
   const Wt = w();
   Wt.fill(0);
-  if (!Array.isArray(rows)) return;
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  if (rows[0] === TAC_SAVE_MAGIC) {
+    for (let i = 1; i + 6 < rows.length; i += 7) {
+      const race = rows[i] as number;
+      if (!(race >= 0 && race < TAC_RACES)) continue;
+      const base = race * TAC_STRIDE;
+      Wt[base] = rows[i + 1] as number;
+      Wt[base + 1] = rows[i + 2] as number;
+      Wt[base + 2] = rows[i + 3] as number;
+      Wt[base + 3] = rows[i + 4] as number;
+      Wt[base + 4] = rows[i + 5] as number;
+      Wt[base + 5] = rows[i + 6] as number;
+    }
+    return;
+  }
   for (let i = 0; i + 5 < rows.length; i += 6) {
     const race = rows[i] as number;
     if (!(race >= 0 && race < TAC_RACES)) continue;
