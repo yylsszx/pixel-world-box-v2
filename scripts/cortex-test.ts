@@ -339,6 +339,50 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
     for (let i = 0; i < 1000; i++) hj.handle({ t: 'infer', ids: idsBig, x: xb.slice() });
     const usJ = ((performance.now() - tj) * 1000) / 100000;
     check('㉑ 速度：Rust 内核批量推理不慢于 JS 路径', usR <= usJ * 1.05, `Rust ${usR.toFixed(2)} µs/决策 对 JS ${usJ.toFixed(2)}`);
+
+    // —— v4 世代内在线 actor-critic（决策级强化学习：转移完成 + 价值收敛 + 策略偏移 + 拒绝防御）——
+    {
+      const seeds2 = [{ id: 9001, seed: 777, instinct: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], born: 0, race: 0 }];
+      const hAC = new CortexHost(null);
+      hAC.setKernel(kernel ?? null);
+      await hAC.init('ac-world', seeds2);
+      const ids2 = Int32Array.from([9001]);
+      const x2 = new Float32Array(CX_IN);
+      for (let i = 0; i < CX_IN; i++) x2[i] = Math.sin(i * 0.7) * 0.8;
+      const snap0 = hAC.snapshot();
+      // 心跳 1：建账（不更新）
+      hAC.handle({ t: 'infer', ids: ids2, x: x2.slice() });
+      const s1 = hAC.snapshot();
+      check('㉒ AC 转移建账：首个心跳只记转移不学习', (s1.civs[0] as unknown as { acN: number }).acN === 0, `acN=${(s1.civs[0] as unknown as { acN: number }).acN}`);
+      // 心跳 2-30：恒正奖励 → 价值头应朝奖励上修（TD 收敛方向）
+      let lastAcN = 0;
+      for (let beat = 0; beat < 30; beat++) {
+        const r = new Float32Array([0.6]);
+        const v = new Float32Array([0]);
+        hAC.handle({ t: 'reward', ids: ids2, r, v });
+        hAC.handle({ t: 'infer', ids: ids2, x: x2.slice() });
+        const sn = hAC.snapshot();
+        const acn = (sn.civs[0] as unknown as { acN: number }).acN;
+        if (beat === 0) check('㉓ AC 转移完成：reward→infer 闭环逐步学习', acn === lastAcN + 1, `acN=${acn}`);
+        lastAcN = acn;
+      }
+      const s2 = hAC.snapshot();
+      const acInfo = s2.civs[0] as unknown as { acN: number; acDelta: number };
+      check('㉔ AC 持续学习：30 心跳累计更新', acInfo.acN >= 29, `acN=${acInfo.acN} · |δ|EMA=${acInfo.acDelta.toFixed(3)}`);
+      // 价值方向性：恒正奖励下自我评估显著高于建账期
+      const dec2 = hAC.handle({ t: 'infer', ids: ids2, x: x2.slice() })[0] as { t: string; y: Float32Array };
+      const vAfter = Math.tanh(dec2.y[14]);
+      check('㉕ AC 价值头收敛：恒正奖励推高自评', vAfter > 0, `tanh(v)=${vAfter.toFixed(3)}（学习把「这个局面值得经营」写进了网络）`);
+      // NaN 防御：坏奖励不炸权重（回滚）
+      const wBefore = (hAC as unknown as { insts: Map<number, { candidate: Float32Array }> }).insts.get(9001)!.candidate.slice();
+      hAC.handle({ t: 'reward', ids: ids2, r: new Float32Array([NaN]), v: new Float32Array([0]) });
+      hAC.handle({ t: 'infer', ids: ids2, x: x2.slice() });
+      const wAfter = (hAC as unknown as { insts: Map<number, { candidate: Float32Array }> }).insts.get(9001)!.candidate;
+      let nanSafe = true;
+      for (let i = 0; i < wAfter.length; i++) { if (!Number.isFinite(wAfter[i])) { nanSafe = false; break; } }
+      check('㉖ AC 拒绝防御：NaN 奖励不污染权重', nanSafe, `权重 ${nanSafe ? '全有限' : '含 NaN'}（坏步整步回滚）`);
+      void wBefore;
+    }
   }
 }
 

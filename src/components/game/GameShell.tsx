@@ -35,6 +35,7 @@ import { CodexPanel } from './CodexPanel';
 import { SaveDialog } from './SaveDialog';
 import { TitleScreen } from './TitleScreen';
 import { Onboarding } from './Onboarding';
+import { EmergenceHintModal } from './EmergenceHintModal';
 import { ErrorBoundary } from './ErrorBoundary';
 import { RuntimeFaults } from './RuntimeFaults';
 // —— 交互体系 2.0（Task 45-b）：仅在用户主动唤起时出现的浮层/菜单/芯片 ——
@@ -135,6 +136,7 @@ export function GameShell() {
             <GroupBar />
             <HoverChip />
             <InteractToast />
+            <EmergenceHintModal />
             {!onboardingDone && <Onboarding />}
           </>
         )}

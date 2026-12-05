@@ -1829,6 +1829,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
           fc: frameCount,
           night: nightNow,
           bedN: b.kind === BUILD_KINDS.HOUSE ? engine.bedCountAt(b.i) : 0,
+          tent: b.kind === BUILD_KINDS.HOUSE && engine.stageOf(civ) < 2, // v1.13 营地帐篷（低阶段聚落形态）
         });
       } else if (it.ti !== undefined) {
         wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 树在内部包 0.25 → 8px/格）
@@ -2355,6 +2356,18 @@ function drawArmyBanner(engine: GameEngine, a: Army, wc: CanvasRenderingContext2
     wc.strokeStyle = `rgba(232,193,74,${mglow})`;
     wc.lineWidth = 1;
     wc.strokeRect(px - 3.5, py - 10.5, 8, 13);
+  }
+
+  // v1.13 远征军徽记：旗侧交叉双剑纹章（授旗远征——活动范围不受限的劲旅）
+  if (a.expedition) {
+    const eg = Math.sin(engine.frameCount * 0.12) * 0.2 + 0.75;
+    wc.fillStyle = `rgba(255,120,60,${eg})`;
+    wc.fillRect(px - 3, py - 6, 1, 4); // 左剑
+    wc.fillRect(px - 1, py - 6, 1, 4); // 右剑
+    wc.fillRect(px - 3, py - 7, 3, 1); // 护手
+    wc.fillStyle = `rgba(255,220,150,${eg})`;
+    wc.fillRect(px - 3, py - 8, 1, 1); // 左剑尖
+    wc.fillRect(px - 1, py - 8, 1, 1); // 右剑尖
   }
 
   // 旗杆（深色 1px）

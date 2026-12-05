@@ -136,9 +136,9 @@ const TC_RANGE: usize = 15;
 const TC_IDEA_REPRO: usize = 18;
 
 // TBR 索引（种族表）
-const RB_HP: usize = 0;
-const RB_DMG: usize = 1;
-const RB_SPEED: usize = 2;
+pub const RB_HP: usize = 0;
+pub const RB_DMG: usize = 1;
+pub const RB_SPEED: usize = 2;
 const RB_MAXAGE: usize = 3;
 const RB_REPRO: usize = 4;
 const RB_REACH: usize = 5;
@@ -2698,6 +2698,7 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
         f[6] = js_min(3.0, js_max(0.0, foes as f64 - 1.0)) / 3.0;
         f[7] = if u8_at(OFF_MLOOT, race) != 0 { 1.0 } else { 0.0 };
         f[8] = js_min(20.0, f64_at(OFF_UKILLS, s)) / 20.0;
+        crate::emerge::tac_mod_flight(race, &mut f); // v1.13.0 战术演化核：种族战斗文化调制（TS 孪生同式）
         let (fl_act, l0, l1) = neuro_flight(&f);
         if u8_at(OFF_COLEN, 0) != 0 {
             if let Some(p) = ctx.act_reserve(104) {
@@ -2770,6 +2771,7 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
         fs[9] = if i32_at(OFF_UARMY, s) >= 0 { 1.0 } else { 0.0 };
         fs[10] = if is_civ(race) { 1.0 } else { 0.0 };
         fs[11] = js_min(20.0, f64_at(OFF_UKILLS, s)) / 20.0;
+        crate::emerge::tac_mod_stance(race, &mut fs); // v1.13.0 战术演化核：种族战斗文化调制（TS 孪生同式）
         let stance = neuro_stance(&fs);
 
         if stance == 3 {

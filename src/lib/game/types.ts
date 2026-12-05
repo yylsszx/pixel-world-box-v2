@@ -504,6 +504,10 @@ export interface Unit {
   name: string;
   hurt: number; // ticks of "recently damaged" flash
   kbCd?: number; // v0.94 受击击退冷却（ticks；冷却中不再被击退 —— 连击不连推）
+  /** v1.13 战创 0..1（0 = 无：重创幸存者的永久伤痕——盛衰地板折减，岁月疗伤极慢；USCAR 列） */
+  scar?: number;
+  /** v1.13 流亡记忆：出发文明 id（undefined = 无——出走者融入新聚落时带出后事；UEXIL 列） */
+  exileFrom?: number;
   breath: number; // dragon breath timer
   /** 神经决策核心：战或逃/伤重脱离的接触冷却（tick；>0 期间脱离接触不接战 —— 瞬态不入档，读档自然消散） */
   fleeT?: number;
@@ -801,6 +805,26 @@ export interface Civ {
   decayTick?: number;
   /** 衰竭计时起点 tick（涌现聚落人口低于存活线持续 8 年 → 解体还荒；undefined = 人口健康） */
   languishTick?: number;
+  /** 军事条令（v1.13 涌现式学习决策体系 L3）：会战结局驱动的军事文化——
+   *  进攻性（斩首/会战倾向）、追击毅力、预备队耐心、围城耐心、集火偏好（0.5 = 均衡基线）。
+   *  调制 armyMarchTarget 择路 / 追击/预备队/围城阈值 / 齐射集火模式 / 远征授旗门槛 */
+  doctrine?: CivDoctrine;
+  /** 条令战绩账（学习信号缓存：会战胜/败/伤亡交换累计；瞬态不入档——由会战结算实时累计） */
+  doctrineAcc?: { w: number; l: number; kr: number };
+}
+
+/** 军事条令五维（0..1；0.5 基线——旧档缺省按基线，行为与旧版近似） */
+export interface CivDoctrine {
+  /** 进攻性：高 → 兵锋直指王都/寻求会战（斩首主义）；低 → 拔钉子开边（蚕食主义） */
+  aggression: number;
+  /** 追击毅力：高 → 咬住溃军穷追猛打；低 → 见好就收巩固战果 */
+  pursuit: number;
+  /** 预备队耐心：高 → 三线编制死等战机；低 → 全军压上一波流 */
+  reserve: number;
+  /** 围城耐心：高 → 长围久困稳步拆解；低 → 速攻强袭（伤亡大但节奏快） */
+  siege: number;
+  /** 集火偏好：0 → 集火最弱（斩伤优先）/ 0.5 → 最近目标 / 1 → 猎杀领队（斩首打击） */
+  focus: number;
 }
 
 /** 外脑谕令白名单（/api/civ-brain 第三通道）：每项对应一个有限时效（10 年）的轻量引擎效果 */
@@ -900,6 +924,12 @@ export interface Army {
   supplyWarned?: boolean;
   /** 海战接战冷却（舰队交战/拦截的节流；瞬态） */
   navalCd?: number;
+  // —— v1.13 远征体系 ——
+  /** 远征军（规模门槛 + 军事文化达成后授旗）：活动范围不受限（免补给线衰减）+
+   *  可渡海远征 + 可选取远目标（不限于最近敌国）——「军队达到一定规模可组织远征」 */
+  expedition?: boolean;
+  /** 远征授旗 tick（事件播报去重；瞬态） */
+  expedSince?: number;
 }
 
 // ---------------- 战争理由（Casus Belli）体系 ----------------
@@ -1219,6 +1249,8 @@ export type WorldEventKind =
   | 'season'
   // —— 兴衰起伏（局部退化：荒废/出走/收缩/降阶） ——
   | 'decline'
+  // —— v1.13 考古层（收复故土发掘前朝遗存） ——
+  | 'discover'
   // —— 文明中枢（civ-brain：外脑年度国策决断） ——
   | 'brain'
   // —— 超限纪元（无限演化：文明突破时代天花板的升华大典） ——
@@ -1830,6 +1862,11 @@ export interface WorldLaws {
   autoEmergeCivs: boolean;
   /** 兴衰起伏：局部退化通道（建筑荒废/人口外流/领土收缩/形态降阶/聚落解体/个体盛衰）——文明整体进步，个体与局部有生老病死（关闭 = 回到只进不退的恒进世界） */
   riseFall: boolean;
+  // ---------------- 涌现式学习决策体系（v1.13：三层——种族战术文化/文明皮层 RL/军团条令） ----------------
+  /** 战术演化：种族在实战中习得战斗文化（胜者越勇/败者学会谨慎/无事生疏；关闭 = 回到本能基线） */
+  tacticalEvo: boolean;
+  /** 军团条令学习：文明从会战结局学习军事文化（进攻性/追击/预备队/围城耐心/集火偏好——涌现军事传统） */
+  doctrineEvo: boolean;
 }
 
 export const DEFAULT_LAWS: WorldLaws = {
@@ -1849,6 +1886,8 @@ export const DEFAULT_LAWS: WorldLaws = {
   civEmergence: true,
   autoEmergeCivs: false,
   riseFall: true,
+  tacticalEvo: true,
+  doctrineEvo: true,
 };
 
 // ---------------- 物品与装备 ----------------
@@ -2076,6 +2115,8 @@ export interface SaveDataV1 {
   river?: string;
   /** 世界法则（可选：旧存档回退默认值） */
   laws?: WorldLaws;
+  /** v1.13 战术演化核：种族战斗文化权重稀疏行 [race, pursue, caution, exp, k, d] × N（旧档缺省 = 零权重本能基线） */
+  tacw?: number[];
   /** 野生生物繁殖倍率（0-1；基准 = 最慢文明生物的 repro；旧档缺省 = 1） */
   wildReproScale?: number;
   /** 矿脉枯竭速率档位（0 = 永不枯竭 / 1 = 正常 / 2 = 快速；旧档缺省 = 1） */
@@ -2126,6 +2167,8 @@ export interface SaveDataV2 {
   road?: string;
   /** 世界法则（可选：旧存档回退默认值） */
   laws?: WorldLaws;
+  /** v1.13 战术演化核：种族战斗文化权重稀疏行 [race, pursue, caution, exp, k, d] × N（旧档缺省 = 零权重本能基线） */
+  tacw?: number[];
   /** 野生生物繁殖倍率（0-1；基准 = 最慢文明生物的 repro；旧档缺省 = 1） */
   wildReproScale?: number;
   /** 矿脉枯竭速率档位（0 = 永不枯竭 / 1 = 正常 1.2%每600tick / 2 = 快速 ×2；旧档缺省 = 1） */

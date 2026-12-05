@@ -87,6 +87,7 @@ export const EVENT_CATEGORY: Record<WorldEventKind, Exclude<EventFilter, 'all'>>
   season: 'world',
   // —— 兴衰起伏（局部退化：荒废/出走/收缩/降阶） ——
   decline: 'kingdom',
+  discover: 'world',
 };
 
 /** 手动存档槽位（3 槽）+ 独立自动存档槽 + 旧单槽只读兼容 */
@@ -481,6 +482,9 @@ interface GameStore {
   triggers: TriggerDef[];
   /** 触发器面板开关（桌面侧栏/移动端抽屉共用） */
   showTriggers: boolean;
+  /** v1.13 涌现教学引导弹窗（首次放置文明生物成为游群时一次性展示） */
+  emergenceHint: boolean;
+  dismissEmergenceHint: () => void;
   toggleTriggers: () => void;
   /** 新建触发器（引擎 addTrigger 后同步镜像） */
   addTrigger: (t: Omit<TriggerDef, 'id' | 'fired' | 'nextFireYear'>) => void;
@@ -875,6 +879,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   slotMetas: [],
   triggers: [],
   showTriggers: false,
+    emergenceHint: false,
   devMode: false,
   showDev: false,
   itemCat: 'chest',
@@ -1644,6 +1649,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
     eng.manualTrigger(id);
     set({ triggers: eng.triggers.map((x) => ({ ...x })) });
   },
+  dismissEmergenceHint: () => {
+    if (_engine) _engine.emergenceHintDue = false; // 引擎侧一并清位（重开新世界可再次触发）
+    set({ emergenceHint: false });
+  },
   syncTriggers: () => {
     const eng = _engine;
     if (!eng) return;
@@ -1764,6 +1773,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
 }));
 
 // 每秒同步一次触发器镜像（once 触发器自动移除后 UI 及时刷新；开销极小）
+// v1.13 涌现教学引导：引擎 emergenceHintDue 置位 → 弹窗一次（首次放置文明生物成为游群）
 if (typeof window !== 'undefined') {
   window.setInterval(() => {
     const st = useGameStore.getState();
@@ -1772,6 +1782,9 @@ if (typeof window !== 'undefined') {
       if (eng && (eng.triggers.length !== st.triggers.length || eng.triggers.some((t, i) => t.fired !== st.triggers[i]?.fired))) {
         st.syncTriggers();
       }
+    }
+    if (!st.emergenceHint && _engine?.emergenceHintDue) {
+      useGameStore.setState({ emergenceHint: true });
     }
   }, 1000);
 }

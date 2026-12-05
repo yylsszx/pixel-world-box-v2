@@ -13,6 +13,7 @@ import type { GameEngine } from '@/lib/game/engine';
 import type { Effect } from '@/lib/game/types';
 import { RACES } from '@/lib/game/types';
 import type { Unit } from '@/lib/game/types';
+import { bindTacArena } from '@/lib/game/tac-core';
 
 // wasm 资产地址（Task 78）：GitHub Pages 等子路径托管下必须带 basePath 前缀，
 // 否则 fetch('/wasm/…') 会打到站点根而 404 → 批内核静默降级 JS 路径（性能腰斩）。
@@ -500,6 +501,9 @@ const OFF_FRSTOFF = 135, OFF_FRSTN = 136, OFF_FRSTP = 137, OFF_FAMP = 138, OFF_T
 const OFF_NEUCALL = 141, OFF_COLEN = 142, OFF_DMGL = 143, OFF_DMGN = 144, OFF_FIREN = 145;
 // v1.5.1 神力通道 + 睡眠链（wb_version 9 段表尾追加）
 const OFF_USLEEP = 174, OFF_USTASIS = 175, OFF_UHASTE = 176, OFF_UGRAB = 177, OFF_DANGN = 178, OFF_DANG = 179;
+// v1.13.0 emerge.rs：#111/#112 机制内核化 + 战术演化核（wb_version 15 段表尾追加）
+const OFF_TDMG = 195, OFF_EMIN = 196, OFF_GOH = 197, OFF_BANDID = 198, OFF_BANDT = 199;
+const OFF_TACW = 200, OFF_TACCTL = 201, OFF_USCAR = 202, OFF_UEXIL = 203, OFF_BANDSCR = 204;
 const OFF_WILDCAP = 146, OFF_MONCAP = 147, OFF_MISC = 148, OFF_TBHP = 149, OFF_GUNBM = 150, OFF_BEAMBM = 151;
 // —— v0.99 性能内核段（与 rust-core/src/lib.rs 末尾追加段一一对应；旧段偏移不变） ——
 const OFF_USEP = 152, OFF_URAD = 153;
@@ -555,6 +559,14 @@ interface WbExports2 extends WbExports {
   wb_kb_tick(n: number): number;
   /** v1.9.0：水生搁浅通道一步（每 tick；n = 当前 units.length）→ 处理行数（含跳过） */
   wb_beach_tick(n: number): number;
+  /** v1.13.0：个体盛衰一步（每 40 tick；n = 当前 units.length）→ 处理行数 */
+  wb_senescence_tick(n: number): number;
+  /** v1.13.0：聚落引力圈一步（每 30 tick；EMIN/GOH 已预打包）→ 牵引数 */
+  wb_range_tick(n: number): number;
+  /** v1.13.0：游群扫描（每 120 tick；零 rng）→ 游群者总数（产出 BANDID/BANDT） */
+  wb_band_scan(n: number): number;
+  /** v1.13.0：BANDSCR 段 i32 容量（TS 侧断言用） */
+  wb_bandscr_i32(): number;
   /** v1.8.0：收尸换行重定向登记（WBB.moveRow 列搬移后调用——JS 侧 last.slot = i 的内核镜像） */
   wb_redirect(from: number, to: number): void;
   /** v1.8.0 ACT 事件流正式化：自描述协议表（boot/CI 漂移检测） */
@@ -717,7 +729,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 14) throw new Error('wbcore v14 mismatch'); // v1.10.0：网格改读 BKLX/BKLY tick 顶快照 + 内核出生 NaN（跨路径根因十三）；v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
+        if (ex.wb_version() !== 15) throw new Error('wbcore v15 mismatch'); // v1.13.0：emerge.rs 三通道（senescence/range/band_scan）+ TACW 战术演化核 + USCAR/UEXIL 真相列；v1.10.0：网格改读 BKLX/BKLY tick 顶快照 + 内核出生 NaN（跨路径根因十三）；v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
         // v1.8.0 P2.1：ACT 事件流自描述校验（内核表 vs TS act-protocol.ts —— 陈旧 wasm 零存活窗口）
         const actErr = verifyActProtocol(ex.wb_act_proto(), ex.wb_act_schema_len(), (i) => ex.wb_act_schema(i));
         if (actErr) throw new Error(`wbcore ACT 协议不匹配：${actErr}`);
@@ -838,6 +850,9 @@ class WbBatch {
     const vUbeachTgt = new Int32Array(m, A(189), NU);
     const vUbklx = new Float64Array(m, A(190), NU);
     const vUbkly = new Float64Array(m, A(191), NU);
+    // v1.13 emerge 段：战创/流亡记忆两真相列（scarTick 引擎级写 + senescence 内核读/复健写）
+    const vUscar = new Float64Array(m, A(202), NU);
+    const vUexil = new Int32Array(m, A(203), NU);
     // v1.7.0 wild/spb 写透视图（初灌 + JS 写点直写）
     this.vWild = new Int32Array(m, A(OFF_WILD), 512);
     this.vSpb = new Float64Array(m, A(OFF_SPB), 512 * 4);
@@ -860,7 +875,10 @@ class WbBatch {
       grab: this.vUgrab, grabN: vUgrabN, thrT: vUthrT, cvn2: vUcvn2,
       sep: this.vUsep, rad: this.vUrad, kbcd: vUkbcd,
       beachTx: vUbeachTx, beachTy: vUbeachTy, beachTgt: vUbeachTgt, bklx: vUbklx, bkly: vUbkly,
+      scar: vUscar, exil: vUexil,
     });
+    // v1.13 战术演化核：TACW/TACCTL arena 视图绑定（JS 缓冲数据上载 + 后续直写）
+    bindTacArena();
     this.bw = engine.bw; this.bh = engine.bh;
     return true;
   }
@@ -1428,6 +1446,78 @@ class WbBatch {
     const r = this.ex!.wb_beach_tick(n);
     engine.rngA = this.getRng(); // JS ← arena（通道消耗回写）
     return r;
+  }
+
+  // ══════════ v1.13.0 emerge.rs 三通道（#111/#112 机制内核化） ══════════
+
+  /** v1.13.0：个体盛衰一步（每 40 tick = 1 年；纯列算术零 rng）。
+   *  JS 预打包 TDMG 列（u.tDmg ?? 1）；USCAR 为 JS 真相列（视图即真相，免打包）。
+   *  返回处理行数；-1 = 内核不可用（JS 回退参考实现）。 */
+  senescenceTick(engine: GameEngine, n: number): number {
+    if (!this.mirrorFresh(engine)) return -1;
+    const td = this.cF64(OFF_TDMG, 4096);
+    for (let s = 0; s < n; s++) {
+      const u = engine.units[s];
+      td[s] = u.tDmg ?? 1;
+    }
+    return this.ex!.wb_senescence_tick(n);
+  }
+
+  /** v1.13.0：聚落引力圈一步（每 30 tick；rng 双向同步——每越界者恰 2 掷）。
+   *  JS 预打包 EMIN 文明表（cx/cy/actR/war/alive）+ GOH 归途旗标。
+   *  返回牵引数；-1 = 内核不可用（JS 回退参考实现）。 */
+  rangeTick(engine: GameEngine, n: number, civs: { cx: number; cy: number; actR: number; war: boolean; alive: boolean }[]): number {
+    if (!this.mirrorFresh(engine)) return -1;
+    const em = this.cF64(OFF_EMIN, 64 * 5);
+    const nc = Math.min(civs.length, 64);
+    for (let c = 0; c < nc; c++) {
+      const q = civs[c];
+      em[c * 5] = q.alive ? q.cx : NaN;
+      em[c * 5 + 1] = q.alive ? q.cy : NaN;
+      em[c * 5 + 2] = q.actR;
+      em[c * 5 + 3] = q.war ? 1 : 0;
+      em[c * 5 + 4] = q.alive ? 1 : 0;
+    }
+    const gb = this.cU8(OFF_GOH, 4096);
+    for (let s = 0; s < n && s < 4096; s++) gb[s] = engine.units[s].goHome != null ? 1 : 0;
+    this.vRng[0] = engine.rngA >>> 0;
+    const r = this.ex!.wb_range_tick(n);
+    engine.rngA = this.getRng();
+    return r;
+  }
+
+  /** v1.13.0：游群扫描（每 120 tick；零 rng 纯计算）→ 群表（TS 侧经 BANDID 列重建成员清单）。
+   *  返回 null = 内核不可用（JS 回退 scanBands）；否则 { race, n, minority, cx, cy }[]（≤12 群，规模降序）。 */
+  bandScan(engine: GameEngine, n: number): { race: number; n: number; minority: number; cx: number; cy: number }[] | null {
+    if (!this.mirrorFresh(engine)) return null;
+    this.ex!.wb_band_scan(n);
+    const bt = new DataView(this.mem, this.at(OFF_BANDT), 8 + 12 * 48);
+    const count = bt.getUint32(0, true);
+    const out: { race: number; n: number; minority: number; cx: number; cy: number }[] = [];
+    for (let r = 0; r < count && r < 12; r++) {
+      const b = 8 + r * 48;
+      out.push({
+        race: bt.getUint32(b, true),
+        n: bt.getUint32(b + 4, true),
+        minority: bt.getUint32(b + 8, true),
+        cx: bt.getFloat64(b + 16, true),
+        cy: bt.getFloat64(b + 24, true),
+      });
+    }
+    return out;
+  }
+
+  /** v1.13.0：BANDID 列视图（bandScan 后 TS 重建成员清单：slot → 群号 0..11，-1 = 无） */
+  bandIdView(): Int32Array | null {
+    if (!this.ready || this.failed || !this.ex) return null;
+    return this.cI32(OFF_BANDID, 4096);
+  }
+
+  /** v1.13.0：战术演化核视图（TACW f64×8×512 + TACCTL u32×1）——tac-core 双模式绑定入口。
+ *  视图即真相：TS 学习写面直写 arena，内核 flight/stance 调制即时可读。 */
+  tacwViews(): { w: Float64Array; ctl: Uint32Array } | null {
+    if (!this.ready || this.failed || !this.ex) return null;
+    return { w: this.cF64(OFF_TACW, 512 * 8), ctl: this.cU32(OFF_TACCTL, 1) };
   }
 
   /** v1.8.0 死亡门：内核击杀待收尸计数（mark_dead 0→1 跳变累计；reap 消费后归零） */

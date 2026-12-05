@@ -89,6 +89,8 @@ export let UBEACHTY: Float64Array; // OFF_BEACHTY=188（同上 y）
 export let UBEACHTGT: Int32Array; // OFF_BEACHTGT=189（粘性目标稳定 id；-1=undefined）
 export let UBKLX: Float64Array; // OFF_BKLX=190（桶懒重建 tick 起点位快照 x——纯 JS 读写；NaN=本 tick 新生行不入桶）
 export let UBKLY: Float64Array; // OFF_BKLY=191（同上 y）
+export let USCAR: Float64Array; // OFF_USCAR=202（v1.13 战创 0..1，0 = 无——scarTick 引擎级写 + senescence 内核读/复健写）
+export let UEXIL: Int32Array; // OFF_UEXIL=203（v1.13 流亡记忆：出发文明 id，-1 = 无）
 export let USEP: Uint8Array; // OFF_USEP=152（可分离 —— setter 派生）
 export let URAD: Float64Array; // OFF_URAD=153（碰撞半径 —— setter 派生）
 
@@ -221,6 +223,7 @@ export interface ArenaViews {
   grab: Uint8Array; grabN: Float64Array; thrT: Float64Array; cvn2: Float64Array;
   sep: Uint8Array; rad: Float64Array; kbcd: Int32Array;
   beachTx: Float64Array; beachTy: Float64Array; beachTgt: Int32Array; bklx: Float64Array; bkly: Float64Array;
+  scar: Float64Array; exil: Int32Array;
 }
 
 function bindAll(a: ArenaViews, isArena: boolean): void {
@@ -237,6 +240,7 @@ function bindAll(a: ArenaViews, isArena: boolean): void {
   USTASIS = a.stasis; UHASTE = a.haste; UGRAB = a.grab; UGRABN = a.grabN; UTHRT = a.thrT; UCVN2 = a.cvn2;
   USEP = a.sep; URAD = a.rad; UKBCD = a.kbcd;
   UBEACHTX = a.beachTx; UBEACHTY = a.beachTy; UBEACHTGT = a.beachTgt; UBKLX = a.bklx; UBKLY = a.bkly;
+  USCAR = a.scar; UEXIL = a.exil;
   ROW_VIEWS = [
     { v: UX, stride: 1 }, { v: UY, stride: 1 }, { v: UPANIC, stride: 1 }, { v: UHASPANIC, stride: 1 },
     { v: UCIV, stride: 1 }, { v: URACE, stride: 1 }, { v: UID, stride: 1 }, { v: UCELL, stride: 1 },
@@ -256,6 +260,7 @@ function bindAll(a: ArenaViews, isArena: boolean): void {
     { v: USEP, stride: 1 }, { v: URAD, stride: 1 }, { v: UKBCD, stride: 1 },
     { v: UBEACHTX, stride: 1 }, { v: UBEACHTY, stride: 1 }, { v: UBEACHTGT, stride: 1 },
     { v: UBKLX, stride: 1 }, { v: UBKLY, stride: 1 },
+    { v: USCAR, stride: 1 }, { v: UEXIL, stride: 1 },
   ];
   bound = true;
   arena = isArena;
@@ -301,6 +306,7 @@ export function bindJs(): void {
     grab: u8(NU), grabN: f64(NU), thrT: f64(NU), cvn2: f64(NU),
     sep: u8(NU), rad: f64(NU), kbcd: i32(NU),
     beachTx: f64(NU), beachTy: f64(NU), beachTgt: i32(NU), bklx: f64(NU), bkly: f64(NU),
+    scar: f64(NU), exil: i32(NU),
   };
   bindAll(a, false);
 }
@@ -328,6 +334,7 @@ export function allocRow(s: number): void {
   UKBCD[s] = 0; // v1.8.0：击退冷却归零（新行无冷却）
   UBEACHTX[s] = NaN; UBEACHTY[s] = NaN; UBEACHTGT[s] = -1; // v1.9.0：beach 通道三真相列（新行无目标）
   UBKLX[s] = NaN; UBKLY[s] = NaN; // v1.9.0：桶快照（新行本 tick 不入桶）
+  USCAR[s] = 0; UEXIL[s] = -1; // v1.13：战创/流亡记忆（新行无伤痕无流亡）
   UGENE[s * 4] = NaN; UGENE[s * 4 + 1] = NaN; UGENE[s * 4 + 2] = NaN; UGENE[s * 4 + 3] = NaN;
   for (let k = 0; k < 7; k++) UGEAR[s * 7 + k] = -1;
   UNAME[s * 32 + 31] = 0;
@@ -352,6 +359,7 @@ export function ensureJsRowColumns(s: number): void {
   UBEACHT[s] = 0;
   UBEACHTX[s] = NaN; UBEACHTY[s] = NaN; UBEACHTGT[s] = -1; // v1.9.0：beach 真相列同步兜底
   UBKLX[s] = NaN; UBKLY[s] = NaN; // v1.10.0 根因十三：内核出生行同拍不入桶/网格（与内核 spawn_unit 对偶——防御旧档行残留）
+  USCAR[s] = 0; UEXIL[s] = -1; // v1.13：战创/流亡记忆兜底（内核出生行不带伤痕与流亡）
   UHASPANIC[s] = 0; UPANIC[s] = 0;
   computeBoatView(s);
   computeSepRad(s);
@@ -391,6 +399,7 @@ export function resetRows(n: number): void {
   const m = Math.min(Math.max(n, 1), UNIT_STORE_NU);
   for (let s = 0; s < m; s++) {
     UDEAD[s] = 0; UID[s] = 0; UGLN[s] = -1; UKBCD[s] = 0;
+    USCAR[s] = 0; UEXIL[s] = -1; // v1.13：战创/流亡记忆随世界重置
     nameCacheStr[s] = undefined; nameCacheBytes[s] = undefined; geneCache[s] = undefined;
   }
 }

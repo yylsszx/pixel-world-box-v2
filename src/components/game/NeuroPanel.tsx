@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useGameStore, getEngine } from '@/store/gameStore';
 import { neuroSnapshot, type NeuroSnapshot } from '@/lib/game/neuro';
+import { tacCultures, tacEnabled, type TacCulture } from '@/lib/game/tac-core';
 import { onlineSnapshot, INTENSITY_HYPER, type OnlineSnapshot, type Intensity } from '@/lib/game/online/online-store';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
@@ -384,6 +385,9 @@ function NeuroBody() {
         );
       })}
 
+      {/* —— v1.13 战术演化核（L1：种族级在线战斗文化——涌现式学习决策体系的单位层） —— */}
+      <TacCultureSection />
+
       {/* 脚注 */}
       <p className="border-t border-zinc-800 pt-1.5 text-[9px] leading-relaxed text-zinc-600">
         命中/姿态：行为克隆蒸馏（教师 = 专家规则，60k 样本 · Bun 手写反向传播 · Int8 量化复检）。
@@ -392,6 +396,61 @@ function NeuroBody() {
         每 97 次决策抽审与教师对照。关闭总开关可 A/B 对照网络与规则策略。
       </p>
     </div>
+  );
+}
+
+/** ══ v1.13 战术演化核：种族战斗文化榜（胜者越勇 · 败者学慎 · 无事生疏） ══ */
+function TacCultureSection() {
+  const [cultures, setCultures] = useState<TacCulture[]>([]);
+  useEffect(() => {
+    const poll = () => setCultures(tacCultures());
+    poll();
+    const iv = setInterval(poll, 1200);
+    return () => clearInterval(iv);
+  }, []);
+  const enabled = tacEnabled(); // 直读（法则位——零成本快照，无需 effect 同步）
+  return (
+    <section className="rounded-sm border-2 border-amber-900/60 bg-amber-950/15 p-2">
+      <div className="flex items-center justify-between">
+        <span className="flex items-center gap-1.5 text-[11px] font-bold text-amber-200">
+          <Swords className="h-3.5 w-3.5 text-amber-300" aria-hidden />
+          战术演化核 · 种族战斗文化
+        </span>
+        <span className={`font-mono text-[8px] ${enabled ? 'text-emerald-400' : 'text-zinc-500'}`}>{enabled ? '演化中' : '已关闭（本能基线）'}</span>
+      </div>
+      <p className="mt-1 text-[8.5px] leading-relaxed text-zinc-500">
+        每个种族在实战中习得自己的战斗文化：常胜越战越勇（追击更笃定）、屡败学会谨慎（脱离更早）、
+        长期无战生疏回退。文化调制战或逃/战斗姿态神经头的输入（Rust 内核直读权重——双路径位等）。
+      </p>
+      {cultures.length === 0 ? (
+        <p className="mt-1.5 text-[9px] text-zinc-600">尚无种族经历过足够战事——放置文明生物并等战争燃起。</p>
+      ) : (
+        <div className="mt-1.5 flex flex-col gap-1">
+          {cultures.map((c) => (
+            <div key={c.race} className="rounded-sm bg-zinc-900/70 px-1.5 py-1">
+              <div className="flex items-center justify-between text-[9px]">
+                <span className="font-bold text-zinc-200">{c.name}</span>
+                <span className="font-mono text-[7.5px] text-zinc-500">战绩 {c.k | 0} 杀 / {c.d | 0} 亡 · 经验 {c.exp | 0}</span>
+              </div>
+              <div className="mt-0.5 flex items-center gap-1">
+                <span className="w-7 text-[7.5px] font-bold text-orange-300" title="勇武：正值越战越勇、追击更笃定；负值收敛">勇武</span>
+                <div className="h-1 flex-1 rounded-full bg-zinc-800">
+                  <div className="h-1 rounded-full bg-orange-500" style={{ width: `${Math.round(Math.max(0, c.pursue) * 100)}%` }} />
+                </div>
+                <span className="w-8 text-right font-mono text-[7.5px] text-zinc-400">{c.pursue >= 0 ? '+' : ''}{c.pursue.toFixed(2)}</span>
+              </div>
+              <div className="mt-0.5 flex items-center gap-1">
+                <span className="w-7 text-[7.5px] font-bold text-sky-300" title="谨慎：正值低估己方血量、脱离更早；负值轻敌">谨慎</span>
+                <div className="h-1 flex-1 rounded-full bg-zinc-800">
+                  <div className="h-1 rounded-full bg-sky-500" style={{ width: `${Math.round(Math.max(0, c.caution) * 100)}%` }} />
+                </div>
+                <span className="w-8 text-right font-mono text-[7.5px] text-zinc-400">{c.caution >= 0 ? '+' : ''}{c.caution.toFixed(2)}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 

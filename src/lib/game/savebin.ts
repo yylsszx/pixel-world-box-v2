@@ -15,8 +15,10 @@ import * as U from '@/lib/wasm/unit-store';
 import { makeUnitShellNoRow, syncGrudgeOf } from './unit-shell';
 import type { Unit } from './types';
 
-/** 单位二进制快照版本（列布局/稀疏段变更时 +1） */
-export const UB_VER = 1;
+/** 单位二进制快照版本（列布局/稀疏段变更时 +1）。v2 = v1 + 36/USCAR + 37/UEXIL（尾追加）。
+ *  旧档 v1 可读：目录无新列 → 解码前预填缺省（战创 0 / 流亡 -1）。 */
+export const UB_VER = 2;
+const UB_VER_MIN = 1;
 
 // ─── base64（分块避免 String.fromCharCode 参数上限；与 engine.ts 同实现——模块自包含） ───
 function bytesToB64(bytes: Uint8Array): string {
@@ -139,6 +141,9 @@ const RAW_COLS: ColDef[] = [
   { id: 33, kind: K_U8, stride: 32, get: () => U.UNAME },
   { id: 34, kind: K_F64, stride: 8, get: () => U.UGVAL },
   { id: 35, kind: K_I32, stride: 8, get: () => U.UGIDS },
+  // v1.13：战创（USCAR；0 = 无）+ 流亡记忆（UEXIL；-1 = 无）——末尾追加（旧档 v1 目录无此列 → 缺省 0/-1）
+  { id: 36, kind: K_F64, stride: 1, get: () => U.USCAR },
+  { id: 37, kind: K_I32, stride: 1, get: () => U.UEXIL },
 ];
 /** 合成列 id（特质/装备 → 驻留字符串索引：0 = 空；dynTraits 读档后才注册——decode 延迟解析） */
 const CID_TRAIT_SIDX = 90;
@@ -304,10 +309,15 @@ export function decodeUnitsBin(b64: string): UnitsBinDecode {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   if (!(buf[0] === 0x50 && buf[1] === 0x57 && buf[2] === 0x42 && buf[3] === 0x55)) throw new Error('存档单位二进制魔数不符');
   const ver = dv.getUint16(4, true);
-  if (ver !== UB_VER) throw new Error(`存档单位二进制版本不符: ${ver}（本构建 ${UB_VER}）`);
+  if (ver < UB_VER_MIN || ver > UB_VER) throw new Error(`存档单位二进制版本不符: ${ver}（本构建 ${UB_VER}）`);
   const n = dv.getUint32(8, true);
   const nCols = dv.getUint16(12, true);
   if (n > U.UNIT_STORE_NU) throw new Error(`存档单位数 ${n} 超本构建上限 ${U.UNIT_STORE_NU}`);
+  // v1 → v2 迁移：旧目录无 36/37 列 → 预填缺省（战创 0 / 流亡 -1；新列写入面会随后覆盖）
+  if (ver < 2) {
+    U.USCAR.fill(0, 0, n);
+    U.UEXIL.fill(-1, 0, n);
+  }
   let p = 14;
   const strTab: string[] = [];
   let traitSidx: Int32Array | null = null;

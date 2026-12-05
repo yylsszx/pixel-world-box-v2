@@ -22,7 +22,7 @@ import {
   USTK, UATK, UCHILL, UFLEET, UBLESS, UCURSE, UFERT, UDETOUR, UHURT, UJOB, UTRAIT,
   UINF, UFLIP, UPAR, UBOAT, UBOATR, UBTL, UARMY, UGEAR, UFAM, UFGN, UBEACHT,
   USLEEP, USTASIS, UHASTE, UGRAB, UGRABN, UTHRT, UCVN2, UKBCD, raceVirt,
-  UBEACHTX, UBEACHTY, UBEACHTGT,
+  UBEACHTX, UBEACHTY, UBEACHTGT, USCAR, UEXIL,
   traitKeys, traitIdMap, gearIds, gearIdMap, syncTraitTable,
   allocRow, computeSepRad, computeBoatView, encodeName, decodeName, getGene, setGene, syncGrudge, bumpDeadPending,
 } from '@/lib/wasm/unit-store';
@@ -143,6 +143,13 @@ export class UnitShell implements Unit {
   set thrT(v: number | undefined) { UTHRT[this.slot] = v == null ? NaN : v; computeSepRad(this.slot); }
   get kbCd(): number | undefined { const v = UKBCD[this.slot]; return v > 0 ? v : undefined; }
   set kbCd(v: number | undefined) { UKBCD[this.slot] = v == null ? 0 : v; }
+  // —— v1.13 战创/流亡记忆（真相列 202/203）——
+  /** 战创 0..1（0 = 无：重创幸存者的永久伤痕——力量/速度地板折减，岁月疗伤极慢） */
+  get scar(): number | undefined { const v = USCAR[this.slot]; return v > 0 ? v : undefined; }
+  set scar(v: number | undefined) { USCAR[this.slot] = v == null || v <= 0 ? 0 : v; }
+  /** 流亡记忆：出发文明 id（undefined = 无——出走叙事用：流亡者融入新聚落时带出后事） */
+  get exileFrom(): number | undefined { const v = UEXIL[this.slot]; return v >= 0 ? v : undefined; }
+  set exileFrom(v: number | undefined) { UEXIL[this.slot] = v == null || v < 0 ? -1 : v; }
 
   // ─── 镜像字段访问器（meta 列） ───
   get id(): number { return UID[this.slot]; }

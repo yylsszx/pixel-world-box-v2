@@ -19,6 +19,7 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(clippy::too_many_arguments)]
 
+pub mod emerge;
 pub mod jsmath;
 pub mod kernel;
 pub mod units;
@@ -315,6 +316,17 @@ pub const OFF_BKLY: u32 = 191; // f64 × MAX_UNITS（同上 y）
 pub const OFF_UIDMAP: u32 = 192; // u8 × MAX_UNITS × 16（beach 粘性目标 uid→slot 开放寻址表：8192 对 × (key u32 + value u32)——每次 wb_beach_tick 按需重建）
 pub const OFF_BPREY: u32 = 193; // u32 × 1（count）+ u32 × MAX_UNITS（beach 猎物清单 slot——定长段内缓冲，零动态分配）
 pub const OFF_BCAND: u32 = 194; // u32 × 1（count）+ f64 × MAX_UNITS（候选 d2）+ u32 × MAX_UNITS（候选 slot——稳定插入排序原地）
+// v1.13.0 emerge.rs：#111/#112 机制内核化 + 战术演化核（段尾追加——旧段偏移不变）
+pub const OFF_TDMG: u32 = 195; // f64 × MAX_UNITS（JS 真相：u.tDmg ?? 1 —— senescence 拍前 JS 灌装，内核只读）
+pub const OFF_EMIN: u32 = 196; // f64 × 5 × MAX_CIVS（range 拍 JS 预打包文明表：cx/cy/actR/war/alive）
+pub const OFF_GOH: u32 = 197; // u8 × MAX_UNITS（JS 真相：goHome != null 旗标 —— range 拍前灌装）
+pub const OFF_BANDID: u32 = 198; // i32 × MAX_UNITS（band_scan 输出：槽位 → 群号 0..11，-1 = 无）
+pub const OFF_BANDT: u32 = 199; // 592B 群表：[count u32][pad u32] + 12 × 48B(race/n/minority/pad/cx/cy)
+pub const OFF_TACW: u32 = 200; // f64 × 8 × 512（战术演化核 JS 真相：[0]pursue [1]caution [2]exp [3]lastK [4]lastD [5]vigor [6..8]备用）
+pub const OFF_TACCTL: u32 = 201; // u32 × 1（bit0 = 战术演化开关——世界法则）
+pub const OFF_USCAR: u32 = 202; // f64 × MAX_UNITS（战创 0..1，0 = 无；scarTick 引擎级写 + senescence 内核读/复健写）
+pub const OFF_UEXIL: u32 = 203; // i32 × MAX_UNITS（流亡记忆：出发文明 id，-1 = 无；出走叙事用）
+pub const OFF_BANDSCR: u32 = 204; // i32 × 79361（band_scan 草稿区：桶/并查集/分组/直方图/计数桶——见 emerge.rs 段布局）
 pub const TRACEP_CAP: usize = 16384;
 static mut TRACEP_N: usize = 0;
 pub fn trace_push_post(slot: u32, x: f64, y: f64) {
@@ -361,7 +373,7 @@ pub fn trace_push_scan(slot: u32, enemy: i32, d: f64) {
     }
 }
 
-pub const N_REGIONS: usize = 195; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链；v1.7.0 +180-183 SoA 真相列；v1.8.0 +184-186 UKBCD/KDEAD/RIDX；v1.9.0 +187-192 beach 三真相列+桶快照双列+UIDMAP（末尾追加，旧偏移不变）
+pub const N_REGIONS: usize = 205; // v0.99：152+ 物理大气段；v1.4 +166/167；v1.5 +168-173 追踪/搁浅/季节；v1.5.1 +174-179 神力通道+睡眠链；v1.7.0 +180-183 SoA 真相列；v1.8.0 +184-186 UKBCD/KDEAD/RIDX；v1.9.0 +187-192 beach 三真相列+桶快照双列+UIDMAP；v1.13.0 +195-204 emerge 机制内核化段（末尾追加，旧偏移不变）
 
 // —— v0.99 A3 物理内核段 ——
 pub const OFF_USEP: u32 = 152; // u8 × MAX_UNITS（可分离标志，hot）
@@ -811,7 +823,10 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    14 // v1.10.0【跨路径根因十三】：wb_pack_end 网格改读 BKLX/BKLY tick 顶快照（NaN=新生行不入网格）；
+    15 // v1.13.0【机制内核化 + 战术演化核】：emerge.rs 三通道（wb_senescence_tick / wb_range_tick /
+    //        wb_band_scan）+ TACW 战术权重段（flight/stance 头输入调制）+ USCAR/UEXIL 真相列。
+    //        段尾追加 195-204（旧段偏移不变）；TS 侧 wb_version 校验与 pack 辅助同步成对更新。
+    // v1.10.0【跨路径根因十三】：wb_pack_end 网格改读 BKLX/BKLY tick 顶快照（NaN=新生行不入网格）；
     //        内核 spawn_unit 新行 BKLX/BKLY=NaN（与 TS allocRow 对偶）——网格/桶代际双侧恒 tick 顶
     // v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192 段尾追加
     //        （wb_beach_tick 水生搁浅通道内核化 + 桶懒重建 tick 起点位快照）；
@@ -1382,6 +1397,26 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     place!(OFF_BPREY, 4 + MAX_UNITS as usize * 4);
     align8!();
     place!(OFF_BCAND, 4 + MAX_UNITS as usize * 8 + MAX_UNITS as usize * 4);
+    // v1.13.0 emerge.rs：机制内核化段（尾追加——旧段偏移不变）
+    align8!();
+    place!(OFF_TDMG, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_EMIN, MAX_CIVS * 5 * 8);
+    place!(OFF_GOH, MAX_UNITS as usize);
+    align8!();
+    place!(OFF_BANDID, MAX_UNITS as usize * 4);
+    align8!();
+    place!(OFF_BANDT, 592);
+    align8!();
+    place!(OFF_TACW, 512 * 8 * 8);
+    align8!();
+    place!(OFF_TACCTL, 4);
+    align8!();
+    place!(OFF_USCAR, MAX_UNITS as usize * 8);
+    align8!();
+    place!(OFF_UEXIL, MAX_UNITS as usize * 4);
+    align8!();
+    place!(OFF_BANDSCR, emerge::SCR_I32_TOTAL * 4);
 
     let mut arena = vec![0u8; off];
     // dyn_parent 全 -1
@@ -1845,4 +1880,21 @@ pub extern "C" fn wb_arena_ptr() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn wb_max_units() -> u32 {
     MAX_UNITS as u32
+}
+
+// ---------------- v1.13.0 诊断仪器：超越函数位等抽查面（CI/开发用） ----------------
+/// fd_atan2 直通（诊断：与 V8 Math.atan2 位等性抽查——parity 根因定位用）
+#[no_mangle]
+pub extern "C" fn wb_test_atan2(y: f64, x: f64) -> f64 {
+    jsmath::fd_atan2(y, x)
+}
+/// fd_sin 直通
+#[no_mangle]
+pub extern "C" fn wb_test_sin(x: f64) -> f64 {
+    jsmath::fd_sin(x)
+}
+/// fd_cos 直通
+#[no_mangle]
+pub extern "C" fn wb_test_cos(x: f64) -> f64 {
+    jsmath::fd_cos(x)
 }

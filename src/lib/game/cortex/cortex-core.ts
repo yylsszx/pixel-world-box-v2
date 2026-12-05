@@ -17,6 +17,7 @@ import {
   CX_OUT,
   CX_PARAMS,
   CX_SV_TAU,
+  cxACUpdate,
   cxAdaptSigma,
   cxForward,
   cxInit,
@@ -109,6 +110,9 @@ export interface CxCivSnap {
   persona: { war: number; build: number; farm: number; trade: number; sea: number; faith: number };
   directive: number;
   directiveP: number;
+  /** v4 世代内在线 actor-critic：累计学习步数 / |δ| EMA（真·强化学习的实绩账） */
+  acN: number;
+  acDelta: number;
   hist: number[];
 }
 export interface CxSnapshot {
@@ -196,6 +200,22 @@ interface CxInst {
   race: number;
   /** 本实例最近一次被推理的全局序号（休眠判定） */
   lastSeenSeq: number;
+  // —— v4 世代内在线 actor-critic（转移账本：上心跳决策 → 本心跳奖励 + 新态自评）——
+  /** 待决转移态 s（上心跳特征包拷贝） */
+  pendX: Float32Array | null;
+  /** 待决转移的谕令动作 a */
+  pendA: number;
+  /** 决策时 log π(a|s)（off-policy 比率用） */
+  pendLogp: number;
+  /** 决策时 v(s)（诊断对照） */
+  pendV: number;
+  /** 本窗奖励（reward 消息入账；诚实惩罚扣减后） */
+  pendR: number;
+  /** 转移有效旗（首个心跳只建账不更新） */
+  pendW: boolean;
+  /** 在线学习累计步数 / |δ| EMA（面板） */
+  acN: number;
+  acDelta: number;
 }
 
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
@@ -300,6 +320,8 @@ export class CortexHost {
       instinct,
       race: c.race,
       lastSeenSeq: 0,
+      // v4 在线 actor-critic 转移账本（首心跳只建账不更新）
+      pendX: null, pendA: 0, pendLogp: 0, pendV: 0, pendR: 0, pendW: false, acN: 0, acDelta: 0,
     };
   }
 
@@ -385,17 +407,18 @@ export class CortexHost {
           const out = yr.subarray(j * CX_OUT, (j + 1) * CX_OUT);
           y.set(out, slots[j] * CX_OUT);
           // 精英透视不改写执政账本（lastValue/lastPersona 保留候选的真实状态）
-          if (!elite) this.noteInfer(this.insts.get(ids[slots[j]])!, out, seq);
+          if (!elite) this.noteInfer(this.insts.get(ids[slots[j]])!, out, seq, xs.subarray(j * CX_IN, j * CX_IN + CX_IN), this.kernel);
         }
       }
     } else {
       for (let k = 0; k < n; k++) {
         const inst = this.insts.get(ids[k]);
         if (!inst) continue; // 未注册：留零（client ensure 后即有）
-        const out = cxForward(elite ? inst.parent : inst.candidate, x.subarray(k * CX_IN, k * CX_IN + CX_IN), inst.scratch);
+        const xk = x.subarray(k * CX_IN, k * CX_IN + CX_IN);
+        const out = cxForward(elite ? inst.parent : inst.candidate, xk, inst.scratch);
         y.set(out, k * CX_OUT);
         if (elite) continue; // 精英透视不改写执政账本
-        this.noteInfer(inst, out, seq);
+        this.noteInfer(inst, out, seq, xk, null);
       }
     }
     // 两个心跳未被推理 → 休眠（client 活跃集调度所数；面板可见）
@@ -405,17 +428,41 @@ export class CortexHost {
     return { t: 'decisions', ids, y };
   }
 
-  /** 候选路径的执政账本更新（自我评估 / 人格 / 谕令 / 休眠计时） */
-  private noteInfer(inst: CxInst, out: ArrayLike<number>, seq: number): void {
-    inst.lastValue = Math.tanh(out[14]);
+  /** 候选路径的执政账本更新（自我评估 / 人格 / 谕令 / 休眠计时）。
+   *  v4：先完成上心跳的在线 actor-critic 转移（δ = pendR + γ·v(s') − v(s)，off-policy
+   *  比率校正 + 价值 TD + 熵正则——内核 cx_ac_update / JS 孪生 cxACUpdate），再记新转移。 */
+  private noteInfer(inst: CxInst, out: ArrayLike<number>, seq: number, x: ArrayLike<number>, kernel: CxKernel | null): void {
+    const vNext = Math.tanh(out[14]);
+    // —— 完成转移 (s, a, r, s')：世代内在线学习（演化之外的终身学习腿）——
+    if (inst.pendW && inst.learning && inst.pendX !== null) {
+      const backup = inst.candidate.slice(); // 拒绝时回滚（NaN/越界防御）
+      const delta = kernel !== null
+        ? kernel.acUpdate(inst.candidate, inst.pendX, inst.pendA, inst.pendLogp, inst.pendR, vNext)
+        : cxACUpdate(inst.candidate, inst.pendX, inst.scratch, inst.pendA, inst.pendLogp, inst.pendR, vNext);
+      if (Number.isFinite(delta)) {
+        inst.acN++;
+        inst.acDelta = inst.acDelta * 0.9 + Math.abs(delta) * 0.1;
+      } else {
+        inst.candidate = backup; // 坏步丢弃：权重与账本双回滚
+      }
+    }
+    inst.lastValue = vNext;
     for (let j = 0; j < 6; j++) inst.lastPersona[j] = out[j];
     inst.lastDirective = argmaxDir(out);
     inst.lastDirP = softmaxPDir(out, inst.lastDirective);
+    // —— 记新转移（s', a', ·, ·)：下心跳的 reward 消息补 r ——
+    inst.pendX = Float32Array.from(x as ArrayLike<number>);
+    inst.pendA = inst.lastDirective;
+    inst.pendLogp = Math.log(Math.max(1e-12, inst.lastDirP));
+    inst.pendV = vNext;
+    inst.pendR = 0;
+    inst.pendW = true;
     inst.dormant = false;
     inst.lastSeenSeq = seq;
   }
 
-  /** 奖励入账（r = 本窗适应度；v = 本窗开始时网络的自我评估） */
+  /** 奖励入账（r = 本窗适应度；v = 本窗开始时网络的自我评估）。
+   *  v4：同额进入在线学习账（pendR）——下心跳 infer 完成转移 (s,a,r,s')。 */
   private reward(ids: Int32Array, r: Float32Array, v: Float32Array): void {
     for (let k = 0; k < ids.length; k++) {
       const inst = this.insts.get(ids[k]);
@@ -423,6 +470,7 @@ export class CortexHost {
       const honest = CX_VALUE_PENALTY * Math.abs(v[k] - clamp(inst.fitEMA, -1.5, 1.5));
       inst.candReward += r[k] - honest;
       inst.candWindows++;
+      inst.pendR = r[k] - honest; // v4 在线 actor-critic 的转移奖励
     }
   }
 
@@ -552,6 +600,8 @@ export class CortexHost {
         persona: p,
         directive: i.lastDirective,
         directiveP: i.lastDirP,
+        acN: i.acN,
+        acDelta: Math.round(i.acDelta * 1000) / 1000,
         hist: i.hist.slice(-CX_HIST_LEN),
       });
     }

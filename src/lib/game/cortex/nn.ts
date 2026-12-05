@@ -45,7 +45,7 @@ export const CX_O_B3 = CX_O_W3 + CX_H2 * CX_OUT;
 /** 参数总量（含全部偏置） */
 export const CX_PARAMS = CX_O_B3 + CX_OUT;
 /** 架构指纹（存档校验：结构变更则丢弃旧权重） */
-export const CX_ARCH_VERSION = 3;
+export const CX_ARCH_VERSION = 4; // v4：+世代内在线 actor-critic（cxACUpdate / 内核 cx_ac_update）
 
 /** 谕令白名单（与 engine GameEngine.CIV_DIRECTIVES 键全序一致；索引 = 网络输出 6..13） */
 export const CX_DIRECTIVES = [
@@ -258,6 +258,98 @@ export function cxAdaptSigma(sig: Float32Array, noise: Float32Array, tau: number
 }
 
 /** 权重健全性（NaN/爆炸拒绝入库——与 neuro.ts 上线门同哲学） */
+// ---------------- v4：世代内在线 actor-critic（JS 回退孪生——与内核 cx_ac_update 功能等价） ----------------
+// 转移 (s, a, r, s')：对 w 就地更新（f32 语义）。返回 δ；NaN 输入 → NaN（宿主丢弃该步）。
+// 超参与内核成对（终版数值纪律）：γ=0.9 / α_v=0.004 / β_pi=0.002 / ENT=0.003
+export const AC_GAMMA = 0.9;
+export const AC_ALPHA_V = 0.004;
+export const AC_BETA_PI = 0.002;
+export const AC_ENT = 0.003;
+
+export function cxACUpdate(
+  w: Float32Array,
+  x: ArrayLike<number>,
+  s: CxScratch,
+  action: number,
+  logpOld: number,
+  reward: number,
+  vNext: number,
+): number {
+  const { h1, h2, out } = s;
+  // 前向（缓存）
+  cxForward(w, x, s);
+  const a = Math.max(0, Math.min(7, action | 0));
+  // 谕令 softmax
+  let mx = -Infinity;
+  for (let j = 0; j < 8; j++) mx = Math.max(mx, out[6 + j]);
+  const p: number[] = [];
+  let z = 0;
+  for (let j = 0; j < 8; j++) { p[j] = Math.exp(out[6 + j] - mx); z += p[j]; }
+  for (let j = 0; j < 8; j++) p[j] /= z;
+  const logpNew = Math.log(p[a] + 1e-12);
+  // TD 误差
+  const vS = Math.tanh(out[14]);
+  const delta = reward + AC_GAMMA * vNext - vS;
+  if (!Number.isFinite(delta)) return NaN;
+  // off-policy 比率
+  let ratio = Math.exp(logpNew - logpOld);
+  if (!Number.isFinite(ratio)) ratio = 1;
+  ratio = Math.max(0.25, Math.min(4, ratio));
+  // 熵
+  let hEnt = 0;
+  for (let j = 0; j < 8; j++) hEnt -= p[j] * Math.log(p[j] + 1e-12);
+  // 输出梯度
+  const gOut = new Float64Array(15);
+  gOut[14] = AC_ALPHA_V * delta;
+  for (let j = 0; j < 8; j++) {
+    if (j === a) gOut[6 + j] -= AC_BETA_PI * ratio * delta;
+    else gOut[6 + j] += AC_BETA_PI * ratio * delta * p[j];
+    gOut[6 + j] -= AC_BETA_PI * AC_ENT * p[j] * (Math.log(p[j] + 1e-12) + hEnt);
+  }
+  // 反传（残差干线：h2 = tanh(W2·h1+b2) + h1）
+  const gH2 = new Float64Array(CX_H2);
+  const gPre = new Float64Array(CX_H2);
+  const gH1 = new Float64Array(CX_H1);
+  for (let j = 0; j < CX_OUT; j++) {
+    if (gOut[j] === 0) continue;
+    for (let t = 0; t < CX_H2; t++) gH2[t] += gOut[j] * w[CX_O_W3 + t * CX_OUT + j];
+  }
+  for (let t = 0; t < CX_H2; t++) {
+    const tp = h2[t] - h1[t];
+    gPre[t] = gH2[t] * (1 - tp * tp);
+  }
+  for (let i = 0; i < CX_H1; i++) {
+    let acc = gH2[i]; // 恒等跳线
+    for (let t = 0; t < CX_H2; t++) acc += gPre[t] * w[CX_O_W2 + i * CX_H2 + t];
+    gH1[i] = acc;
+  }
+  for (let t = 0; t < CX_H1; t++) gH1[t] *= 1 - h1[t] * h1[t];
+  // 越界预检（任一坐标 NaN/|v|>80 → 整步拒绝）
+  for (let t = 0; t < CX_H1; t++) {
+    for (let i = 0; i < CX_IN; i++) {
+      const v = w[CX_O_W1 + i * CX_H1 + t] + gH1[t] * x[i];
+      if (!Number.isFinite(v) || Math.abs(v) > 80) return NaN;
+    }
+  }
+  // 就地更新
+  for (let t = 0; t < CX_H1; t++) {
+    for (let i = 0; i < CX_IN; i++) w[CX_O_W1 + i * CX_H1 + t] += gH1[t] * x[i];
+    const vb = w[CX_O_B1 + t] + gH1[t];
+    if (Number.isFinite(vb) && Math.abs(vb) <= 80) w[CX_O_B1 + t] = vb;
+  }
+  for (let t = 0; t < CX_H2; t++) {
+    for (let i = 0; i < CX_H1; i++) w[CX_O_W2 + i * CX_H2 + t] += gPre[t] * h1[i];
+    const vb = w[CX_O_B2 + t] + gPre[t];
+    if (Number.isFinite(vb) && Math.abs(vb) <= 80) w[CX_O_B2 + t] = vb;
+  }
+  for (let j = 0; j < CX_OUT; j++) {
+    for (let t = 0; t < CX_H2; t++) w[CX_O_W3 + t * CX_OUT + j] += gOut[j] * h2[t];
+    const vb = w[CX_O_B3 + j] + gOut[j];
+    if (Number.isFinite(vb) && Math.abs(vb) <= 80) w[CX_O_B3 + j] = vb;
+  }
+  return delta;
+}
+
 export function cxValid(w: Float32Array): boolean {
   for (let i = 0; i < CX_PARAMS; i++) {
     const v = w[i];

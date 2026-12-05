@@ -18,6 +18,8 @@ export interface CxKernel {
   /** 收编后逐参数步长自适应（就地改写 sig） */
   adapt(sig: Float32Array, noise: Float32Array): void;
   valid(w: Float32Array): boolean;
+  /** v4 世代内在线 actor-critic：w 就地更新（x = 转移态 s；a/logpOld/r/vNext 同宿主语义）→ δ（NaN = 拒绝） */
+  acUpdate(w: Float32Array, x: Float32Array, action: number, logpOld: number, reward: number, vNext: number): number;
 }
 
 interface RawExports {
@@ -35,6 +37,7 @@ interface RawExports {
   cx_valid(slot: number): number;
   cx_mutate(slot: number, scale: number, rng: bigint): bigint;
   cx_adapt(tau: number, lo: number, hi: number): void;
+  cx_ac_update(slot: number, action: number, logpOld: number, reward: number, vNext: number): number;
   memory: WebAssembly.Memory;
 }
 
@@ -140,6 +143,14 @@ export function kernelFromModule(mod: WebAssembly.Module): CxKernel | null {
       views();
       w.set(wk, 0);
       return ex.cx_valid(0) === 1;
+    },
+    acUpdate(wk, xk, action, logpOld, reward, vNext) {
+      views();
+      w.set(wk, 0);
+      x.set(xk.subarray(0, CX_IN), 0); // 转移态写入 bufx 第 0 行（前向已完成——复用安全）
+      const delta = ex.cx_ac_update(0, action, logpOld, reward, vNext);
+      if (Number.isFinite(delta)) wk.set(w.subarray(0, CX_PARAMS)); // 更新后的权重读回宿主
+      return delta;
     },
   };
 }

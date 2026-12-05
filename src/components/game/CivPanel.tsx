@@ -47,6 +47,10 @@ interface CivInfo {
   languishing: boolean;
   languishYears: number;
   riseFall: boolean;
+  // —— v1.13 军事条令（涌现式学习决策体系 L3）：五维军事文化 + 战绩账 ——
+  doctrine: { aggression: number; pursuit: number; reserve: number; siege: number; focus: number };
+  doctrineAcc?: { w: number; l: number; kr: number };
+  doctrineEvo: boolean;
   gold: number;
   knowledge: number;
   food: number;
@@ -470,6 +474,36 @@ function SocietyTab({ civ }: { civ: CivInfo }) {
           <p className="mt-1.5 text-[8px] leading-relaxed text-zinc-500">
             战争与胜利推高军国主义（宣战更频繁、军团更多）；和平岁月逐渐偃武。兵营×{builds.get(5) ?? 0} 持续训练战士。
           </p>
+          {/* —— v1.13 军事条令：五维军事文化（会战结局驱动——胜则固其道，败则变其术） —— */}
+          {civ.doctrineEvo && (
+            <div className="mt-1.5 rounded-sm border border-zinc-800 bg-zinc-900/50 px-1.5 py-1">
+              <p className="flex items-center justify-between text-[9px] font-bold uppercase tracking-wider text-zinc-500">
+                <span>军事条令</span>
+                <span className="font-mono text-[8px] text-zinc-400">
+                  {civ.doctrineAcc ? `${civ.doctrineAcc.w}胜 ${civ.doctrineAcc.l}败` : '未经战阵'}
+                </span>
+              </p>
+              <div className="mt-1 grid grid-cols-5 gap-1">
+                {([
+                  ['进攻', civ.doctrine.aggression, 'bg-red-500', '高=斩首直捣王都 / 低=蚕食拔钉'],
+                  ['追击', civ.doctrine.pursuit, 'bg-orange-500', '高=咬住溃军穷追 / 低=见好就收'],
+                  ['预备', civ.doctrine.reserve, 'bg-amber-500', '高=三线死等战机 / 低=一波压上'],
+                  ['围城', civ.doctrine.siege, 'bg-yellow-500', '高=长围久困 / 低=速攻强袭'],
+                  ['集火', civ.doctrine.focus, 'bg-lime-500', '左=集火最弱 / 右=猎杀领队'],
+                ] as const).map(([label, v, tone, tip]) => (
+                  <div key={label} title={tip}>
+                    <p className="text-center text-[8px] font-bold text-zinc-400">{label}</p>
+                    <div className="mt-0.5 h-1 rounded-full bg-zinc-800">
+                      <div className={`h-1 rounded-full ${tone}`} style={{ width: `${Math.round(v * 100)}%` }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <p className="mt-1 text-[7.5px] leading-relaxed text-zinc-600">
+                军事文化从会战结局中演化：胜仗固其道、败仗变其术，长期无战向均衡回潮；规模 ≥16 的进取军团可授旗远征（活动范围不受限）。
+              </p>
+            </div>
+          )}
           {civ.wars.length > 0 && (
             <div className="mt-1 rounded-sm border border-red-900/60 bg-red-950/30 px-1.5 py-1">
               {civ.wars.map((w) => (

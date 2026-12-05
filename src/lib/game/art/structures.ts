@@ -1173,12 +1173,77 @@ function structureOf(
 /** 超限纪元光环色（与 sprites.ts INF_AURA 同源） */
 const INF_AURA = ['#7df9ff', '#c084fc', '#f0abfc', '#fbbf24', '#a3e635', '#34d399', '#60a5fa', '#f87171']
 
+// ─── v1.13 营地帐篷（低阶段聚落的住宅形态：兽皮尖帐 + 国色门帘 + 篝火微光） ───
+// art 坐标系：调用方已在 layer B（内部再包 0.25 → 8px/格；底边贴地）。
+// 确定性变体：b.i 哈希 → 帐宽（4/5px）/补丁位/门帘开合；夜间门帘透暖光。
+function drawCampTent(
+  wc: CanvasRenderingContext2D,
+  b: Building,
+  civColor: [number, number, number] | null,
+  night: boolean,
+  fc: number,
+): void {
+  const h = (b.i * 2654435761) >>> 0
+  const wide = (h & 3) === 0
+  const cx = b.x * 8 + 4
+  const base = b.y * 8 + 8
+  const w = wide ? 5 : 4
+  const ht = wide ? 5 : 6
+  wc.save()
+  wc.scale(0.25, 0.25)
+  try {
+    // 帐体（兽皮暖褐——三角帐面两段明暗）
+    wc.fillStyle = '#8a6a48'
+    wc.beginPath()
+    wc.moveTo(cx, base - ht)
+    wc.lineTo(cx - (w >> 1), base)
+    wc.lineTo(cx + (w >> 1), base)
+    wc.closePath()
+    wc.fill()
+    wc.fillStyle = '#75593c'
+    wc.beginPath()
+    wc.moveTo(cx, base - ht)
+    wc.lineTo(cx + (w >> 1), base)
+    wc.lineTo(cx + 1, base)
+    wc.closePath()
+    wc.fill()
+    // 帐尖木杆
+    wc.fillStyle = '#4a3626'
+    wc.fillRect(cx - 0.5, base - ht - 1.5, 1, 2)
+    // 缝线补丁（哈希变体——风尘仆仆的迁徙者居所）
+    if ((h >> 3) & 1) {
+      wc.fillStyle = '#9c7c58'
+      wc.fillRect(cx - 1, base - 2, 1.5, 1.5)
+    }
+    // 门帘（国色——营地的归属一目了然；夜间透暖光）
+    const trim = civColor ? `rgb(${civColor[0]},${civColor[1]},${civColor[2]})` : '#b08a5a'
+    wc.fillStyle = night ? (fc % 40 < 20 ? '#ffd98a' : '#e8b45f') : trim
+    wc.beginPath()
+    wc.moveTo(cx, base - ht + 2.5)
+    wc.lineTo(cx - 1.2, base - 0.5)
+    wc.lineTo(cx + 1.2, base - 0.5)
+    wc.closePath()
+    wc.fill()
+    // 夜间地光（篝火余温——门帘下的暖晕）
+    if (night) {
+      wc.fillStyle = 'rgba(255,190,90,0.16)'
+      wc.beginPath()
+      wc.arc(cx, base - 1, 4, 0, Math.PI * 2)
+      wc.fill()
+    }
+  } finally {
+    wc.restore()
+  }
+}
+
 export interface ArtBuildingOpts {
   tier: number
   hpRatio: number
   fc: number
   night: boolean
   bedN: number
+  /** v1.13 营地视觉形态：帐篷（阶段 <2 的聚落——茅舍换兽皮尖帐，营地一眼可辨） */
+  tent?: boolean
 }
 
 /** art 空间建筑绘制入口（在 layer B 内调用；内部包 0.25 缩放 → 8px/格） */
@@ -1189,6 +1254,12 @@ export function drawArtBuilding(
   opts: ArtBuildingOpts,
 ): void {
   const { tier, hpRatio, fc, night } = opts
+  // —— v1.13 营地视觉形态：低阶段（营地/村落）住宅画帐篷（兽皮尖帐 + 国色门帘 + 暖火光）——
+  //    坐标系同源（scale 0.25 → 8px/格；底边贴地）；确定性变体（b.i 哈希——帐型/补丁/门帘色）
+  if (b.kind === B.HOUSE && opts.tent) {
+    drawCampTent(wc, b, civColor, night, fc)
+    return
+  }
   // —— #96 时代深化：高阶住宅（3 哥特庄园 / 4 公寓楼 / 5 摩天楼）切 Apollo 全库宅邸 ——
   //    坐标系与下方同源（scale 0.25 → 8px/格；居中×底边贴地）；夜窗点亮/冬季雪顶内置。
   if (b.kind === B.HOUSE && tier >= 3) {

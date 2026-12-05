@@ -1,5 +1,5 @@
 // ============ WorldBox Replica — Simulation Engine ============
-import type { Army, ArmyState, Building, CasusKind, Civ, CivBrain, CivDirectiveKind, Cyclone, Directive, DirectiveKind, DecorBuilding, Effect, EmergentWeapon, FxPrefs, Gene, GroundItem, ItemDef, ItemKind, BloodDecal, CorpseDecal, OverlayMode, RaceDef, RaceId, SaveData, SaveDataV1, SaveDataV2, SaveDataV3, SoundKind, SpeciesEco, StatsSnapshot, ToastMsg, TriggerCond, TriggerDef, TriggerRow, Unit, WarInfo, WeaponDefense, WeaponDoctrine, WorldEvent, WorldEventKind, WorldLaws, WorldWarState, Alliance, Family } from './types';
+import type { Army, ArmyState, Building, CasusKind, Civ, CivBrain, CivDirectiveKind, CivDoctrine, Cyclone, Directive, DirectiveKind, DecorBuilding, Effect, EmergentWeapon, FxPrefs, Gene, GroundItem, ItemDef, ItemKind, BloodDecal, CorpseDecal, OverlayMode, RaceDef, RaceId, SaveData, SaveDataV1, SaveDataV2, SaveDataV3, SoundKind, SpeciesEco, StatsSnapshot, ToastMsg, TriggerCond, TriggerDef, TriggerRow, Unit, WarInfo, WeaponDefense, WeaponDoctrine, WorldEvent, WorldEventKind, WorldLaws, WorldWarState, Alliance, Family } from './types';
 import { T, R, RACES, TRAITS, CIV_RACES, DEFAULT_LAWS, ITEM_DEFS, describeCond, JOBS, JOB_KEY, BUILDING_DEFS, BUILD_KINDS, CAPTURABLE, SLOT_FIELD, SLOT_ORDER, RARITY_META, BEST_BY_SLOT, CASUS_META, RACE_REL_BASE, ALLIANCE_COLORS, WONDERS, CIV_STAGES, CIV_STAGE_KINGDOM } from './types';
 import { EVO_KIND_META, applyEmTechMods, describeVis, inventIdea, inventTech, inventTrait, invalidateVisCache, mutateVis, tupleToVis, visFromGene, visToTuple } from './emergence';
 import type { EmModKey, EmTech, EvoKind, EvoNode, IdeaDef, VisGenome } from './emergence';
@@ -25,6 +25,8 @@ import { WorldSim } from './worldsim';
 import { AgentLawSystem, normalizeLaw } from './agentLaws';
 import { ep } from './engineParams';
 import { neuroAcc, neuroStance, neuroFlight, F_ACC, F_STANCE, F_FLIGHT, setNeuroEnabled, setFlightMode, neuroSnapshot, flightLastLogp } from './neuro';
+// v1.13 战术演化核（涌现式学习决策体系 L1：种族级在线战斗文化）
+import { tacModFlight, tacModStance, tacLearnTick, tacCultures, tacSerialize, tacApply, tacReset, tacResetLedger, tacDeathAcc, tacKillGrave, setTacEnabled } from './tac-core';
 import {
   collectDecision, collectKill, collectUnitDead, collectFleeEnd, collectEnemyGone,
 } from './online/collector';
@@ -304,6 +306,8 @@ export class GameEngine {
   panicNoteCd = 0;
   /** 游群提示冷却（tick）：放置文明生物时的「流落荒野」提示节流（防笔刷刷屏） */
   wanderNoteCd = -9999;
+  /** v1.13 涌现教学引导：首次放置文明生物成为游群时置位（gameStore 秒拍轮询 → 弹窗一次） */
+  emergenceHintDue = false;
 
   // ---------------- 成就系统（跨世界元进度，gameStore 持久化） ----------------
   /** 已解锁成就：id → 解锁年份（不随 generate 重置 — 跨世界元进度，由 gameStore 注入/回收） */
@@ -959,6 +963,11 @@ export class GameEngine {
     // 兴衰起伏状态重置（新世界无废墟无衰退账）
     this.ruinUntil.clear();
     this.lastDeclineEventTick.clear();
+    // v1.13 战术演化/条令：新世界新文化（种族战斗文化清零；账本重置；开关回法则）
+    tacReset();
+    tacResetLedger();
+    setTacEnabled(this.laws.tacticalEvo);
+    for (const c of this.civs) c.doctrineAcc = undefined;
     // 军团方阵 / 战争档案 / 文明旨意重置
     this.armies = [];
     this.armySeq = 1;
@@ -1518,6 +1527,7 @@ export class GameEngine {
         }
         if (civ < 0 && !opts?.silent && this.tickCount - this.wanderNoteCd > 600) {
           this.wanderNoteCd = this.tickCount;
+          this.emergenceHintDue = true; // v1.13 涌现教学引导（首次游群放置 → gameStore 弹窗一次）
           this.toast(`${RACES[race].name}人流落荒野——同族相依方能繁衍生息，终将凝聚成聚落`, 'info');
         }
       } else {
@@ -2030,6 +2040,18 @@ export class GameEngine {
     if (this.building[i] === BUILD_KINDS.RUIN) {
       this.ruinUntil.delete(i);
       this.destroyBuilding(i);
+      // v1.13 考古层：收复故土时或有前朝遗存重见天日——知识残卷/遗物（废墟的记忆反哺文明整体进步）
+      if (this.rng() < 0.4) {
+        const kn = 2 + ((this.rng() * 4) | 0);
+        civ.knowledge = (civ.knowledge ?? 0) + kn;
+        if (this.rng() < 0.18) {
+          const gold = 3 + ((this.rng() * 5) | 0);
+          civ.gold = (civ.gold ?? 0) + gold;
+          this.addEvent('discover', `「${civ.name}」的拓荒者从废墟中掘出前朝遗物——珠玉重光，价值${gold}金币的往事`, { colorHex: civ.colorHex, x: i % W, y: (i / W) | 0 });
+        } else {
+          this.addEvent('discover', `「${civ.name}」的垦荒者在断壁间拾得知识残卷（+${kn} 知识）——废墟之下，文明拾级而上`, { colorHex: civ.colorHex, x: i % W, y: (i / W) | 0 });
+        }
+      }
     }
     // 占领层同步清除（转正/割让/新占都走主权移交，不留虚界残影）
     if (this.occCiv[i] !== -1) { this.occCiv[i] = -1; this.occStr[i] = 0; this.occSet.delete(i); }
@@ -4315,9 +4337,17 @@ export class GameEngine {
     this.beachedAquaticTick();
     // —— 百兽迁徙（引擎级通道：灭绝野生动物的低频回归 —— 每 600 tick ≈3.3 年掷签一支迁徙兽群）——
     if (this.tickCount % 600 === 61) this.wildlifeReboundTick();
-    // —— 文明自然涌现（引擎级通道）：游群合作繁衍凝聚（每 120 tick 扫描）+ 聚落引力圈活动范围牵引（每 30 tick）——
+    // —— 文明自然涌现（v1.13 机制内核化）：游群合作繁衍凝聚（每 120 tick 扫描——wb_band_scan 内核主路径）+ 聚落引力圈活动范围牵引（每 30 tick——wb_range_tick 内核主路径）——
     if (this.tickCount % 120 === 77) this.emergenceTick();
-    if (this.tickCount % 30 === 23) this.rangeTick();
+    if (this.tickCount % 30 === 23) {
+      setTacEnabled(this.laws.tacticalEvo); // 战术演化开关同步（内核 TACCTL 位 + JS 回退同源）
+      this.rangeTick();
+    }
+    // —— 战创后遗（v1.13）：重创幸存者留下永久伤痕（缓慢复健——个体层的兴衰波动）——
+    if (this.tickCount % 120 === 36 && this.laws.riseFall) this.scarTick();
+    // —— 战术演化学习拍（v1.13 L1）：种族战斗文化从实战 K/D 差分中生长/生疏（每 480 tick = 12 年）——
+    // —— 条令生疏拍（v1.13 L3）：长期无战的文明军事文化向均衡回潮 ——
+    if (this.tickCount % 480 === 41) { this.tacticalLearnTick(); this.doctrineFadeTick(); }
     // —— 文明火种（引擎级通道：与百兽迁徙对称的文明侧回迁腿 —— 全文明覆灭后流浪部族重建王国）——
     if (this.tickCount % 600 === 121) this.civReboundTick();
     // —— 猎手扑杀（引擎级通道：内核捕食者追不上猎物的能量链补环 —— 每 20 tick 一轮扑杀窗口）——
@@ -5219,7 +5249,10 @@ export class GameEngine {
       if (!foe) { continue; }
       let dx = u.x - foe.x;
       let dy = u.y - foe.y;
-      const d = Math.hypot(dx, dy);
+      // v1.13 位等根治：内核 wb_kb_tick 用 fd_hypot——JS 孪生必须同源 fdlibm
+      //（V8 Math.hypot 缩放法与 fdlibm 有 36.5% 末位位差——v1.8.0 KB 内核化遗留的潜伏位差源，
+      //  旧 800 tick 门下漂移未过 1e-9 快照舍入阈故未显形；战术演化调制放大漂移后穿阈——本轮 parity 首裂根因）
+      const d = fdHypot(dx, dy);
       if (d < 1e-4) { dx = 1; dy = 0; } else { dx /= d; dy /= d; }
       // 位移按体重：巨龙几乎不动、哥布林飞退（0.1~0.42 tile —— 一个身位内的弹退）
       const mass = Math.max(0.25, Math.min(1, 60 / Math.max(20, u.maxHp ?? 40)));
@@ -5584,6 +5617,13 @@ export class GameEngine {
     for (let i = this.units.length - 1; i >= 0; i--) {
       if (RD[i] === 0) continue;
       const u = this.units[i];
+      // —— v1.13 战术演化 K/D 账本（确定性收尸口径——双路径逐位一致）：
+      //    阵亡计入种族死亡账；死者带走的击杀入坟账（防 sumK 差分误负——杀手虽亡其功不没）
+      {
+        const r = u.race;
+        tacDeathAcc.set(r, (tacDeathAcc.get(r) ?? 0) + 1);
+        if (u.kills > 0) tacKillGrave.set(r, (tacKillGrave.get(r) ?? 0) + u.kills);
+      }
       // —— 僵尸病毒（世界法则，旧档缺字段按 true）：瘟疫致死 35% 尸变（复用 zombify 原地转化）——
       if (u.infected && this.laws.zombieVirus !== false && !RACES[u.race].undead && !RACES[u.race].aquatic && !RACES[u.race].flying && this.rng() < 0.35) {
         u.infected = false;
@@ -6076,6 +6116,7 @@ export class GameEngine {
       F_FLIGHT[6] = Math.min(3, Math.max(0, foes - 1)) / 3;
       F_FLIGHT[7] = GameEngine.MONSTER_LOOT.has(u.race) ? 1 : 0;
       F_FLIGHT[8] = Math.min(20, u.kills) / 20;
+      tacModFlight(u.race, F_FLIGHT); // v1.13 战术演化核：种族战斗文化调制（内核侧同式——双路径位等）
       const flAct = neuroFlight(F_FLIGHT);
       // Task 38 在线采集：状态拷贝 + 双策略动作 + π_old（开关关闭时 no-op，<0.1µs）
       collectDecision(u.id, this.tickCount, this.isHerbivoreRace(u.race), F_FLIGHT, flAct);
@@ -6114,6 +6155,7 @@ export class GameEngine {
       F_STANCE[9] = u.army != null ? 1 : 0;
       F_STANCE[10] = def.isCiv ? 1 : 0;
       F_STANCE[11] = Math.min(20, u.kills) / 20;
+      tacModStance(u.race, F_STANCE); // v1.13 战术演化核：种族战斗文化调制（内核侧同式——双路径位等）
       const stance = neuroStance(F_STANCE);
       if (stance === 3) {
         // 伤重脱离：劣势散兵撤出战斗保全性命（撤离期间 fleeT 冷却，脱离接触）
@@ -9313,13 +9355,33 @@ export class GameEngine {
     return Math.round(Math.min(100, popS * 30 + houseS * 20 + foodS * 15 + stabS * 20 + milS * 8 + techS * 7));
   }
 
-  /** 游群扫描：无主文明生物按种族 × 邻近度（9 格传递闭包）聚簇——网格哈希 + 并查集 O(N)。
-   *  无状态设计：不跨 tick 追踪游群身份（聚与散由当下决定——存档零兼容负担）；返回按规模降序前 12 群。 */
-  scanBands(): { race: number; members: Unit[]; cx: number; cy: number }[] {
+  /** 游群扫描：无主文明生物按邻近度（9 格传递闭包）聚簇——网格哈希 + 并查集 O(N)。
+   *  无状态设计：不跨 tick 追踪游群身份（聚与散由当下决定——存档零兼容负担）；返回按规模降序前 12 群。
+   *  v1.13 机制内核化：wb_band_scan 内核主路径（开地址桶 + 并查集 + 计数桶稳定排序——
+   *  BANDID 列 + BANDT 表产出，TS 经 BANDID 重建成员清单）；JS 回退 = 本体孪生。
+   *  v1.13 多种族混居：不再按种族分裂聚类——任何文明种族可同群漂泊（乱世同途）；
+   *  band.race = 多数种族（平局取成员序先见者）；minority = 少数族裔数（随群扎营成为国民）。 */
+  scanBands(): { race: number; members: Unit[]; cx: number; cy: number; minority?: number }[] {
+    const n = this.units.length;
+    // —— 内核主路径：wb_band_scan → BANDT 表 + BANDID 列 → 成员清单重建 ——
+    const kt = WBB.bandScan(this, n);
+    if (kt !== null) {
+      const view = WBB.bandIdView();
+      if (view === null) return [];
+      const out: { race: number; members: Unit[]; cx: number; cy: number; minority?: number }[] = kt.map((b) => ({
+        race: b.race, members: [], cx: b.cx, cy: b.cy, minority: b.minority,
+      }));
+      for (let s = 0; s < n && s < 4096; s++) {
+        const b = view[s];
+        if (b >= 0 && b < out.length) out[b].members.push(this.units[s]);
+      }
+      return out;
+    }
+    // —— JS 回退孪生（多种族混居语义——与内核位等）——
     const CELL = 9;
     const wand: Unit[] = [];
     const buckets = new Map<number, number[]>();
-    for (let ui = 0; ui < this.units.length; ui++) {
+    for (let ui = 0; ui < n; ui++) {
       const u = this.units[ui];
       if (u.dead || u.civ >= 0 || u.boat) continue;
       const def = RACES[u.race];
@@ -9330,11 +9392,11 @@ export class GameEngine {
       const arr = buckets.get(k);
       if (arr) arr.push(wi); else buckets.set(k, [wi]);
     }
-    const n = wand.length;
-    const parent = new Int32Array(n);
-    for (let i = 0; i < n; i++) parent[i] = i;
+    const wn = wand.length;
+    const parent = new Int32Array(wn);
+    for (let i = 0; i < wn; i++) parent[i] = i;
     const find = (i: number): number => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < wn; i++) {
       const u = wand[i];
       const bx = ((u.x / CELL) | 0);
       const by = ((u.y / CELL) | 0);
@@ -9345,10 +9407,11 @@ export class GameEngine {
           for (let aj = 0; aj < arr.length; aj++) {
             const j = arr[aj];
             const v = wand[j];
-            if (v.race !== u.race) continue;
+            // v1.13 多种族混居：同种族优先联结（半径 9.2 格），异族同伴半径收紧（4 格——同途而不同心）
             const ddx = v.x - u.x;
             const ddy = v.y - u.y;
-            if (ddx * ddx + ddy * ddy > 85) continue; // ≤9.2 格（游群凝聚力半径）
+            const rr = v.race === u.race ? 85 : 16;
+            if (ddx * ddx + ddy * ddy > rr) continue;
             const ri = find(i);
             const rj = find(j);
             if (ri !== rj) parent[rj] = ri;
@@ -9357,20 +9420,34 @@ export class GameEngine {
       }
     }
     const comps = new Map<number, number[]>();
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < wn; i++) {
       const r = find(i);
       const arr = comps.get(r);
       if (arr) arr.push(i); else comps.set(r, [i]);
     }
-    const bands: { race: number; members: Unit[]; cx: number; cy: number }[] = [];
+    const bands: { race: number; members: Unit[]; cx: number; cy: number; minority?: number }[] = [];
     for (const idxArr of comps.values()) {
       if (idxArr.length < 3) continue;
       const members: Unit[] = [];
-      let race = 0;
       let sx = 0;
       let sy = 0;
-      for (const wi of idxArr) { const m = wand[wi]; members.push(m); sx += m.x; sy += m.y; race = m.race; }
-      bands.push({ race, members, cx: sx / members.length, cy: sy / members.length });
+      for (const wi of idxArr) { const m = wand[wi]; members.push(m); sx += m.x; sy += m.y; }
+      // 多数种族（平局取成员序先见者）
+      const cnt = new Map<number, number>();
+      const first = new Map<number, number>();
+      for (let k = 0; k < members.length; k++) {
+        const r = members[k].race;
+        cnt.set(r, (cnt.get(r) ?? 0) + 1);
+        if (!first.has(r)) first.set(r, k);
+      }
+      let race = 0;
+      let bestN = -1;
+      let bestFirst = Infinity;
+      for (const [r, c] of cnt) {
+        const f = first.get(r) ?? Infinity;
+        if (c > bestN || (c === bestN && f < bestFirst)) { race = r; bestN = c; bestFirst = f; }
+      }
+      bands.push({ race, members, cx: sx / members.length, cy: sy / members.length, minority: members.length - bestN });
     }
     bands.sort((a, b) => b.members.length - a.members.length);
     return bands.slice(0, 12);
@@ -9475,13 +9552,20 @@ export class GameEngine {
           const civ = this.civs[id];
           if (civ) {
             let adopted = 0;
+            let exiles = 0; // v1.13 流亡叙事：流亡者占新邦比例（乱世同途的见证）
             for (const m of band.members) {
               if (m.dead || m.civ >= 0) continue;
               m.civ = id;
+              if (m.exileFrom != null) exiles++;
               civ.pop++;
               adopted++;
             }
-            if (adopted > 0) this.toast(`${RACES[band.race].name}人的游群扎下营地「${civ.name}」`, 'good');
+            if (adopted > 0) {
+              this.toast(`${RACES[band.race].name}人的游群扎下营地「${civ.name}」`, 'good');
+              if (exiles >= 2) {
+                this.addEvent('settle', `「${civ.name}」在废墟与荒野之间立营——${exiles} 名流亡者终于有了新家（乱世同途，殊途同归）`, { colorHex: civ.colorHex, x: spot.x, y: spot.y });
+              }
+            }
           }
         } else if (this.rng() < 0.4) {
           // 无处扎根（列强环伺）→ 举族迁入最近的同种族聚落（移民潮）
@@ -9495,12 +9579,14 @@ export class GameEngine {
             if (d < hd) { hd = d; host = c; }
           }
           if (host) {
+            let exiles = 0; // v1.13 流亡叙事：他乡接纳了多少故人之子
             for (const m of band.members) {
               if (m.dead || m.civ >= 0) continue;
               m.civ = host.id;
+              if (m.exileFrom != null) { exiles++; m.exileFrom = undefined; }
               host.pop++;
             }
-            this.addEvent('settle', `流落的${RACES[band.race].name}人无处扎根，举族迁入「${host.name}」`, { colorHex: host.colorHex, x: band.cx, y: band.cy });
+            this.addEvent('settle', `流落的${RACES[band.race].name}人无处扎根，举族迁入「${host.name}」${exiles > 0 ? `（含 ${exiles} 名流亡者——他乡收留了故人之子）` : ''}`, { colorHex: host.colorHex, x: band.cx, y: band.cy });
           }
         }
       }
@@ -9707,6 +9793,7 @@ export class GameEngine {
         if (u.dead || u.civ !== civ.id || u.boat || u.army != null || u.id === kingId) continue;
         if ((u.job ?? 0) !== JOB_KEY.peasant) this.setJob(u, JOB_KEY.peasant); // 弃业离乡（职人属性随 setJob 重算，无主弓手不再走国军弹道）
         u.civ = -1; // 重归荒野——游群系统接手（合作繁衍/凝聚新营地/融入他乡：局部之枯反哺文明扩散）
+        u.exileFrom = civ.id; // v1.13 流亡记忆：出走者记得故乡（融入新聚落时带出叙事）
         civ.pop--;
         this.fx('dust', u.x, u.y, 20);
         this.declineEvent(civ, `「${civ.name}」的居民背井离乡——${u.name}踏上流亡之路，故园渐成废墟`);
@@ -9790,9 +9877,12 @@ export class GameEngine {
 
   /** 个体盛衰曲线（每 40 tick = 1 年，无 rng 纯确定性——双路径逐位一致）：
    *  幼年柔弱（力量未长成）→ 壮年恢复（伤病与成长的复原）→ 老年衰退（不可逆的衰老）。
-   *  SoA 列直写（UnitShell setter → arena 列），内核战斗自动取用——老兵真的会老。
-   *  地板取种族基线（科技地板跟装备走）：特质/基因的强者衰老后仍强于凡人，只是不如自己的当年。 */
+   *  v1.13 机制内核化：wb_senescence_tick 内核主路径（TDMG 列 JS 预打包；USCAR 战创地板两侧同列）；
+   *  JS 回退路径 = 本体孪生（同式同值——位等由构造成立）。
+   *  v1.13 战创：USCAR（0..1）折减三阶段地板（伤愈不复全勇）+ 壮年缓慢复健（×0.985/年）。 */
   senescenceTick() {
+    // 内核主路径（TDMG 列预打包内建于 WBB.senescenceTick）
+    if (WBB.senescenceTick(this, this.units.length) >= 0) return;
     for (let k = 0; k < this.units.length; k++) {
       const u = this.units[k];
       if (u.dead || u.boat || (u.stasis ?? 0) > 0) continue;
@@ -9801,30 +9891,62 @@ export class GameEngine {
       if (!def) continue;
       const r = u.age / u.maxAge;
       const tD = u.tDmg ?? 1;
+      const scar = u.scar ?? 0; // v1.13 战创（0 = 无）
       if (r > 0.65) {
-        // 老年衰退：向物种半力地板滑落（×0.93/年——约 8 年衰去三成，英雄迟暮）
-        const fd = def.dmg * tD * 0.5;
-        const fs = def.speed * 0.55;
+        // 老年衰退：向物种半力地板滑落（×0.93/年——约 8 年衰去三成，英雄迟暮；战创折减地板——旧伤在暮年加倍作痛）
+        const fd = def.dmg * tD * 0.5 * (1 - 0.35 * scar);
+        const fs = def.speed * 0.55 * (1 - 0.3 * scar);
         if (u.dmg > fd) u.dmg = Math.max(fd, u.dmg * 0.93);
         if (u.speed > fs) u.speed = Math.max(fs, u.speed * 0.95);
       } else if (r < 0.15) {
         // 幼年柔弱：孩童力气未长成（×0.95/年 向下——少年不能挥动父亲的剑）
-        const fd = def.dmg * tD * 0.6;
-        const fs = def.speed * 0.75;
+        const fd = def.dmg * tD * 0.6 * (1 - 0.2 * scar);
+        const fs = def.speed * 0.75 * (1 - 0.15 * scar);
         if (u.dmg > fd) u.dmg = Math.max(fd, u.dmg * 0.95);
         if (u.speed > fs) u.speed = Math.max(fs, u.speed * 0.96);
       } else {
-        // 壮年恢复：只托举低于种族基线者（成长/康复——不碰特质/科技/基因的加成部分）
-        const fd = def.dmg * tD;
+        // 壮年恢复：只托举低于种族基线者（成长/康复——不碰特质/科技/基因的加成部分）；
+        // 战创折减基线（伤愈不复全勇）+ 缓慢复健（岁月疗伤，×0.985/年）
+        const fd = def.dmg * tD * (1 - 0.25 * scar);
         if (u.dmg < fd) u.dmg = Math.min(fd, u.dmg * 1.05);
         if (u.speed < def.speed) u.speed = Math.min(def.speed, u.speed * 1.04);
+        if (scar > 0) u.scar = scar * 0.985;
       }
     }
   }
 
+  /** 战创后遗（v1.13 个体兴衰波动）：重创（hurt ≥ 40）幸存者留下永久伤痕
+   *  （scar +0.3 上限 0.8：力量/速度地板折减——伤愈不复全勇，岁月疗伤极慢）。
+   *  引擎级通道（每 120 tick；确定性 rng 消费——双路径逐位一致）。 */
+  scarTick() {
+    for (let k = 0; k < this.units.length; k++) {
+      const u = this.units[k];
+      if (u.dead || (u.hurt ?? 0) < 40) continue;
+      if (u.maxAge > 500) continue; // 不朽造物无伤痕
+      const def = RACES[u.race];
+      if (!def || !def.isCiv) continue; // 野性生灵的生死不裁伤痕（叙事焦点在文明个体）
+      if (this.rng() < 0.25 && (u.scar ?? 0) < 0.8) {
+        u.scar = Math.min(0.8, (u.scar ?? 0) + 0.3);
+        if (this.rng() < 0.12) {
+          this.addEvent('war', `${u.name}带着重伤活了下来——那道疤会跟他一辈子`, { x: u.x, y: u.y });
+        }
+      }
+    }
+  }
+
+  /** 战术演化学习拍（v1.13 L1，每 480 tick = 12 年）：种族战斗文化从实战 K/D 差分中生长/生疏。
+   *  全引擎级 JS 通道（确定性列算术——双路径逐位一致）；详见 tac-core.ts。 */
+  tacticalLearnTick() {
+    setTacEnabled(this.laws.tacticalEvo);
+    if (!this.laws.tacticalEvo) return;
+    tacLearnTick(this.units);
+  }
+
   /** 聚落引力圈（人口活动范围·深度绑定，每 30 tick 一轮软牵引）：
    *  超出活动半径的国民被聚落生活缓缓拉回——营地 7 格 → 村落 11 → 部落 15 → 酋邦 20 → 王国 30，实力增益 ±15%。
-   *  战时战士 / 商队 / 船员 / 军团成员 / 归途就寝者免检（战争与生计优先于乡土引力）。 */
+   *  战时战士 / 商队 / 船员 / 军团成员 / 归途就寝者免检（战争与生计优先于乡土引力）。
+   *  v1.13 机制内核化：wb_range_tick 内核主路径（EMIN 文明表 + GOH 归途旗标 JS 预打包；
+   *  rng 双向同步——每越界者恰 2 掷，双路径逐位一致）；JS 回退 = 本体孪生。 */
   rangeTick() {
     if (this.civs.length === 0) return;
     const centers: ({ x: number; y: number } | null)[] = [];
@@ -9835,6 +9957,17 @@ export class GameEngine {
       centers.push(this.civCenterOf(civ));
       radii.push(this.civActR(civ));
       wars.push(this.civAtWar(civ.id));
+    }
+    // —— 内核主路径：预打包 EMIN（cx/cy/actR/war/alive）+ GOH（goHome != null 旗标）——
+    {
+      const table = this.civs.slice(0, 64).map((c, i) => ({
+        cx: centers[i]?.x ?? 0,
+        cy: centers[i]?.y ?? 0,
+        actR: radii[i] ?? 0,
+        war: wars[i] ?? false,
+        alive: !!(c.alive && c.pop > 0 && centers[i]),
+      }));
+      if (WBB.rangeTick(this, this.units.length, table) >= 0) return;
     }
     for (const u of this.units) {
       if (u.dead || u.civ < 0) continue;
@@ -9849,8 +9982,10 @@ export class GameEngine {
       if (dx * dx + dy * dy <= rr * rr) continue;
       const ang = Math.atan2(-dy, -dx) + (this.rng() - 0.5) * 0.8;
       const rd = rr * (0.35 + this.rng() * 0.3);
-      u.tx = Math.max(0.5, Math.min(W - 0.5, c.x + Math.cos(ang) * rd));
-      u.ty = Math.max(0.5, Math.min(H - 0.5, c.y + Math.sin(ang) * rd));
+      // v1.13 位等修复：内核 wb_range_tick 用 fd_sin/fd_cos——JS 孪生必须同源 fdlibm
+      //（V8 Math.sin 与 fdlibm 有末位位差——fdmath.ts 既有定论；atan2 双侧实测 0 位差可直用）
+      u.tx = Math.max(0.5, Math.min(W - 0.5, c.x + fdCos(ang) * rd));
+      u.ty = Math.max(0.5, Math.min(H - 0.5, c.y + fdSin(ang) * rd));
     }
   }
 
@@ -10115,6 +10250,59 @@ export class GameEngine {
   static readonly ARMY_SPEED = 0.05;
   /** 军团解散后的再征兵冷却（tick） */
   static readonly ARMY_CD = 900;
+  /** v1.13 远征授旗门槛：军团达到此规模可编为远征军（活动范围不受限） */
+  static readonly EXPEDITION_MIN = 16;
+
+  // ================== v1.13 军事条令（涌现式学习决策体系 L3） ==================
+  /** 条令读数（旧档/未学习缺省 = 均衡基线 0.5——行为与旧版近似） */
+  milDoctrineOf(civId: number): CivDoctrine {
+    const civ = this.civs[civId];
+    if (civ?.doctrine) return civ.doctrine;
+    const base: CivDoctrine = { aggression: 0.5, pursuit: 0.5, reserve: 0.5, siege: 0.5, focus: 0.5 };
+    if (civ) civ.doctrine = base;
+    return base;
+  }
+
+  /** 条令学习（会战结局驱动：胜则国其道，败则变其术——确定性算术，无 rng 消耗）。
+   *  维度归因：会战胜 → 进攻/预备/集火按战时所用维度强化；败 → 同维度弱化 + 谨慎化（aggression 降）。
+   *  幅度随战绩账递减（胜仗打多了成为传统，难再动摇）；长期无战 → 向 0.5 均衡回潮（军事文化也会生疏）。 */
+  doctrineLearn(civId: number, won: boolean, casus: number) {
+    if (!this.laws.doctrineEvo) return;
+    const civ = this.civs[civId];
+    if (!civ?.alive) return;
+    const d = this.milDoctrineOf(civId);
+    const acc = civ.doctrineAcc ?? (civ.doctrineAcc = { w: 0, l: 0, kr: 0 });
+    if (won) acc.w++; else acc.l++;
+    acc.kr = acc.kr * 0.9 + casus * 0.1; // 伤亡交换率 EMA（1 = 对等；>1 我方伤亡更重）
+    const lr = 0.045 / (1 + (acc.w + acc.l) / 24); // 战绩越多传统越牢
+    if (won) {
+      d.aggression = Math.min(1, d.aggression + lr * 0.8);
+      d.pursuit = Math.min(1, d.pursuit + lr);
+      d.reserve = Math.min(1, d.reserve + lr * 0.6);
+      d.siege = Math.min(1, d.siege + lr * 0.5);
+      // 集火文化随胜法漂移：低伤亡完胜 → 斩首文化抬头（擒贼擒王）；惨胜 → 转向集火最弱（止血优先）
+      d.focus = acc.kr <= 1 ? Math.min(1, d.focus + lr * 0.5) : Math.max(0, d.focus - lr * 0.5);
+    } else {
+      d.aggression = Math.max(0, d.aggression - lr * (0.6 + acc.kr * 0.4));
+      d.pursuit = Math.max(0, d.pursuit - lr * 0.8);
+      d.reserve = Math.max(0, d.reserve - lr * 0.4);
+      d.siege = Math.max(0, d.siege - lr * 0.6);
+      d.focus = (d.focus + 0.5) / 2; // 败战集火策略动摇：向均衡试探
+    }
+  }
+
+  /** 条令生疏拍（civsTick 每 480 tick：长期无战事的文明军事文化向均衡回潮） */
+  doctrineFadeTick() {
+    if (!this.laws.doctrineEvo) return;
+    for (const civ of this.civs) {
+      if (!civ.alive || !civ.doctrine) continue;
+      if ((civ.doctrineAcc?.w ?? 0) + (civ.doctrineAcc?.l ?? 0) === 0) continue;
+      const d = civ.doctrine;
+      for (const k of ['aggression', 'pursuit', 'reserve', 'siege', 'focus'] as const) {
+        d[k] += (0.5 - d[k]) * 0.06;
+      }
+    }
+  }
 
   /** 组建军团：从王都周边集结战士/弓手成方阵（需处于战争状态；酋邦（3）起——部落械斗不成建制） */
   tryFormArmy(civ: Civ, targetCiv?: number): Army | null {
@@ -10307,8 +10495,20 @@ export class GameEngine {
       if (leaderDead) this.electLeader(a);
       // 残部不足 → 解散
       if (a.members.length < 4) { this.disbandArmy(a, true); continue; }
+      // —— v1.13 远征授旗：军团达规模门槛（≥16）且军事文化进取 → 编为远征军 ——
+      //    远征军活动范围不受限：免补给线衰减 + 可渡海远征 + 可选取远目标（劳师远征的底气是规模与传统）
+      if (!a.expedition && a.members.length >= GameEngine.EXPEDITION_MIN && a.state !== 'retreat' && this.tickCount % 60 === 0) {
+        const doc0 = this.milDoctrineOf(a.civ);
+        if (doc0.aggression >= 0.55 && this.rng() < 0.25 + doc0.aggression * 0.45) {
+          a.expedition = true;
+          a.expedSince = this.tickCount;
+          this.addEvent('army', `${a.name}受旗远征——${a.members.length} 人劲旅出疆门，山海不能限其足`, { colorHex: civ.colorHex, x: a.x, y: a.y });
+          this.toast(`「${this.civs[a.civ]?.name}」的${a.name}誓师远征`, 'war');
+        }
+      }
       // —— 补给线：深入敌境的军团士气缓降（机械化军团自持补给，半径更大）——
-      if (a.state !== 'retreat' && this.tickCount % 25 === 0) {
+      //    v1.13 远征军自持辐重：活动范围不受限（免衰减——正是「远征」的本义）
+      if (a.state !== 'retreat' && !a.expedition && this.tickCount % 25 === 0) {
         const mech = this.techModsOf(a.civ).mech > 0;
         const limit = mech ? 26 : 15;
         let near = Infinity;
@@ -10328,11 +10528,13 @@ export class GameEngine {
       }
       // —— 溃退追击（Task 36）：溃退敌军进入我军锋线 6 格 → 追亡逐北，殿后者持续折损 ——
       //    （会战胜利从「目送溃军远去」变成歼灭追击 —— 战争更快分出胜负，不再无限僵持）
+      //    v1.13 追击条令：追击毅力高的文明咬得更紧、杀得更狠（0.5 基线 = 旧版 6 格/40%）
       if (a.state !== 'retreat' && this.tickCount % 10 === 0) {
+        const docP = this.milDoctrineOf(a.civ);
         for (const o of this.armies) {
           if (o === a || o.civ === a.civ || o.state !== 'retreat' || !this.atWar(a.civ, o.civ)) continue;
-          if (Math.hypot(o.x - a.x, o.y - a.y) > 6) continue;
-          if (this.rng() < 0.4 && o.members.length > 0) {
+          if (Math.hypot(o.x - a.x, o.y - a.y) > 3 + docP.pursuit * 6) continue;
+          if (this.rng() < 0.25 + docP.pursuit * 0.3 && o.members.length > 0) {
             const victim = this.unitById.get(o.members[(this.rng() * o.members.length) | 0]);
             if (victim && !victim.dead) {
               victim.hp = 0;
@@ -10422,14 +10624,21 @@ export class GameEngine {
     }
   }
 
-  /** 行军目标（v0.54 分进合击）：王都 45% / 最近敌边境要冲 30% / 敌野战军团 25%
-   *  （多军团各自择路——不再全员扎堆直冲王都的一窝蜂打法） */
+  /** 行军目标（v0.54 分进合击 → v1.13 条令加权）：寻求会战 / 最近敌边境要冲 / 兵锋直指王都
+   *  （多军团各自择路——不再全员扎堆直冲王都的一窝蜂打法）。
+   *  v1.13 军事条令：三路权重由军事文化决定（追击毅力↑ → 偏爱决战；进攻性↑ → 直捣王都）——
+   *  旧版固定 25%/30%/45%，基线条令（0.5）恰与其重合（旧档行为零漂移）。 */
   armyMarchTarget(a: Army): { x: number; y: number } | null {
     const e = this.civs[a.targetCiv];
     if (!e?.alive) return null;
+    const doc = this.milDoctrineOf(a.civ);
     const roll = this.rng();
-    // —— 25%：寻求会战——压向敌国最大的野战军团（围点打援 / 决战歼灭）——
-    if (roll < 0.25) {
+    // 寻求会战权重：0.25 × (0.6 + 追击×0.8) —— 基线 0.25；追击文化高至 0.35、低至 0.15
+    const wSeek = 0.25 * (0.6 + doc.pursuit * 0.8);
+    // 边境要冲权重：0.30 × (1.3 − 进攻性×0.6) —— 基线 0.30；蚕食文化高至 0.39、斩首文化低至 0.21
+    const wFrontier = 0.30 * (1.3 - doc.aggression * 0.6);
+    // —— 寻求会战——压向敌国最大的野战军团（围点打援 / 决战歼灭；追击文化驱动）——
+    if (roll < wSeek) {
       let bestArmy: Army | null = null;
       let bestSize = 0;
       for (const o of this.armies) {
@@ -10439,8 +10648,8 @@ export class GameEngine {
       }
       if (bestArmy) return { x: bestArmy.x, y: bestArmy.y };
     }
-    // —— 30%：边境要冲——最近的敌国防御工事群（箭塔/城堡——拔钉子开突破口）——
-    if (roll < 0.55) {
+    // —— 30%：边境要冲——最近的敌国防御工事群（箭塔/城堡——拔钉子开突破口；蚕食文化驱动）——
+    if (roll < wSeek + wFrontier) {
       let best: Building | null = null;
       let bestD = Infinity;
       for (const b of this.buildings) {
@@ -10526,12 +10735,14 @@ export class GameEngine {
         }
       }
     }
-    // —— 溃退追击（Task 36）：优先咬住 10 格内的溃退敌军 —— 军旗直指溃军背影 ——
-    //    （追击不接战：溃军无建制，declareClash 溃退守卫会拒绝接战；歼灭由 armyTick 追击屠戮结算）
+    // —— 溃退追击（Task 36 → v1.13 条令化）：优先咬住锋线附近的溃退敌军 —— 军旗直指溃军背影 ——
+    //    （追击不接战：溃军无建制，declareClash 溃退守卫会拒绝接战；歼灭由 armyTick 追击屠戮结算；
+    //     追击毅力条令调制咬住距离：基线 0.5 = 旧版 10 格）
     let chasing = false;
     {
+      const docM = this.milDoctrineOf(a.civ);
+      let routedD = 8 + docM.pursuit * 4;
       let routedFoe: Army | null = null;
-      let routedD = 10;
       for (const o of this.armies) {
         if (o.civ === a.civ || o.state !== 'retreat' || !this.atWar(a.civ, o.civ)) continue;
         const dd = Math.hypot(o.x - a.x, o.y - a.y);
@@ -10555,6 +10766,15 @@ export class GameEngine {
       return;
     }
     const d = Math.hypot(a.tx - a.x, a.ty - a.y);
+    // —— v1.13 远征军渡海远征：直线路径跨水 → 主动登船扬帆（不等四面碰壁才渡——活动范围不受限的另一半）——
+    if (a.expedition && !a.naval && d > 12 && this.tickCount % 25 === (a.id % 25) && this.crossesWater(a.x, a.y, a.tx, a.ty)) {
+      const fx = Math.floor(a.x + ((a.tx - a.x) / d) * 2);
+      const fy = Math.floor(a.y + ((a.ty - a.y) / d) * 2);
+      if (fx >= 0 && fy >= 0 && fx < W && fy < H && isWater(this.terrain[idx(fx, fy)])) {
+        this.armyEmbark(a);
+        return;
+      }
+    }
     // —— 舰队抵达敌岸 → 登陆 ——
     if (a.naval) {
       const onLand = walkable(this.terrain[idx(Math.floor(a.x), Math.floor(a.y))]);
@@ -10633,6 +10853,8 @@ export class GameEngine {
       if (wd && won) {
         if (a.civ === wd.a) wd.scoreA += 10; else wd.scoreB += 10;
       }
+      // —— v1.13 条令学习：会战结局入账（胜则固其道，败则变其术——伤亡交换率作幅度调制）——
+      this.doctrineLearn(a.civ, won, a.losses / Math.max(1, a.kills));
       if (this.tickCount - (a.battleSince ?? this.tickCount) > 50) {
         this.addEvent('clash', `${a.name} ${won ? `击溃了敌军（斩获 ${a.kills}）` : '且战且退'}，会战落幕`, { colorHex: civ.colorHex, x: a.x, y: a.y });
       }
@@ -10649,6 +10871,8 @@ export class GameEngine {
     const bs0 = a.battleSize0 ?? a.members.length;
     if (a.members.length <= Math.max(3, Math.floor(bs0 * 0.5))) {
       this.addEvent('clash', `${a.name} 伤亡过半，战线崩溃——残部溃散`, { colorHex: civ.colorHex, x: a.x, y: a.y });
+      // —— v1.13 条令学习：崩溃败退入账（伤亡交换率 = 损失/斩获）——
+      this.doctrineLearn(a.civ, false, a.losses / Math.max(1, a.kills));
       const wd0 = this.warData.get(pairKey(a.civ, foe.civ));
       if (wd0) {
         if (foe.civ === wd0.a) wd0.scoreA += 8;
@@ -10690,9 +10914,11 @@ export class GameEngine {
       if (r) rCount++;
       else mCount++;
     }
-    // —— 预备队投入判定（v0.54 三线编制）：士气 < 62 或前排折损过三成 → 预备队压上 ——
+    // —— 预备队投入判定（v0.54 三线编制 → v1.13 条令化）：士气吃紧或前排折损过三成 → 预备队压上 ——
+    //    预备队耐心条令：耐心高的文明死等战机（阈值下探），一波流文化早早全军压上（基线 0.5 = 旧版）
+    const docR = this.milDoctrineOf(a.civ);
     const bs0r = a.battleSize0 ?? a.members.length;
-    const commitReserve = a.morale < 62 || a.members.length < bs0r * 0.68;
+    const commitReserve = a.morale < 62 - (docR.reserve - 0.5) * 16 || a.members.length < bs0r * (0.68 - (docR.reserve - 0.5) * 0.08);
     const reserveN = commitReserve ? 0 : Math.max(0, Math.floor(mCount / 3));
     let mi = 0;
     let ri = 0;
@@ -10724,15 +10950,31 @@ export class GameEngine {
     if (mCount >= 3 && commitReserve && a.members.length >= 8 && this.rng() < 0.08) {
       this.addEvent('clash', `${a.name} 战线吃紧——预备队压上，生力军投入接战`, { colorHex: civ.colorHex, x: a.x, y: a.y });
     }
-    // —— 齐射（Task 35）：后排按口令集火敌阵（弹道预测 + 同时开火 —— 组织化杀伤力）——
+    // —— 齐射（Task 35 → v1.13 集火条令）：后排按口令开火 ——
+    //    集火偏好调制目标：斩伤文化（focus<0.4）集火最弱 / 斩首文化（focus>0.6）猎杀领队 / 均衡随机（旧版行为）
     if (foes.length > 0 && this.tickCount % 15 === 0) {
+      const docF = this.milDoctrineOf(a.civ);
       let volleyN = 0;
       for (let k = 0; k < a.members.length; k++) {
         const u = this.unitById.get(a.members[k]);
         if (!u || u.dead || u.cd > 0 || !rangedFlags[k]) continue;
         const gun = u.wep === 'musket' || u.wep === 'rifle';
         const beam = u.wep === 'laser_rifle';
-        const t = foes[(this.rng() * foes.length) | 0];
+        const roll = this.rng(); // 与旧版同为每弓手恰 1 掷（被条令覆盖时作废但消耗序不变——双路径位等）
+        let t: Unit | null;
+        if (docF.focus < 0.4) {
+          // 斩伤文化：集火最弱（打开缺口——伤兵拖垮敌军）
+          t = null;
+          for (const f of foes) { if (!t || f.hp < t.hp) t = f; }
+        } else if (docF.focus > 0.6) {
+          // 斩首文化：猎杀领队（群龙无首——指挥链断裂；领阵亡退回随机）
+          t = null;
+          for (const f of foes) { if (f.id === foe.leaderId) { t = f; break; } }
+          if (!t) t = foes[(roll * foes.length) | 0];
+        } else {
+          t = foes[(roll * foes.length) | 0]; // 均衡：随机（旧版行为）
+        }
+        if (!t) continue; // 防御（foes 非空时不可达——类型收窄）
         const aim = this.leadAim(t, beam ? 8 : gun ? 5 : 12);
         const mul = RACES[u.race].isCiv && a.civ >= 0 ? tmA.archer : 1;
         if (beam) this.castBeam(u, aim.x, aim.y, u.dmg * 0.75 * mul);
@@ -10811,7 +11053,10 @@ export class GameEngine {
   }
 
   armySiege(a: Army, civ: Civ) {
-    if (this.tickCount - a.evalTick <= 30) {
+    // v1.13 围城耐心条令：耐心高的文明长围久困（评估间隔拉长——稳步蚕食），
+    // 速攻文化早早强袭（间隔缩短；基线 0.5 = 旧版 30 tick）
+    const docS = this.milDoctrineOf(a.civ);
+    if (this.tickCount - a.evalTick <= 24 + docS.siege * 12) {
       // 敌援军来袭 → 迎战
       const foe = this.nearestEnemyArmy(a);
       if (foe && Math.hypot(foe.x - a.x, foe.y - a.y) < 7) { this.declareClash(a, foe, civ); }
@@ -11241,6 +11486,8 @@ export class GameEngine {
     a.clashWith = undefined;
     a.battleSince = undefined;
     a.morale = triumph ? Math.min(100, a.morale + 10) : tactical ? Math.max(45, a.morale) : Math.max(30, a.morale);
+    // —— v1.13 条令学习：战争终局入账（凯旋 = 胜；溃退 = 败；战术转移不计——那是规避而非结局）——
+    if (a.members.length >= 4 && !tactical) this.doctrineLearn(a.civ, triumph, a.losses / Math.max(1, a.kills));
     if (triumph) {
       this.addEvent('army', `${a.name} 大获全胜，凯旋归国（斩获 ${a.kills}，损失 ${a.losses}）`, { colorHex: this.civs[a.civ]?.colorHex, x: a.x, y: a.y });
       // —— v0.52 凯旋烟花：王都上空的胜利庆典 ——
@@ -20034,6 +20281,10 @@ export class GameEngine {
       languishing: c.languishTick != null,
       languishYears: c.languishTick != null ? Math.floor((this.tickCount - c.languishTick) / YEAR_TICKS) : 0,
       riseFall: this.laws.riseFall,
+      // —— v1.13 军事条令（涌现式学习决策体系 L3）：五维军事文化 + 战绩账（CivPanel 军事面板）
+      doctrine: this.milDoctrineOf(c.id),
+      doctrineAcc: { ...c.doctrineAcc },
+      doctrineEvo: this.laws.doctrineEvo,
       allianceId: (() => { const al = this.allianceOfCiv(c.id); return al ? al.id : -1; })(),
       allianceName: (() => { const al = this.allianceOfCiv(c.id); return al ? al.name : ''; })(),
       allianceCohesion: (() => { const al = this.allianceOfCiv(c.id); return al ? Math.round(al.cohesion) : 0; })(),
@@ -20798,6 +21049,8 @@ export class GameEngine {
       rvB: binRleEncode(this.riverDir),
       rdB: binRleEncode(this.road),
       laws: { ...this.laws },
+      // v1.13 战术演化核：种族战斗文化权重（稀疏行 [race, pu, ca, exp, k, d]×N；旧档读取缺省零）
+      tacw: tacSerialize(),
       wildReproScale: this.wildReproScale,
       decors: this.decors.map((d) => ({ ...d })),
       decorSeq: this.decorSeq,
@@ -21222,6 +21475,10 @@ export class GameEngine {
 
     // 恢复世界法则与地面物品（可选字段：旧存档回退默认法则/空物品）
     this.laws = { ...DEFAULT_LAWS, ...(data.laws ?? {}) };
+    // v1.13 战术演化：权重回灌（旧档缺省 = 零权重本能基线）+ 账本重置 + 开关同步
+    tacApply((data as SaveDataV3).tacw);
+    tacResetLedger();
+    setTacEnabled(this.laws.tacticalEvo);
     this.wildReproScale = Math.max(0, Math.min(1, data.wildReproScale ?? 1)); // 旧档缺省 1（钳到 0-1）
     // Apollo 营造装饰恢复（旧档缺省 = 空；未知 kind 剔除防跨版本脏档）
     const savedDecors = (data as SaveDataV2).decors;

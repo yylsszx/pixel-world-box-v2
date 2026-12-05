@@ -48,6 +48,7 @@ const EVENT_KIND_TABLE = {
   brain: true, // 文明中枢（civ-brain）：外脑年度国策决断
   ascend: true, // 超限纪元（无限演化）：文明超越大典
   decline: true, // 兴衰起伏（v1.12）：局部退化（荒废/出走/收缩/降阶）
+  discover: true, // v1.13 考古层：废墟遗存发掘
 } satisfies Record<WorldEventKind, true>;
 const EVENT_KINDS: ReadonlySet<string> = new Set(Object.keys(EVENT_KIND_TABLE));
 

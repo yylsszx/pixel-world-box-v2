@@ -114,6 +114,9 @@ const LAW_DEFS: { key: keyof WorldLaws | 'zombieVirus'; label: string; desc: str
   { key: 'autoEmergeCivs', label: '自动涌现', desc: '荒野周期性自然出现文明游群，无需播种（需开启文明涌现）', icon: Sprout },
   // —— 兴衰起伏（v1.12：局部退化——文明整体进步，个体与局部有生老病死） ——
   { key: 'riseFall', label: '兴衰起伏', desc: '局部退化：衰退聚落建筑荒废化为废墟、居民出走、版图收缩、凋敝降阶乃至聚落解体；个体有生老盛衰。关闭 = 回到只进不退的恒进世界', icon: TrendingDown },
+  // —— 涌现式学习决策体系（v1.13：战术演化 + 军团条令） ——
+  { key: 'tacticalEvo', label: '战术演化', desc: '种族在实战中习得战斗文化：常胜越战越勇、屡败学会谨慎、长期无战生疏回退；重创幸存者留下战创。关闭 = 回到本能基线', icon: SwordsIcon },
+  { key: 'doctrineEvo', label: '军团条令', desc: '文明从会战结局学习军事传统：进攻性/追击/预备队/围城耐心/集火偏好随胜败演化；规模达标的军团可授旗远征（活动范围不受限）。关闭 = 固定均衡条令', icon: Flag },
   // —— 自然引擎法则（板块/大气/四季/天灾） ——
   { key: 'tectonics', label: '板块构造', desc: '板块漂移积累应力：地震/造山/裂谷/火山喷发', icon: MountainSnow },
   { key: 'atmosphere', label: '大气环流', desc: '风场/湿度平流/云雨与气旋孕育', icon: Waves },
