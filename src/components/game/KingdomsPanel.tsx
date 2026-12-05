@@ -36,6 +36,10 @@ interface CivRow {
   govName?: string;
   allianceId?: number;
   allianceName?: string;
+  /** 文明自然涌现（v1.11）：阶段徽章（营地/村落/部落/酋邦/王国）与聚落实力 */
+  stage?: number;
+  stageName?: string;
+  power?: number;
 }
 
 function KingdomRow({
@@ -73,6 +77,14 @@ function KingdomRow({
             aria-hidden
           />
           <span className="truncate text-[11px] font-bold text-zinc-200">{civ.name}</span>
+          {(civ.stage ?? 4) < 4 && (
+            <span
+              className="shrink-0 rounded-sm border border-teal-700/70 bg-teal-500/10 px-1 text-[8px] font-bold leading-[14px] text-teal-300"
+              title={`社会形态：${civ.stageName}（游群合作繁衍凝聚，逐层演化终成王国）`}
+            >
+              {civ.stageName}
+            </span>
+          )}
           {civ.allianceName && (
             <span
               className="flex shrink-0 items-center gap-0.5 rounded-sm border px-1 text-[8px] font-bold leading-[14px]"
@@ -401,7 +413,7 @@ function KingdomsBody() {
               <Crown className="h-6 w-6 text-zinc-700" aria-hidden />
             </span>
             <p className="text-center text-[11px] leading-relaxed text-zinc-500">
-              还没有王国——从工具栏放置一个智慧种族，<br />看他们建立文明
+              还没有王国——放置智慧种族或开启「自动涌现」，<br />看游群繁衍凝聚成聚落，层层演化终成国家
             </p>
             <p className="font-mono text-[9px] text-zinc-700">人类 · 精灵 · 矮人 · 兽人 · 蜥蜴人 · 哥布林</p>
           </div>

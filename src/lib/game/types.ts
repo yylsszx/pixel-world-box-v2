@@ -442,6 +442,40 @@ export const TIERABLE = new Set<number>([BUILD_KINDS.FARM, BUILD_KINDS.MARKET, B
 /** 可被占领（易帜而非摧毁）的建筑 */
 export const CAPTURABLE = new Set<number>([BUILD_KINDS.HOUSE, BUILD_KINDS.FARM, BUILD_KINDS.MARKET, BUILD_KINDS.BARRACKS, BUILD_KINDS.PORT, BUILD_KINDS.FISHERY]);
 
+// ---------------- 文明自然涌现：社会形态阶梯（Band → Camp → Village → Tribe → Chiefdom → State） ----------------
+/** 涌现阶段定义：领土/房屋/活动范围/建筑白名单/升阶门槛的单一事实源（深度绑定矩阵）
+ *  阶梯（人类学 Service 类型学）：游群（无实体 civ）→ 0 营地 → 1 村落 → 2 部落 → 3 酋邦 → 4 王国（此后接政体演化：君主/神权/共和/帝国）
+ *  阶段值即 Civ.stage；undefined = 旧档王国 → 按 4 处理（旧存档零回归） */
+export interface CivStageDef {
+  key: string;
+  name: string;
+  /** 升入下一阶段所需：人口 / 住房 / 聚落实力（本阶段的上限约束即下一阶段的门槛） */
+  popUp: number;
+  housesUp: number;
+  powerUp: number;
+  /** 本阶段领土上限（格）：深度绑定——扩张在 civsTick 按此封顶 */
+  terrCap: number;
+  /** 本阶段住房上限（问鼎王国后不再封顶——旧帝国零回归） */
+  houseCap: number;
+  /** 房屋分布半径（格）：新建筑须落在聚落中心此半径内（营地紧凑成团 → 王都摊开成城） */
+  houseR: number;
+  /** 人口活动半径（格）：软牵引 leash——国民在聚落引力圈内生活，随阶段与实力增长 */
+  actR: number;
+  /** 允许的建筑类型白名单（空数组 = 全部解锁）；农田即农业革命、集市即商业革命、兵营即军事革命——技术随社会形态逐层解锁 */
+  builds: number[];
+  /** 阶段播报描词（事件文案用） */
+  word: string;
+}
+export const CIV_STAGES: CivStageDef[] = [
+  { key: 'camp', name: '营地', word: '营地', popUp: 8, housesUp: 2, powerUp: 6, terrCap: 14, houseCap: 2, houseR: 5, actR: 7, builds: [BUILD_KINDS.HOUSE] },
+  { key: 'village', name: '村落', word: '村落', popUp: 16, housesUp: 4, powerUp: 16, terrCap: 44, houseCap: 5, houseR: 8, actR: 11, builds: [BUILD_KINDS.HOUSE, BUILD_KINDS.FARM, BUILD_KINDS.FISHERY] },
+  { key: 'tribe', name: '部落', word: '部落', popUp: 28, housesUp: 6, powerUp: 30, terrCap: 96, houseCap: 9, houseR: 11, actR: 15, builds: [BUILD_KINDS.HOUSE, BUILD_KINDS.FARM, BUILD_KINDS.FISHERY, BUILD_KINDS.MARKET, BUILD_KINDS.TOWER, BUILD_KINDS.MINE] },
+  { key: 'chiefdom', name: '酋邦', word: '酋邦', popUp: 45, housesUp: 9, powerUp: 45, terrCap: 168, houseCap: 14, houseR: 14, actR: 20, builds: [BUILD_KINDS.HOUSE, BUILD_KINDS.FARM, BUILD_KINDS.FISHERY, BUILD_KINDS.MARKET, BUILD_KINDS.TOWER, BUILD_KINDS.MINE, BUILD_KINDS.BARRACKS, BUILD_KINDS.TEMPLE, BUILD_KINDS.LIBRARY, BUILD_KINDS.PORT] },
+  { key: 'kingdom', name: '王国', word: '王国', popUp: 0, housesUp: 0, powerUp: 0, terrCap: 9999, houseCap: 999, houseR: 999, actR: 30, builds: [] },
+];
+/** 王国阶段索引（旧档/田制建国的满阶段） */
+export const CIV_STAGE_KINGDOM = 4;
+
 export interface Unit {
   /** SoA arena 槽位（v1.7.0：= units 数组下标；出生分配，收尸换行随行搬移。UnitShell 实现携带；旧测试桩对象可缺省） */
   slot?: number;
@@ -750,6 +784,17 @@ export interface Civ {
   // ---------------- 外脑谕令（civ-brain 第三通道：轻量限时国策） ----------------
   /** 当前谕令（undefined = 无谕令；到期自动失效——效果小而会过期，防失衡） */
   directive?: { kind: CivDirectiveKind; untilTick: number };
+
+  // ---------------- 文明自然涌现（Band → Settlement → State ladder） ----------------
+  /** 涌现阶段 0 营地 / 1 村落 / 2 部落 / 3 酋邦 / 4 王国（undefined = 旧档王国，按 4 处理——旧存档零回归）。
+ *  放置文明生物不再直接建国：游群在荒野繁衍凝聚 → 扎营（0）→ 逐层演化 → 最终立国（4）——此后交由政体演化接棒 */
+  stage?: number;
+  /** 聚落实力 0-100（复合值：人口/住房/粮储/稳定/军备/知识加权——领土扩张速率与活动半径的增益源；深度绑定中枢） */
+  power?: number;
+  /** 进入当前阶段的 tick（阶段驻留计时：升阶需驻留 8/10/12/16 年——社会形态慢慢逐层演化） */
+  stageTick?: number;
+  /** 凋敝观察起点 tick（人口与住房跌回低阶并持续 → 聚落降阶；undefined = 无观察中） */
+  decayTick?: number;
 }
 
 /** 外脑谕令白名单（/api/civ-brain 第三通道）：每项对应一个有限时效（10 年）的轻量引擎效果 */
@@ -1770,6 +1815,11 @@ export interface WorldLaws {
   seasons: boolean;
   /** 自然灾害自演（气旋登陆/干旱/沙暴/暴风雪/洪水；关闭后只有神力天灾） */
   naturalDisasters: boolean;
+  // ---------------- 文明自然涌现（v1.11：放置不再直接建国，游群→聚落→层层演化→国家） ----------------
+  /** 文明自然涌现：放置文明生物成为荒野游群（不再直接建国）；游群合作繁衍凝聚成聚落，社会形态逐层演化（关闭 = 旧即时建国行为） */
+  civEmergence: boolean;
+  /** 自动涌现：荒野周期性自然出现文明游群（需文明涌现开启——文明火种自发生燃） */
+  autoEmergeCivs: boolean;
 }
 
 export const DEFAULT_LAWS: WorldLaws = {
@@ -1786,6 +1836,8 @@ export const DEFAULT_LAWS: WorldLaws = {
   atmosphere: true,
   seasons: true,
   naturalDisasters: true,
+  civEmergence: true,
+  autoEmergeCivs: false,
 };
 
 // ---------------- 物品与装备 ----------------

@@ -1,6 +1,6 @@
 // ============ WorldBox Replica — Simulation Engine ============
 import type { Army, ArmyState, Building, CasusKind, Civ, CivBrain, CivDirectiveKind, Cyclone, Directive, DirectiveKind, DecorBuilding, Effect, EmergentWeapon, FxPrefs, Gene, GroundItem, ItemDef, ItemKind, BloodDecal, CorpseDecal, OverlayMode, RaceDef, RaceId, SaveData, SaveDataV1, SaveDataV2, SaveDataV3, SoundKind, SpeciesEco, StatsSnapshot, ToastMsg, TriggerCond, TriggerDef, TriggerRow, Unit, WarInfo, WeaponDefense, WeaponDoctrine, WorldEvent, WorldEventKind, WorldLaws, WorldWarState, Alliance, Family } from './types';
-import { T, R, RACES, TRAITS, CIV_RACES, DEFAULT_LAWS, ITEM_DEFS, describeCond, JOBS, JOB_KEY, BUILDING_DEFS, BUILD_KINDS, CAPTURABLE, SLOT_FIELD, SLOT_ORDER, RARITY_META, BEST_BY_SLOT, CASUS_META, RACE_REL_BASE, ALLIANCE_COLORS, WONDERS } from './types';
+import { T, R, RACES, TRAITS, CIV_RACES, DEFAULT_LAWS, ITEM_DEFS, describeCond, JOBS, JOB_KEY, BUILDING_DEFS, BUILD_KINDS, CAPTURABLE, SLOT_FIELD, SLOT_ORDER, RARITY_META, BEST_BY_SLOT, CASUS_META, RACE_REL_BASE, ALLIANCE_COLORS, WONDERS, CIV_STAGES, CIV_STAGE_KINGDOM } from './types';
 import { EVO_KIND_META, applyEmTechMods, describeVis, inventIdea, inventTech, inventTrait, invalidateVisCache, mutateVis, tupleToVis, visFromGene, visToTuple } from './emergence';
 import type { EmModKey, EmTech, EvoKind, EvoNode, IdeaDef, VisGenome } from './emergence';
 import {
@@ -302,6 +302,8 @@ export class GameEngine {
   panicEvents = 0;
   /** 雪崩播报冷却（tick） */
   panicNoteCd = 0;
+  /** 游群提示冷却（tick）：放置文明生物时的「流落荒野」提示节流（防笔刷刷屏） */
+  wanderNoteCd = -9999;
 
   // ---------------- 成就系统（跨世界元进度，gameStore 持久化） ----------------
   /** 已解锁成就：id → 解锁年份（不随 generate 重置 — 跨世界元进度，由 gameStore 注入/回收） */
@@ -985,6 +987,7 @@ export class GameEngine {
     this.panicPeak = 0;
     this.panicEvents = 0;
     this.panicNoteCd = 0;
+    this.wanderNoteCd = -9999; // 游群提示冷却复位（新世界立即提示自然涌现玩法）
     // 成就系统：achUnlocked 不重置（跨世界元进度）；世界级计数器归零
     this.statWars = 0;
     this.statCivsFallen = 0;
@@ -1490,13 +1493,33 @@ export class GameEngine {
 
     let civ = opts?.civ ?? -1;
     if (def.isCiv && civ < 0) {
-      civ = this.findCivNear(race, x, y);
-      if (civ < 0) civ = this.createCiv(race, x, y);
-      else if (!opts?.silent) {
-        // 立国密度调和（#32）：吸收圈（同种族首都 42 格）内的无主部落落地即融入既有王国——
-        // 神明播种不再是静默消失：玩家至少知道「为什么没立国、人去了哪」（被吸收是合并而非抹除）
-        const host = this.civs[civ];
-        if (host?.alive) this.toast(`流浪的${RACES[race].name}部落未立新国——融入了「${host.name}」治下`, 'info');
+      // —— 文明自然涌现（v1.11）：放置文明生物不再直接建国 ——
+      // 游群在荒野中合作繁衍凝聚成聚落（营地→村落→部落→酋邦→王国，社会形态慢慢逐层演化）；
+      // 仅当落点紧贴同种族聚落中心（10 格）时走移民流融入（玩家放在人家门口 = 加入共同体）。
+      // 关闭该法则 = 旧即时建国行为（零回归）。
+      if (this.laws.civEmergence) {
+        const near = this.findCivNear(race, x, y);
+        if (near >= 0) {
+          const host = this.civs[near];
+          const anchor = host && host.capital >= 0 ? host.capital : host && host.tiles.length > 0 ? host.tiles[0] : -1;
+          if (host?.alive && anchor >= 0 && Math.hypot(this.tileX(anchor) - x, this.tileY(anchor) - y) <= 10) {
+            civ = near;
+            if (!opts?.silent) this.toast(`流浪的${RACES[race].name}人融入了「${host.name}」`, 'info');
+          }
+        }
+        if (civ < 0 && !opts?.silent && this.tickCount - this.wanderNoteCd > 600) {
+          this.wanderNoteCd = this.tickCount;
+          this.toast(`${RACES[race].name}人流落荒野——同族相依方能繁衍生息，终将凝聚成聚落`, 'info');
+        }
+      } else {
+        civ = this.findCivNear(race, x, y);
+        if (civ < 0) civ = this.createCiv(race, x, y);
+        else if (!opts?.silent) {
+          // 立国密度调和（#32）：吸收圈（同种族首都 42 格）内的无主部落落地即融入既有王国——
+          // 神明播种不再是静默消失：玩家至少知道「为什么没立国、人去了哪」（被吸收是合并而非抹除）
+          const host = this.civs[civ];
+          if (host?.alive) this.toast(`流浪的${RACES[race].name}部落未立新国——融入了「${host.name}」治下`, 'info');
+        }
       }
     }
 
@@ -1741,7 +1764,11 @@ export class GameEngine {
   tileX(i: number) { return i % W; }
   tileY(i: number) { return (i / W) | 0; }
 
-  createCiv(race: number, x: number, y: number): number {
+  /** 建国/建营：阶段化创建文明实体（v1.11 文明自然涌现）。
+   *  stage 4 = 传统王国（旧全部行为：首都+立国之田市+粮车金铺+建国播报——旧档/叛军/神谕工具/回迁全部零回归）；
+   *  stage 0-3 = 涌现阶梯聚落（营地/村落/部落/酋邦）：无首都（部落起建大厅）、小领土播种、无建国镇赠——
+   *  一切由游群自己挣出来（人口/住房/实力达标后 tryStageUp 逐层演化，最终 stage 4 加冕立国）。 */
+  createCiv(race: number, x: number, y: number, stage = CIV_STAGE_KINGDOM): number {
     // 王国名去重：最多重掷 8 次，仍冲突则附罗马数字后缀
     let { name, banner } = civName(this.rng);
     for (let t = 0; t < 8 && this.civs.some((c) => c.alive && c.name === name); t++) {
@@ -1784,23 +1811,31 @@ export class GameEngine {
       income: 0,
       expense: 0,
       festivalCd: 0,
+      // —— 文明自然涌现（v1.11）：阶段与实力（旧调用方缺省 4 = 王国满阶段） ——
+      stage: Math.max(0, Math.min(CIV_STAGE_KINGDOM, stage)),
+      power: 0,
+      stageTick: this.tickCount,
     };
     this.civs.push(civ);
     this.civs[civ.id] = civ; // ids are dense anyway
 
-    // find capital spot（半径扩到 5：建国点贴海/贴山也能找到可建地块）
+    // find capital spot（半径扩到 5：建国点贴海/贴山也能找到可建地块）——
+    // 涌现阶梯：营地/村落无首都（帐篷与茅屋不需要王座）；部落（2）起建部落大厅
+    const st = civ.stage ?? CIV_STAGE_KINGDOM;
     let cap = -1;
-    outer: for (let r = 0; r <= 5; r++) {
-      for (let dy = -r; dy <= r; dy++) {
-        for (let dx = -r; dx <= r; dx++) {
-          if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue; // 只扫当前环
-          const xx = Math.floor(x) + dx;
-          const yy = Math.floor(y) + dy;
-          if (xx < 1 || yy < 1 || xx >= W - 1 || yy >= H - 1) continue;
-          const i = idx(xx, yy);
-          if (buildable(this.terrain[i]) && this.building[i] === 0) {
-            cap = i;
-            break outer;
+    if (st >= 2) {
+      outer: for (let r = 0; r <= 5; r++) {
+        for (let dy = -r; dy <= r; dy++) {
+          for (let dx = -r; dx <= r; dx++) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue; // 只扫当前环
+            const xx = Math.floor(x) + dx;
+            const yy = Math.floor(y) + dy;
+            if (xx < 1 || yy < 1 || xx >= W - 1 || yy >= H - 1) continue;
+            const i = idx(xx, yy);
+            if (buildable(this.terrain[i]) && this.building[i] === 0) {
+              cap = i;
+              break outer;
+            }
           }
         }
       }
@@ -1808,17 +1843,37 @@ export class GameEngine {
     if (cap >= 0) {
       this.buildBuilding(cap, 2, civ.id);
       civ.capital = cap;
-      civ.food = 80; // 建国粮车（开仓 80 石——够第一个十年的口粮）
-      civ.gold = 12; // 建国金（对称建国粮车：携粟帛牲畜立国，以物易物起家）——恰好首座集市成本，
-      // 打破「没钱建集市→零收入→永远没钱」的黎明期经济死锁（旧发现：税基 pop<20 恒 0，无收入源则攒金 108 年）
+      if (st >= CIV_STAGE_KINGDOM) {
+        civ.food = 80; // 建国粮车（开仓 80 石——够第一个十年的口粮）
+        civ.gold = 12; // 建国金（对称建国粮车：携粟帛牲畜立国，以物易物起家）——恰好首座集市成本，
+        // 打破「没钱建集市→零收入→永远没钱」的黎明期经济死锁（旧发现：税基 pop<20 恒 0，无收入源则攒金 108 年）
+      }
     }
-    // seed territory — 以首都为圆心（比点击点更可靠）；找不到首都再退回原点
+    // seed territory — 以首都为圆心（比点击点更可靠）；找不到首都再退回原点。
+    // 涌现阶梯：营地（0）只圈 3×3 荒野立足之地（营地领土上限 14 格——聚落从小做大）；村落（1+）5×5
     const anchor = cap >= 0 ? cap : idx(Math.floor(x), Math.floor(y));
     const cx = anchor % W;
     const cy = (anchor / W) | 0;
-    this.seedTerritory(civ, cx, cy);
+    this.seedTerritory(civ, cx, cy, st === 0 ? 1 : 2);
+    // —— 涌现阶梯 stage 0：第一顶茅舍（游群定居的第一块基石）——
+    if (st === 0) {
+      outerHut: for (let r = 1; r <= 4; r++) {
+        for (let dy = -r; dy <= r; dy++) {
+          for (let dx = -r; dx <= r; dx++) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+            const xx = cx + dx, yy = cy + dy;
+            if (xx < 1 || yy < 1 || xx >= W - 1 || yy >= H - 1) continue;
+            const hi = idx(xx, yy);
+            if (buildable(this.terrain[hi]) && this.building[hi] === 0 && this.owner[hi] === civ.id) {
+              this.buildBuilding(hi, BUILD_KINDS.HOUSE, civ.id);
+              break outerHut;
+            }
+          }
+        }
+      }
+    }
     // v0.54 立国之田：新王国在王都旁恳一块起始农田（定居者携农具而来——农业是文明的第一个脚印；须在 seedTerritory 之后：田要落在自家地界）
-    if (cap >= 0) {
+    if (cap >= 0 && st >= CIV_STAGE_KINGDOM) {
       const fx0 = cap % W;
       const fy0 = (cap / W) | 0;
       outer2: for (let r = 1; r <= 3; r++) {
@@ -1857,8 +1912,13 @@ export class GameEngine {
         }
       }
     }
-    this.toast(`${RACES[race].name}王国「${name}」建立了`, 'good');
-    this.addEvent('found', `${RACES[race].name}王国「${name}」建立了，国王 ${civ.kingName} 加冕`, { colorHex: civ.colorHex, x: cap >= 0 ? this.tileX(cap) : x, y: cap >= 0 ? this.tileY(cap) : y });
+    // —— 播报：王国（4）开国大典；涌现阶梯（0-3）安静扎根（默默生长的聚落不值得惊动世界——升阶时才敲锣） ——
+    if (st >= CIV_STAGE_KINGDOM) {
+      this.toast(`${RACES[race].name}王国「${name}」建立了`, 'good');
+      this.addEvent('found', `${RACES[race].name}王国「${name}」建立了，国王 ${civ.kingName} 加冕`, { colorHex: civ.colorHex, x: cap >= 0 ? this.tileX(cap) : x, y: cap >= 0 ? this.tileY(cap) : y });
+    } else if (st === 0) {
+      this.addEvent('settle', `流落的${RACES[race].name}人停止漂泊——营地「${name}」在荒野中扎下，文明的种子破土`, { colorHex: civ.colorHex, x: cap >= 0 ? this.tileX(cap) : x, y: cap >= 0 ? this.tileY(cap) : y });
+    }
     return civ.id;
   }
 
@@ -1878,10 +1938,11 @@ export class GameEngine {
     }
   }
 
-  /** 王位空缺补冕（civsTick 每 40 tick 扫描）：建国首王 / 旧档王国自动补冕（静默）/ 继承（播报） */
+  /** 王位空缺补冕（civsTick 每 40 tick 扫描）：建国首王 / 旧档王国自动补冕（静默）/ 继承（播报）。
+   *  涌现阶梯：部落（2）起才有酋长/国王——营地与村落的先民无冕（平等的小共同体） */
   crownVacantTick() {
     for (const civ of this.civs) {
-      if (!civ.alive || civ.pop <= 0) continue;
+      if (!civ.alive || civ.pop <= 0 || this.stageOf(civ) < 2) continue;
       const kid = civ.kingId;
       if (kid != null && kid !== -1) {
         const cur = this.unitById.get(kid);
@@ -1912,17 +1973,17 @@ export class GameEngine {
     this.toast(`「${civ.name}」国王驾崩，朝野震动`, 'danger');
   }
 
-  /** 领土播种：以 (cx,cy) 为圆心圈占 5x5 无主沃土（建国与幽灵王国自愈共用）。
+  /** 领土播种：以 (cx,cy) 为圆心圈占 (2r+1)² 无主沃土（建国与幽灵王国自愈共用；r 缺省 2 = 5×5）。
    *  原地无沃土（成员困在山顶/孤地）时螺旋外扩（最远 14 格）找最近可圈之地。 */
-  seedTerritory(civ: Civ, cx: number, cy: number) {
+  seedTerritory(civ: Civ, cx: number, cy: number, r = 2) {
     // 先剔除 owner 已不符的陈旧记录（避免 stats 双计）
     if (civ.tiles.length > 0) {
       civ.tiles = civ.tiles.filter((i) => this.owner[i] === civ.id);
     }
     const claimAt = (ax: number, ay: number) => {
       let n = 0;
-      for (let dy = -2; dy <= 2; dy++) {
-        for (let dx = -2; dx <= 2; dx++) {
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
           const xx = ax + dx;
           const yy = ay + dy;
           if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
@@ -1936,10 +1997,10 @@ export class GameEngine {
       return n;
     };
     if (claimAt(cx, cy) > 0) return;
-    for (let r = 3; r <= 14; r++) {
-      for (let dy = -r; dy <= r; dy++) {
-        for (let dx = -r; dx <= r; dx++) {
-          if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue; // 只扫当前环
+    for (let rr = r + 1; rr <= 14; rr++) {
+      for (let dy = -rr; dy <= rr; dy++) {
+        for (let dx = -rr; dx <= rr; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== rr) continue; // 只扫当前环
           const xx = cx + dx;
           const yy = cy + dy;
           if (xx < 1 || yy < 1 || xx >= W - 1 || yy >= H - 1) continue;
@@ -2106,7 +2167,7 @@ export class GameEngine {
   wallTick() {
     const cost = BUILDING_DEFS[BUILD_KINDS.WALL]?.cost ?? 2;
     for (const civ of this.civs) {
-      if (!civ.alive || civ.pop < 8 || civ.capital < 0) continue;
+      if (!civ.alive || civ.pop < 8 || civ.capital < 0 || this.stageOf(civ) < 3) continue; // 城墙 = 酋邦级城防事业
       if (!(civ.techs ?? []).includes('fortification')) continue;
       if ((civ.gold ?? 0) < cost) continue;
       const cx = this.tileX(civ.capital);
@@ -2326,11 +2387,23 @@ export class GameEngine {
     // —— 时代深化：矿井建于矿脉之上 / 海带田·石油平台建于浅海之上 ——
     const onWater = kind === BUILD_KINDS.KELP || kind === BUILD_KINDS.RIG;
     const needOre = kind === BUILD_KINDS.MINE;
-    const spacing = kind === BUILD_KINDS.FARM || kind === BUILD_KINDS.FISHERY || kind === BUILD_KINDS.KELP ? 2 : 3;
+    // 阶段感知间距：营地/村落（<2）紧凑聚落 2 格（否则 14 格领土内永远摆不下第二座茅害——阶段死锁）；
+    // 部落起恢复 3 格（成邑后的舒展布局）；农田/渔场/海带田素来 2 格密排
+    const spacing = (kind === BUILD_KINDS.FARM || kind === BUILD_KINDS.FISHERY || kind === BUILD_KINDS.KELP) || this.stageOf(civ) < 2 ? 2 : 3;
+    // —— 文明自然涌现（房屋分布范围·深度绑定）：新建筑须落在聚落中心 houseR 半径内 ——
+    // 营地紧凑成团（5 格）→ 村落成片（8）→ 部落成邑（11）→ 酋邦成城（14）→ 王都摊开（999）
+    const stDef = CIV_STAGES[this.stageOf(civ)];
+    const bc = stDef.houseR < 999 ? this.civCenterOf(civ) : null;
+    const houseR2 = bc ? stDef.houseR * stDef.houseR : Infinity;
     for (let attempt = 0; attempt < 24; attempt++) {
       if (civ.tiles.length === 0) return false;
       const i = civ.tiles[Math.floor(this.rng() * civ.tiles.length)];
       if (this.owner[i] !== civ.id) continue;
+      if (bc) {
+        const dx = (i % W) + 0.5 - bc.x;
+        const dy = ((i / W) | 0) + 0.5 - bc.y;
+        if (dx * dx + dy * dy > houseR2) continue; // 超出房屋分布范围（聚落形态约束）
+      }
       // 矿井：矿脉格（铁/金/水晶，珊瑚不算）
       if (needOre && (this.ore[i] < 1 || this.ore[i] > 3)) continue;
       let site = i;
@@ -2636,7 +2709,7 @@ export class GameEngine {
   /** 巡航维护（每 600 tick）：flight 科技的文明按人口配巡逻机（1 架/百人，上限 2）——侦察预警 + 知识增益 */
   civAirTick() {
     for (const civ of this.civs) {
-      if (!civ.alive) continue;
+      if (!civ.alive || this.stageOf(civ) < CIV_STAGE_KINGDOM) continue; // 现代空军 = 王国级事业
       const tm = this.techModsOf(civ.id);
       if (tm.bomber <= 0) continue; // flight 科技（bomber 等级是其签名）
       if (civ.capital < 0) continue;
@@ -3327,7 +3400,7 @@ export class GameEngine {
   /** 海军生产线（每 120 tick）：战舰（炮术+帆船）与航母（航空+轮船）按国力下水 */
   civNavyTick() {
     for (const civ of this.civs) {
-      if (!civ.alive || civ.pop < 25) continue;
+      if (!civ.alive || civ.pop < 25 || this.stageOf(civ) < CIV_STAGE_KINGDOM) continue; // 海军生产线 = 王国级事业
       const tm = this.techModsOf(civ.id);
       const nv = this.navalTierOf(civ);
       const foes = this.foesOf(civ.id);
@@ -4228,6 +4301,9 @@ export class GameEngine {
     this.beachedAquaticTick();
     // —— 百兽迁徙（引擎级通道：灭绝野生动物的低频回归 —— 每 600 tick ≈3.3 年掷签一支迁徙兽群）——
     if (this.tickCount % 600 === 61) this.wildlifeReboundTick();
+    // —— 文明自然涌现（引擎级通道）：游群合作繁衍凝聚（每 120 tick 扫描）+ 聚落引力圈活动范围牵引（每 30 tick）——
+    if (this.tickCount % 120 === 77) this.emergenceTick();
+    if (this.tickCount % 30 === 23) this.rangeTick();
     // —— 文明火种（引擎级通道：与百兽迁徙对称的文明侧回迁腿 —— 全文明覆灭后流浪部族重建王国）——
     if (this.tickCount % 600 === 121) this.civReboundTick();
     // —— 猎手扑杀（引擎级通道：内核捕食者追不上猎物的能量链补环 —— 每 20 tick 一轮扑杀窗口）——
@@ -7466,9 +7542,13 @@ export class GameEngine {
         if (staffed) { if (b.kind === BUILD_KINDS.FARM) workedFarms++; else workedFisheries++; }
       }
     }
-    // —— 采集基线（文明黎明期）：无田无渔的小部落靠采集渔猎糊口（人口 ≤ 8 的温饱线）——
-    // 采猎经济供养不起大国：人口超过小部落规模后必须恳田建渔场，否则粮仓见底（农业革命的历史必然）
-    const forage = farms + fisheries === 0 ? Math.min(c.pop, 8) * 0.46 : 0;
+    // —— 采集基线（文明黎明期）：无田无渔的小部落靠采集渔猎糊口（人口 ≤ 温饱线）——
+    // 采猎经济供养不起大国：人口超过小部落规模后必须恳田建渔场，否则粮仓见底（农业革命的历史必然）。
+    // 涌现阶段感知（v1.11）：营地 8 口温饱线 / 村落 14（组织化采集）→ 部落起回落 8；
+    // 农业过渡平滑化：每块田转化 2 名采集者（否则首田即断粮——混合经济是农业革命的实态）
+    const stgEco = this.stageOf(c);
+    const forageCap = stgEco <= 1 ? (stgEco === 0 ? 8 : 14) : 8;
+    const forage = Math.min(c.pop, Math.max(0, forageCap - (farms + fisheries) * 2)) * 0.46;
     // 产出：耕作农田 ×1.45 / 出海渔场 ×1.25（农业科技与种族勤勉加成；冬季休耕 ×0.85）
     // —— 时代深化（v0.76）：农田阶位增产（水渠 +15% / 温室 +30%）/ 远洋渔捞 ×1.8 / 海带田养殖 ——
     const tm = this.techModsOf(c.id);
@@ -7549,7 +7629,7 @@ export class GameEngine {
   /** 地形工程调度：每 60 tick 扫描各国（石匠凿山 → 机械运河 → 蒸汽填海，科技逐级解锁） */
   terraformTick() {
     for (const civ of this.civs) {
-      if (!civ.alive || civ.pop <= 0) continue;
+      if (!civ.alive || civ.pop <= 0 || this.stageOf(civ) < CIV_STAGE_KINGDOM) continue; // 地形工程 = 王国级事业（改天换地不是部落干得动的）
       if (this.tickCount < (civ.terraformCd ?? 0)) continue;
       const techs = new Set(civ.techs ?? []);
       const gold = civ.gold ?? 0;
@@ -7887,7 +7967,7 @@ export class GameEngine {
   /** 科技 tick：每 120 tick 一次（选题由 economyTick 知识注入驱动；本 tick 处理无收入文明的慢速自然积累） */
   techTick() {
     for (const c of this.civs) {
-      if (!c.alive || c.pop <= 0) continue;
+      if (!c.alive || c.pop <= 0 || this.stageOf(c) < 2) continue; // 涌现阶梯：部落（2）起才谈得上知识积累——营地村落的智慧在口口相传中沉睡
       // 无图书馆的小文明：口传心授的自然积累（每 tick 段 0-1 点，人口越大越多）
       if (!c.research && (c.knowledge ?? 0) < 40 && this.rng() < 0.35) {
         this.fundResearch(c, this.rng() < 0.5 ? 1 : 0); // 确定性 RNG（Math.random 会破坏同种子复现 —— L3 A/B 排障发现）
@@ -7988,8 +8068,8 @@ export class GameEngine {
       }
       // —— 政体演变：满足门槛且 12% 概率变革（革命式跃迁）——
       this.tryGovEvolve(c);
-      // —— 危机：稳定度 < 18 → 动乱（叛乱分裂既有系统）/ 妥协变革 ——
-      if ((c.stability ?? 70) < 18 && this.rng() < 0.25) {
+      // —— 危机：稳定度 < 18 → 动乱（叛乱分裂既有系统）/ 妥协变革（涌现阶梯：王国才玩得动政治）——
+      if ((c.stability ?? 70) < 18 && this.rng() < 0.25 && this.stageOf(c) >= CIV_STAGE_KINGDOM) {
         if (c.pop > 25 && (c.knowledge ?? 0) > 30 && c.gov !== 3) {
           // 启蒙革命：直接进入共和制（翻身求稳）
           this.setGov(c, 3, 'revolution');
@@ -8027,6 +8107,8 @@ export class GameEngine {
 
   /** 政体自然演变：门槛达成（人口/建筑/知识/军国主义）→ 概率跃迁 */
   tryGovEvolve(c: Civ) {
+    // 涌现阶梯：政体演化是王国（4）级政治事业——营地村落部落酋邦还走在成邦前夜（部落制是其天然形态）
+    if (this.stageOf(c) < CIV_STAGE_KINGDOM) return;
     const last = this.lastGovEventTick.get(c.id) ?? -4000;
     if (this.tickCount - last < 2000) return; // 变革冷却（≥50 年）
     const owned = new Set(c.techs ?? []);
@@ -9161,6 +9243,378 @@ export class GameEngine {
     return `超越 ${era} 阶 · ${main.word}${sub}`;
   }
 
+  // ================== 文明自然涌现体系（Band → Settlement → State ladder · v1.11） ==================
+  // 放置文明生物不再直接建国：游群在荒野中合作繁衍（emergenceTick）→ 凝聚扎营（createCiv stage 0）
+  // → 营地/村落/部落/酋邦逐层演化（tryStageUp：人口×住房×实力×代际驻留四重门槛）→ 最终加冕立国（stage 4）。
+  // 深度绑定矩阵（CIV_STAGES 单一事实源）：领土上限 / 房屋分布半径 / 人口活动半径 / 建筑白名单 / 升阶门槛
+  // —— 五系全部随社会形态联动，且聚落实力（powerOf 复合值）反哺扩张速率与活动范围。
+
+  /** 涌现阶段读取（undefined = 旧档王国 → 4；钳位防脏数据） */
+  stageOf(civ: Civ): number {
+    const s = civ.stage;
+    return s == null ? CIV_STAGE_KINGDOM : Math.max(0, Math.min(CIV_STAGE_KINGDOM, s));
+  }
+
+  /** 聚落中心：首都 > 首座建筑 > 首块领土（房屋分布与活动范围的锚点） */
+  civCenterOf(civ: Civ): { x: number; y: number } | null {
+    if (civ.capital >= 0) return { x: this.tileX(civ.capital) + 0.5, y: this.tileY(civ.capital) + 0.5 };
+    for (const b of this.buildings) {
+      if (b.civ === civ.id) return { x: b.x + 0.5, y: b.y + 0.5 };
+    }
+    if (civ.tiles.length > 0) {
+      const i = civ.tiles[0];
+      return { x: this.tileX(i) + 0.5, y: this.tileY(i) + 0.5 };
+    }
+    return null;
+  }
+
+  /** 人口活动半径（格）：阶段基准 × 实力增益（0.85×..1.25×——繁荣聚落引力更强，深度绑定） */
+  civActR(civ: Civ): number {
+    const def = CIV_STAGES[this.stageOf(civ)];
+    return def.actR * (0.85 + (civ.power ?? 0) / 250);
+  }
+
+  /** 聚落实力（0-100 复合值）：人口 30 / 住房 20 / 粮储 15 / 稳定 20 / 军备 8 / 知识 7 —— 升阶门槛与扩张速率的深度绑定中枢 */
+  powerOf(civ: Civ): number {
+    const st = this.stageOf(civ);
+    const bench = CIV_STAGES[st >= CIV_STAGE_KINGDOM ? st : st + 1];
+    const popS = Math.min(1, civ.pop / Math.max(8, bench.popUp || 45));
+    const houseS = Math.min(1, civ.houses / Math.max(2, bench.housesUp || 9));
+    const foodS = Math.min(1, Math.max(0, civ.food ?? 60) / 200);
+    const stabS = Math.min(1, (civ.stability ?? 70) / 100);
+    let army = 0;
+    for (const u of this.units) {
+      if (!u.dead && u.civ === civ.id && ((u.job ?? 0) === 2 || (u.job ?? 0) === 3)) { army++; if (army >= 20) break; }
+    }
+    const milS = Math.min(1, army / 10);
+    const techS = Math.min(1, (civ.techs?.length ?? 0) / 10);
+    return Math.round(Math.min(100, popS * 30 + houseS * 20 + foodS * 15 + stabS * 20 + milS * 8 + techS * 7));
+  }
+
+  /** 游群扫描：无主文明生物按种族 × 邻近度（9 格传递闭包）聚簇——网格哈希 + 并查集 O(N)。
+   *  无状态设计：不跨 tick 追踪游群身份（聚与散由当下决定——存档零兼容负担）；返回按规模降序前 12 群。 */
+  scanBands(): { race: number; members: Unit[]; cx: number; cy: number }[] {
+    const CELL = 9;
+    const wand: Unit[] = [];
+    const buckets = new Map<number, number[]>();
+    for (let ui = 0; ui < this.units.length; ui++) {
+      const u = this.units[ui];
+      if (u.dead || u.civ >= 0 || u.boat) continue;
+      const def = RACES[u.race];
+      if (!def || !def.isCiv) continue;
+      const wi = wand.length;
+      wand.push(u);
+      const k = (((u.y / CELL) | 0) * 4096) + ((u.x / CELL) | 0);
+      const arr = buckets.get(k);
+      if (arr) arr.push(wi); else buckets.set(k, [wi]);
+    }
+    const n = wand.length;
+    const parent = new Int32Array(n);
+    for (let i = 0; i < n; i++) parent[i] = i;
+    const find = (i: number): number => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+    for (let i = 0; i < n; i++) {
+      const u = wand[i];
+      const bx = ((u.x / CELL) | 0);
+      const by = ((u.y / CELL) | 0);
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const arr = buckets.get((by + dy) * 4096 + (bx + dx));
+          if (!arr) continue;
+          for (let aj = 0; aj < arr.length; aj++) {
+            const j = arr[aj];
+            const v = wand[j];
+            if (v.race !== u.race) continue;
+            const ddx = v.x - u.x;
+            const ddy = v.y - u.y;
+            if (ddx * ddx + ddy * ddy > 85) continue; // ≤9.2 格（游群凝聚力半径）
+            const ri = find(i);
+            const rj = find(j);
+            if (ri !== rj) parent[rj] = ri;
+          }
+        }
+      }
+    }
+    const comps = new Map<number, number[]>();
+    for (let i = 0; i < n; i++) {
+      const r = find(i);
+      const arr = comps.get(r);
+      if (arr) arr.push(i); else comps.set(r, [i]);
+    }
+    const bands: { race: number; members: Unit[]; cx: number; cy: number }[] = [];
+    for (const idxArr of comps.values()) {
+      if (idxArr.length < 3) continue;
+      const members: Unit[] = [];
+      let race = 0;
+      let sx = 0;
+      let sy = 0;
+      for (const wi of idxArr) { const m = wand[wi]; members.push(m); sx += m.x; sy += m.y; race = m.race; }
+      bands.push({ race, members, cx: sx / members.length, cy: sy / members.length });
+    }
+    bands.sort((a, b) => b.members.length - a.members.length);
+    return bands.slice(0, 12);
+  }
+
+  /** 扎营选址：游群质心周边螺旋搜索——可建无主沃土 + 距列强中心 ≥14 格 + 5×5 邻域 ≥10 格生存腹地 */
+  findCampSpot(cx: number, cy: number): { x: number; y: number } | null {
+    const bx = Math.max(2, Math.min(W - 3, Math.round(cx)));
+    const by = Math.max(2, Math.min(H - 3, Math.round(cy)));
+    for (let r = 0; r <= 8; r++) {
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+          const xx = bx + dx;
+          const yy = by + dy;
+          if (xx < 2 || yy < 2 || xx >= W - 2 || yy >= H - 2) continue;
+          const i = idx(xx, yy);
+          const t = this.terrain[i];
+          if (!buildable(t) || this.building[i] !== 0 || this.owner[i] !== -1) continue;
+          if (t !== T.GRASS && t !== T.FOREST && t !== T.SNOW && t !== T.SAND) continue;
+          let ok = true;
+          for (const c of this.civs) {
+            if (!c.alive) continue;
+            const cc = this.civCenterOf(c);
+            if (cc && Math.hypot(cc.x - xx, cc.y - yy) < 14) { ok = false; break; }
+          }
+          if (!ok) continue;
+          let room = 0;
+          for (let ny = -2; ny <= 2 && room < 10; ny++) {
+            for (let nx = -2; nx <= 2 && room < 10; nx++) {
+              const j = idx(xx + nx, yy + ny);
+              if (this.owner[j] === -1 && isLand(this.terrain[j]) && this.terrain[j] !== T.MOUNTAIN) room++;
+            }
+          }
+          if (room < 10) continue;
+          return { x: xx + 0.5, y: yy + 0.5 };
+        }
+      }
+    }
+    return null;
+  }
+
+  /** 文明自然涌现主拍（每 120 tick）：① 游群合作繁衍（近伴相依方能添丁）② 聚落凝聚（≥6 人寻址扎营）
+   *  ③ 自动涌现（每 600 tick：荒野自发生出文明游群——可开关的世界法则）。全引擎级 JS 通道：双路径逐位一致。 */
+  emergenceTick() {
+    if (!this.laws.civEmergence) return;
+    // —— ① 自动涌现：文明火种自发生燃（世界文明生物 <60 时，荒野深处出现新游群）——
+    if (this.tickCount % 600 === 77 && this.laws.autoEmergeCivs && CIV_RACES.length > 0) {
+      let civN = 0;
+      for (const u of this.units) {
+        if (!u.dead && !u.boat && RACES[u.race]?.isCiv) { civN++; if (civN > 90) break; }
+      }
+      if (civN < 60 && this.rng() < 0.6) {
+        const race = CIV_RACES[(this.rng() * CIV_RACES.length) | 0];
+        let spot: { x: number; y: number } | null = null;
+        for (let s = 0; s < 40 && !spot; s++) {
+          const xx = 4 + ((this.rng() * (W - 8)) | 0);
+          const yy = 4 + ((this.rng() * (H - 8)) | 0);
+          if (this.terrain[idx(xx, yy)] !== T.GRASS || this.owner[idx(xx, yy)] !== -1) continue;
+          spot = this.findCampSpot(xx, yy);
+        }
+        if (spot) {
+          const n = 5 + ((this.rng() * 4) | 0); // 5-8 人：能自立繁衍且有望凝聚扎营的规模
+          for (let k = 0; k < n; k++) {
+            this.spawnUnit(race, spot.x + this.rng() * 4 - 2, spot.y + this.rng() * 4 - 2, { silent: true });
+          }
+          this.addEvent('emerge', `荒野深处出现了${RACES[race].name}游群——文明的火种自发生燃`, { x: spot.x, y: spot.y });
+        }
+      }
+    }
+    // —— ②③ 游群繁衍与聚落凝聚 ——
+    const bands = this.scanBands();
+    const settleRound = this.tickCount % 240 === 77;
+    for (const band of bands) {
+      // 合作繁衍：游群 ≥3 人且近旁有伴（6 格内同族）方能添丁——合作是文明的起点；
+      // 基因遗传走常规子代链（childGene 变异 + 涌现特质 + 家族谱系——文明在游群时代也在演化）
+      if (this.laws.reproduction && band.members.length >= 3 && band.members.length < 30 && this.units.length < MAX_UNITS) {
+        const p = 0.38 + Math.min(0.3, band.members.length * 0.025);
+        if (this.rng() < p) {
+          const a = band.members[(this.rng() * band.members.length) | 0];
+          let mate: Unit | null = null;
+          for (const m of band.members) {
+            if (m === a) continue;
+            const ddx = m.x - a.x;
+            const ddy = m.y - a.y;
+            if (ddx * ddx + ddy * ddy <= 36) { mate = m; break; }
+          }
+          if (mate) {
+            const cg = this.childGene(a);
+            const traitKey = this.tryEmergentTrait(a, cg);
+            const fam = a.fam ?? (this.rng() < 0.25 ? this.newFamily(a.race, a).id : undefined);
+            this.spawnUnit(a.race, a.x + this.rng() - 0.5, a.y + this.rng() - 0.5, { silent: true, gene: cg, trait: traitKey ?? undefined, fam, fgn: fam !== undefined ? (a.fgn ?? 1) + 1 : undefined });
+            this.fx('heart', a.x, a.y - 1, 40);
+          }
+        }
+      }
+      // 聚落凝聚：游群 ≥6 人掷签扎营（240 tick 一轮——漂泊者要时间下定决心）
+      if (settleRound && band.members.length >= 6 && this.rng() < 0.55) {
+        const spot = this.findCampSpot(band.cx, band.cy);
+        if (spot) {
+          const id = this.createCiv(band.race, spot.x, spot.y, 0);
+          const civ = this.civs[id];
+          if (civ) {
+            let adopted = 0;
+            for (const m of band.members) {
+              if (m.dead || m.civ >= 0) continue;
+              m.civ = id;
+              civ.pop++;
+              adopted++;
+            }
+            if (adopted > 0) this.toast(`${RACES[band.race].name}人的游群扎下营地「${civ.name}」`, 'good');
+          }
+        } else if (this.rng() < 0.4) {
+          // 无处扎根（列强环伺）→ 举族迁入最近的同种族聚落（移民潮）
+          let host: Civ | null = null;
+          let hd = 30;
+          for (const c of this.civs) {
+            if (!c.alive || c.race !== band.race) continue;
+            const cc = this.civCenterOf(c);
+            if (!cc) continue;
+            const d = Math.hypot(cc.x - band.cx, cc.y - band.cy);
+            if (d < hd) { hd = d; host = c; }
+          }
+          if (host) {
+            for (const m of band.members) {
+              if (m.dead || m.civ >= 0) continue;
+              m.civ = host.id;
+              host.pop++;
+            }
+            this.addEvent('settle', `流落的${RACES[band.race].name}人无处扎根，举族迁入「${host.name}」`, { colorHex: host.colorHex, x: band.cx, y: band.cy });
+          }
+        }
+      }
+    }
+  }
+
+  /** 阶梯演化（civsTick 每 40 tick ≈ 1 年一评）：人口×住房×实力×代际驻留四重门槛全过 → 升阶。
+   *  驻留 8/10/12/16 年——社会形态慢慢逐层演化；效果与播报逐阶递进（村落农耕曙光 / 部落大厅+酋长 / 酋邦威权 / 王国加冕立国）。 */
+  tryStageUp(civ: Civ) {
+    const st = this.stageOf(civ);
+    if (st >= CIV_STAGE_KINGDOM) return;
+    const def = CIV_STAGES[st];
+    const dwell = this.tickCount - (civ.stageTick ?? civ.foundedTick ?? 0);
+    const need = [320, 400, 480, 640][st] ?? 400;
+    if (dwell < need) return;
+    if (civ.pop < def.popUp || civ.houses < def.housesUp || (civ.power ?? 0) < def.powerUp) return;
+    const next = st + 1;
+    civ.stage = next;
+    civ.stageTick = this.tickCount;
+    civ.decayTick = undefined;
+    const raceName = RACES[civ.race].name;
+    const center = this.civCenterOf(civ);
+    if (next === 1) {
+      // 村落家底（以物易物的积蓄）：恰好恳起第一块田——否则零收入的村落永远迈不过农业革命的门槛
+      civ.gold = Math.max(civ.gold ?? 0, 6);
+      this.addEvent('settle', `营地「${civ.name}」人丁渐旺——升格为村落，农耕的曙光初现`, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+      this.toast(`「${civ.name}」由营地成长为村落`, 'good');
+    } else if (next === 2) {
+      // 部落大厅落成（王权之始：crownVacantTick 将在下一轮为族长补冕酋长）
+      if (civ.capital < 0 && center) {
+        const bx = Math.max(1, Math.min(W - 2, Math.round(center.x)));
+        const by = Math.max(1, Math.min(H - 2, Math.round(center.y)));
+        outerHall: for (let r = 1; r <= 5; r++) {
+          for (let dy = -r; dy <= r; dy++) {
+            for (let dx = -r; dx <= r; dx++) {
+              if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+              const xx = bx + dx;
+              const yy = by + dy;
+              if (xx < 1 || yy < 1 || xx >= W - 1 || yy >= H - 1) continue;
+              const i = idx(xx, yy);
+              if (buildable(this.terrain[i]) && this.building[i] === 0 && this.owner[i] === civ.id) {
+                this.buildBuilding(i, BUILD_KINDS.CAPITAL, civ.id);
+                civ.capital = i;
+                break outerHall;
+              }
+            }
+          }
+        }
+      }
+      this.addEvent('settle', `村落「${civ.name}」升格为部落——族长 ${civ.kingName} 被拥立为酋长，部落大厅落成`, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+      this.toast(`「${civ.name}」由村落凝聚为部落`, 'good');
+    } else if (next === 3) {
+      civ.stability = Math.min(100, (civ.stability ?? 70) + 10);
+      this.addEvent('settle', `部落「${civ.name}」升格为酋邦——酋长 ${civ.kingName} 的权威笼罩四方`, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+      this.toast(`「${civ.name}」由部落联合为酋邦`, 'good');
+    } else {
+      // 加冕立国（游群百年，终成国家）：黎明配置与 createCiv stage4 同款——建国金/粮车入账 + 立国之市点火
+      civ.gold = Math.max(civ.gold ?? 0, 12);
+      civ.food = Math.max(civ.food ?? 60, 80);
+      if (civ.capital >= 0) {
+        const counts = this.civBuildCounts.get(civ.id);
+        if (!((counts?.[BUILD_KINDS.MARKET] ?? 0) > 0)) {
+          const mx0 = this.tileX(civ.capital);
+          const my0 = this.tileY(civ.capital);
+          outerM: for (let r = 1; r <= 3; r++) {
+            for (let dy = -r; dy <= r; dy++) {
+              for (let dx = -r; dx <= r; dx++) {
+                if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+                const xx = mx0 + dx;
+                const yy = my0 + dy;
+                if (xx < 1 || yy < 1 || xx >= W - 1 || yy >= H - 1) continue;
+                const mi = idx(xx, yy);
+                if (buildable(this.terrain[mi]) && this.building[mi] === 0 && this.owner[mi] === civ.id) {
+                  this.buildBuilding(mi, BUILD_KINDS.MARKET, civ.id);
+                  break outerM;
+                }
+              }
+            }
+          }
+        }
+      }
+      this.addEvent('found', `${raceName}王国「${civ.name}」建立了——酋长 ${civ.kingName} 加冕为王`, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+      this.toast(`${raceName}王国「${civ.name}」建立了——游群百年，终成国家`, 'good');
+    }
+  }
+
+  /** 凋敝降阶（深度绑定的反向腿）：人口跌回低阶门槛一半以下且住房萎缩 → 观察 12 年 → 聚落凋敝降阶。
+   *  营地无阶可降；王国只兴亡不降阶（亡国走 eliminateCiv）。 */
+  stageDecay(civ: Civ) {
+    const st = this.stageOf(civ);
+    if (st <= 0 || st >= CIV_STAGE_KINGDOM) return;
+    const lower = CIV_STAGES[st - 1];
+    if (civ.pop <= Math.max(2, Math.floor(lower.popUp * 0.5)) && civ.houses < lower.housesUp) {
+      if (civ.decayTick == null) civ.decayTick = this.tickCount;
+      else if (this.tickCount - civ.decayTick > 480) {
+        civ.stage = st - 1;
+        civ.stageTick = this.tickCount;
+        civ.decayTick = undefined;
+        const center = this.civCenterOf(civ);
+        this.addEvent('settle', `「${civ.name}」繁华散尽——凋敝为${CIV_STAGES[st - 1].word}`, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+      }
+    } else civ.decayTick = undefined;
+  }
+
+  /** 聚落引力圈（人口活动范围·深度绑定，每 30 tick 一轮软牵引）：
+   *  超出活动半径的国民被聚落生活缓缓拉回——营地 7 格 → 村落 11 → 部落 15 → 酋邦 20 → 王国 30，实力增益 ±15%。
+   *  战时战士 / 商队 / 船员 / 军团成员 / 归途就寝者免检（战争与生计优先于乡土引力）。 */
+  rangeTick() {
+    if (this.civs.length === 0) return;
+    const centers: ({ x: number; y: number } | null)[] = [];
+    const radii: number[] = [];
+    const wars: boolean[] = [];
+    for (const civ of this.civs) {
+      if (!civ.alive || civ.pop <= 0) { centers.push(null); radii.push(0); wars.push(false); continue; }
+      centers.push(this.civCenterOf(civ));
+      radii.push(this.civActR(civ));
+      wars.push(this.civAtWar(civ.id));
+    }
+    for (const u of this.units) {
+      if (u.dead || u.civ < 0) continue;
+      if (u.boat || u.caravan || u.army != null || u.sleep || u.goHome != null) continue;
+      const c = u.civ < centers.length ? centers[u.civ] : null;
+      if (!c) continue;
+      const job = u.job ?? 0;
+      if (wars[u.civ] && (job === 2 || job === 3)) continue;
+      const dx = u.x - c.x;
+      const dy = u.y - c.y;
+      const rr = radii[u.civ];
+      if (dx * dx + dy * dy <= rr * rr) continue;
+      const ang = Math.atan2(-dy, -dx) + (this.rng() - 0.5) * 0.8;
+      const rd = rr * (0.35 + this.rng() * 0.3);
+      u.tx = Math.max(0.5, Math.min(W - 0.5, c.x + Math.cos(ang) * rd));
+      u.ty = Math.max(0.5, Math.min(H - 0.5, c.y + Math.sin(ang) * rd));
+    }
+  }
+
   pickBuildingKind(civ: Civ): number {
     const counts = this.civBuildCounts.get(civ.id);
     const c = (k: number) => (counts ? counts[k] ?? 0 : 0);
@@ -9169,6 +9623,12 @@ export class GameEngine {
     const know = civ.knowledge ?? 0;
     const atWar = this.civAtWar(civ.id);
     const pop = Math.max(1, civ.pop);
+    // —— 文明自然涌现（社会形态 × 建筑深度绑定）：阶段白名单 + 住宅上限 ——
+    // 营地只有茅害 → 村落开恳农田（农业革命）→ 部落开市筑塔（商业/军事）→ 酋邦建兵营神殿图书馆港口 → 王国全解锁（城堡/海带/平台）
+    // 注：civ.houses 是「建筑总数」（含田/市/塔），住宅上限只计 HOUSE 类——否则田地会挤占全部名额饿死聚落
+    const stDef = CIV_STAGES[this.stageOf(civ)];
+    const allow = (kind: number) => stDef.builds.length === 0 || stDef.builds.includes(kind);
+    const houseOk = (counts ? counts[BUILD_KINDS.HOUSE] ?? 0 : civ.houses) < stDef.houseCap;
     // 旨意加成：建城令住宅权重 ×3 / 信仰令神殿权重 ×5（文明自行达成的引擎）
     const buildDir = this.activeDirective(civ.id, 'build');
     const templeDir = this.activeDirective(civ.id, 'temple');
@@ -9181,48 +9641,49 @@ export class GameEngine {
     const wSea = 0.5 + br.sea * 0.9;        // 向海：港口/渔场/海带/平台
     const wFaith = 0.5 + br.faith * 0.9;    // 虔信：神殿
     const wWar = 0.6 + br.war * 0.8;        // 好战：兵营/箭塔
-    // 住宅：人口压力的基本解
-    cands.push({ kind: BUILD_KINDS.HOUSE, w: (buildDir ? 30 : 10) * wBuild });
+    // 住宅：人口压力的基本解（阶段住房上限内）
+    if (houseOk) cands.push({ kind: BUILD_KINDS.HOUSE, w: (buildDir ? 30 : 10) * wBuild });
     // 农田：供养扩张（v0.54 粮食经济：一田养四口——按人口比例恳田；粮荒时权重飙到最高）
     const foodStock = civ.food ?? 60;
     const nFed = c(BUILD_KINDS.FARM) + c(BUILD_KINDS.FISHERY);
-    if (nFed < Math.ceil(pop * 0.27)) cands.push({ kind: BUILD_KINDS.FARM, w: (foodStock < 30 ? 34 : foodStock < 90 ? 14 : 7) * wFarm });
+    if (allow(BUILD_KINDS.FARM) && nFed < Math.ceil(pop * 0.27)) cands.push({ kind: BUILD_KINDS.FARM, w: (foodStock < 30 ? 34 : foodStock < 90 ? 14 : 7) * wFarm });
     // 渔场：向海要粮（仅沿海国候选——预检领土采样，避免内陆国浪费建筑档位）
-    if (know >= (BUILDING_DEFS[BUILD_KINDS.FISHERY].needKnowledge ?? 6) && c(BUILD_KINDS.FISHERY) < 2 + houses / 7 && this.civHasCoast(civ)) {
+    if (allow(BUILD_KINDS.FISHERY) && know >= (BUILDING_DEFS[BUILD_KINDS.FISHERY].needKnowledge ?? 6) && c(BUILD_KINDS.FISHERY) < 2 + houses / 7 && this.civHasCoast(civ)) {
       cands.push({ kind: BUILD_KINDS.FISHERY, w: (foodStock < 40 ? 16 : foodStock < 90 ? 8 : 5) * wSea });
     }
     // 兵营：战时军备
-    if (atWar && c(BUILD_KINDS.BARRACKS) < 1 + houses / 10) cands.push({ kind: BUILD_KINDS.BARRACKS, w: 8 * wWar });
+    if (allow(BUILD_KINDS.BARRACKS) && atWar && c(BUILD_KINDS.BARRACKS) < 1 + houses / 10) cands.push({ kind: BUILD_KINDS.BARRACKS, w: 8 * wWar });
     // 箭塔：战争防御
-    if (atWar && c(BUILD_KINDS.TOWER) < 1 + houses / 12) cands.push({ kind: BUILD_KINDS.TOWER, w: 5 * wWar });
+    if (allow(BUILD_KINDS.TOWER) && atWar && c(BUILD_KINDS.TOWER) < 1 + houses / 12) cands.push({ kind: BUILD_KINDS.TOWER, w: 5 * wWar });
     // 集市：财富引擎
-    if (c(BUILD_KINDS.MARKET) < 1 + houses / 12) cands.push({ kind: BUILD_KINDS.MARKET, w: 6 * wTrade });
+    if (allow(BUILD_KINDS.MARKET) && c(BUILD_KINDS.MARKET) < 1 + houses / 12) cands.push({ kind: BUILD_KINDS.MARKET, w: 6 * wTrade });
     // 图书馆：知识引擎
-    if (c(BUILD_KINDS.LIBRARY) < 1 + houses / 20) cands.push({ kind: BUILD_KINDS.LIBRARY, w: 4 });
+    if (allow(BUILD_KINDS.LIBRARY) && c(BUILD_KINDS.LIBRARY) < 1 + houses / 20) cands.push({ kind: BUILD_KINDS.LIBRARY, w: 4 });
     // 港口：海洋扩张
-    if (know >= (BUILDING_DEFS[BUILD_KINDS.PORT].needKnowledge ?? 0) && c(BUILD_KINDS.PORT) < 1 + houses / 25) cands.push({ kind: BUILD_KINDS.PORT, w: 4 * wSea });
+    if (allow(BUILD_KINDS.PORT) && know >= (BUILDING_DEFS[BUILD_KINDS.PORT].needKnowledge ?? 0) && c(BUILD_KINDS.PORT) < 1 + houses / 25) cands.push({ kind: BUILD_KINDS.PORT, w: 4 * wSea });
     // 神殿：治疗庇佑
-    if (know >= (BUILDING_DEFS[BUILD_KINDS.TEMPLE].needKnowledge ?? 0) && c(BUILD_KINDS.TEMPLE) < 1 + houses / 15) cands.push({ kind: BUILD_KINDS.TEMPLE, w: (templeDir ? 18 : 3) * wFaith });
+    if (allow(BUILD_KINDS.TEMPLE) && know >= (BUILDING_DEFS[BUILD_KINDS.TEMPLE].needKnowledge ?? 0) && c(BUILD_KINDS.TEMPLE) < 1 + houses / 15) cands.push({ kind: BUILD_KINDS.TEMPLE, w: (templeDir ? 18 : 3) * wFaith });
     // 城堡：终极防御
-    if (know >= (BUILDING_DEFS[BUILD_KINDS.CASTLE].needKnowledge ?? 0) && c(BUILD_KINDS.CASTLE) < 1 + houses / 25) cands.push({ kind: BUILD_KINDS.CASTLE, w: 6 * wBuild });
+    if (allow(BUILD_KINDS.CASTLE) && know >= (BUILDING_DEFS[BUILD_KINDS.CASTLE].needKnowledge ?? 0) && c(BUILD_KINDS.CASTLE) < 1 + houses / 25) cands.push({ kind: BUILD_KINDS.CASTLE, w: 6 * wBuild });
     // —— 时代深化（v0.76）：矿井（矿脉经济）/ 海带田（浅海养殖）/ 石油平台（海上工业）——
-    if (this.techModsOf(civ.id).mine > 0 && c(BUILD_KINDS.MINE) < 1 + Math.floor(houses / 8)) {
+    if (allow(BUILD_KINDS.MINE) && this.techModsOf(civ.id).mine > 0 && c(BUILD_KINDS.MINE) < 1 + Math.floor(houses / 8)) {
       cands.push({ kind: BUILD_KINDS.MINE, w: gold < 80 ? 14 : 9 }); // 缺钱的国家更想挖矿
     }
-    if (this.techModsOf(civ.id).ocean > 0 && this.civHasCoast(civ) && c(BUILD_KINDS.KELP) < 1 + Math.floor(houses / 8)) {
+    if (allow(BUILD_KINDS.KELP) && this.techModsOf(civ.id).ocean > 0 && this.civHasCoast(civ) && c(BUILD_KINDS.KELP) < 1 + Math.floor(houses / 8)) {
       cands.push({ kind: BUILD_KINDS.KELP, w: (foodStock < 90 ? 10 : 6) * wSea * wFarm }); // 粮压推高养殖意愿
     }
-    if (this.techModsOf(civ.id).rig > 0 && this.civHasCoast(civ) && c(BUILD_KINDS.RIG) < 1 + Math.floor(houses / 18)) {
+    if (allow(BUILD_KINDS.RIG) && this.techModsOf(civ.id).rig > 0 && this.civHasCoast(civ) && c(BUILD_KINDS.RIG) < 1 + Math.floor(houses / 18)) {
       cands.push({ kind: BUILD_KINDS.RIG, w: 11 * wSea * wTrade }); // 工业时代的财富巨兽
     }
-    // 过滤财富不足的候选
+    // 过滤财富不足的候选（阶段住房满且无他选 → 本轮不建：聚落按社会形态克制生长）
     const afford = cands.filter((x) => gold >= (BUILDING_DEFS[x.kind].cost ?? 0));
-    const pool = afford.length > 0 ? afford : [{ kind: BUILD_KINDS.HOUSE, w: 1 }];
+    const pool = afford.length > 0 ? afford : (houseOk ? [{ kind: BUILD_KINDS.HOUSE, w: 1 }] : []);
+    if (pool.length === 0) return -1;
     let total = 0;
     for (const x of pool) total += x.w;
     let r = this.rng() * total;
     for (const x of pool) { r -= x.w; if (r <= 0) return x.kind; }
-    return BUILD_KINDS.HOUSE;
+    return pool[0].kind;
   }
 
   /** 王国是否临海（渔场候选预检：领土采样 14 格，任一格 2 格内有水即沿海） */
@@ -9247,8 +9708,16 @@ export class GameEngine {
 
   civsTick() {
     this.civFuseScan(); // 超级演化 v4：深盟融合扫描（内部自带 300 tick 错峰门）
-    // —— 王权：王位空缺补冕（建国首王/旧档补冕/驾崩继承；内部逐国扫描） ——
-    if (this.tickCount % 40 === 0) this.crownVacantTick();
+    // —— 王权：王位空缺补冕（建国首王/旧档补冕/驾崩继承；内部逐国扫描）+ 涌现阶梯：实力结算与升阶/凋敝（每 40 tick ≈ 1 年一评） ——
+    if (this.tickCount % 40 === 0) {
+      this.crownVacantTick();
+      for (const civ of this.civs) {
+        if (!civ.alive) continue;
+        civ.power = this.powerOf(civ);
+        this.tryStageUp(civ);
+        this.stageDecay(civ);
+      }
+    }
     // —— 城墙：有城防科技的王国环绕首都修筑城墙圈（分批砌筑） ——
     if (this.tickCount % 20 === 0) this.wallTick();
     for (const civ of this.civs) {
@@ -9284,9 +9753,15 @@ export class GameEngine {
           if (job === 0 || job === 1 || job === 5) { this.setJob(u, 2); n++; }
         }
       }
-      // territory expansion — 2 tiles per civ every 5 ticks（无人不扩张：无民何以为国）；扩张令期间加速 3 倍
+      // territory expansion（领土·社会形态·实力深度绑定）：扩张速率 = 阶段基准 × 实力增益 × 旨意加速——
+      // 营地 0.35 格/拍 → 村落 0.6 → 部落 1 → 酋邦 1.4 → 王国 2；领土总量按阶段封顶（营地 14 → 村落 44 → 部落 96 → 酋邦 168）
       const expandBoost = this.activeDirective(civ.id, 'expand') ? 3 : 1;
-      if (this.laws.cityGrowth && civ.pop > 0) for (let k = 0; k < 2 * expandBoost; k++) {
+      const st = this.stageOf(civ);
+      const stDef = CIV_STAGES[st];
+      if (this.laws.cityGrowth && civ.pop > 0 && civ.tiles.length < stDef.terrCap) {
+        const rate = [0.35, 0.6, 1, 1.4, 2][st] * expandBoost * (0.5 + (civ.power ?? 40) / 100);
+        let quota = Math.floor(rate) + (this.rng() < rate % 1 ? 1 : 0);
+        for (let k = 0; k < quota; k++) {
         if (civ.frontier.length === 0) break;
         const fi = Math.floor(this.rng() * civ.frontier.length);
         const i = civ.frontier[fi];
@@ -9295,6 +9770,7 @@ export class GameEngine {
         if (this.owner[i] !== -1) continue;
         if (!isLand(this.terrain[i]) || this.terrain[i] === T.MOUNTAIN) continue;
         this.claimTile(i, civ.id);
+        }
       }
       // housing & building variety：按人口压力/战争/财富/知识选择建造目标
       // v0.54：粮压也触发建造（一田养三口——仓廪不足就恳田建渔场，不等住房拥挤）
@@ -9305,20 +9781,24 @@ export class GameEngine {
         const foodPressure = (civ.food ?? 60) < 150 && nFarms < Math.ceil(civ.pop * 0.27);
         if (civ.pop > cap - 2 || foodPressure) {
           const kind = this.pickBuildingKind(civ);
-          const cost = BUILDING_DEFS[kind].cost ?? 0;
-          if ((civ.gold ?? 0) >= cost) {
-            if (this.tryBuildBuilding(civ, kind)) civ.gold = (civ.gold ?? 0) - cost;
-          } else {
-            // 财富不足 → 退而建免费住宅
-            this.tryBuildBuilding(civ, BUILD_KINDS.HOUSE);
+          if (kind >= 0) { // -1 = 阶段白名单/住宅上限内无可建（聚落按社会形态克制生长）
+            const cost = BUILDING_DEFS[kind].cost ?? 0;
+            if ((civ.gold ?? 0) >= cost) {
+              if (this.tryBuildBuilding(civ, kind)) civ.gold = (civ.gold ?? 0) - cost;
+            } else {
+              // 财富不足 → 退而建免费住宅（住宅名额内）
+              const houseN = cnt ? cnt[BUILD_KINDS.HOUSE] ?? 0 : civ.houses;
+              if (houseN < stDef.houseCap) this.tryBuildBuilding(civ, BUILD_KINDS.HOUSE);
+            }
           }
-          // —— 应急恳荒：粮荒中的国家加紧垦田（同一建造窗口再恳一块田——饿肚子的国家动作更快）——
-          if (foodPressure && (civ.food ?? 60) < 60 && (civ.gold ?? 0) >= (BUILDING_DEFS[BUILD_KINDS.FARM].cost ?? 5)) {
+          // —— 应急恳荒：粮荒中的国家加紧垦田（同一建造窗口再恳一块田——饿肚子的国家动作更快；营地无农业则采猎度日）——
+          const farmOk = stDef.builds.length === 0 || stDef.builds.includes(BUILD_KINDS.FARM);
+          if (farmOk && foodPressure && (civ.food ?? 60) < 60 && (civ.gold ?? 0) >= (BUILDING_DEFS[BUILD_KINDS.FARM].cost ?? 5)) {
             if (this.tryBuildBuilding(civ, BUILD_KINDS.FARM)) civ.gold = (civ.gold ?? 0) - (BUILDING_DEFS[BUILD_KINDS.FARM].cost ?? 5);
           }
         }
-        // —— 时代深化（v0.76）：旷世工程——条件齐备的国度举国之力奠基奇观（每 120 tick 一次机会）——
-        if (civ.pop >= 50 && (civ.gold ?? 0) >= 150) this.tryBuildWonder(civ);
+        // —— 时代深化（v0.76）：旷世工程——条件齐备的国度举国之力奠基奇观（每 120 tick 一次机会；王国级事业）——
+        if (st >= CIV_STAGE_KINGDOM && civ.pop >= 50 && (civ.gold ?? 0) >= 150) this.tryBuildWonder(civ);
       }
       // war towers（战争期间补建箭塔；一朝被蛇咬：破城/兽患记忆 600 tick 内加紧备战——战后也补、门槛放宽，#30/#31 守军建造倾向）
       {
@@ -9334,13 +9814,13 @@ export class GameEngine {
           this.tryBuildBuilding(civ, BUILD_KINDS.TOWER); // 战后重建防御：破过城的国家知道箭塔不是奢侈品
         }
       }
-      // colony ships — 繁荣文明周期性跨海殖民
-      if (civ.pop >= 10 && civ.houses >= 2 && this.tickCount >= (civ.colonizeCd ?? 0) && this.rng() < 0.06) {
+      // colony ships — 繁荣文明周期性跨海殖民（王国级事业：部落不扬帆）
+      if (st >= CIV_STAGE_KINGDOM && civ.pop >= 10 && civ.houses >= 2 && this.tickCount >= (civ.colonizeCd ?? 0) && this.rng() < 0.06) {
         this.tryLaunchColonyShip(civ);
       }
       // 叛乱分裂：大国度（人口 > 30 且领土 > 220）每 300 tick（7.5 年）掷骰 ——
-      // 社会体系联动：稳定度低 → 概率倍增（动荡帝国四分五裂）；稳定度高 → 几乎无内乱
-      if (this.laws.rebels && this.tickCount % 300 === 0 && civ.pop > 30 && civ.tiles.length > 220) {
+      // 社会体系联动：稳定度低 → 概率倍增（动荡帝国四分五裂）；稳定度高 → 几乎无内乱；涌现阶梯：王国才可能有叛乱
+      if (this.laws.rebels && st >= CIV_STAGE_KINGDOM && this.tickCount % 300 === 0 && civ.pop > 30 && civ.tiles.length > 220) {
         const stab = civ.stability ?? 70;
         const rebelChance = stab < 30 ? 0.16 : stab < 50 ? 0.08 : stab < 70 ? 0.04 : 0.015;
         if (this.rng() < rebelChance) {
@@ -9348,8 +9828,8 @@ export class GameEngine {
           continue;
         }
       }
-      // promote capital
-      if (civ.capital < 0 && civ.houses > 0) {
+      // promote capital（涌现阶梯：部落（2）起才有首都——营地村落的茅屋不充王座）
+      if (civ.capital < 0 && civ.houses > 0 && st >= 2) {
         const b = this.buildings.find((bb) => bb.civ === civ.id && bb.kind === 1);
         if (b) {
           this.bIdx.delete(b.i);
@@ -9379,9 +9859,9 @@ export class GameEngine {
   /** 军团解散后的再征兵冷却（tick） */
   static readonly ARMY_CD = 900;
 
-  /** 组建军团：从王都周边集结战士/弓手成方阵（需处于战争状态） */
+  /** 组建军团：从王都周边集结战士/弓手成方阵（需处于战争状态；酋邦（3）起——部落械斗不成建制） */
   tryFormArmy(civ: Civ, targetCiv?: number): Army | null {
-    if (!civ.alive || civ.pop < 10) return null;
+    if (!civ.alive || civ.pop < 10 || this.stageOf(civ) < 3) return null;
     if (this.tickCount < (civ.armyCd ?? 0)) return null;
     const armyCap = Math.max(1, Math.round(((this.activeDirective(civ.id, 'legion') ? Math.max(3, this.activeDirective(civ.id, 'legion')!.param) : 2) + this.techModsOf(civ.id).armyMax + (this.govOf(civ.id) === 4 ? 1 : 0)) * (0.75 + (RACES[civ.race]?.aggr ?? 0.5) * 0.5)));
     if (this.armies.filter((a) => a.civ === civ.id).length >= armyCap) return null;
@@ -18302,6 +18782,7 @@ export class GameEngine {
           gold: Math.floor(c.gold ?? 0), knowledge: Math.floor(c.knowledge ?? 0), army: armyBy[c.id] ?? 0, builds,
           techCount: (c.techs ?? []).length, research,
           gov: c.gov ?? 0, govName: GOV_DEFS[c.gov ?? 0]?.name ?? '部落制',
+          stage: this.stageOf(c), stageName: CIV_STAGES[this.stageOf(c)].name, power: c.power ?? 0,
           stability: Math.round(c.stability ?? 70), culture: Math.round(c.culture ?? 0),
           militarism: Math.round(c.militarism ?? 30),
           income: Math.round(c.income ?? 0), expense: Math.round(c.expense ?? 0),
@@ -19265,6 +19746,24 @@ export class GameEngine {
       occLosing,
       raceName: RACES[c.race].name,
       raceArchetype: RACES[c.race]?.archetype ?? '',
+      // —— 文明自然涌现（v1.11）：阶段/实力/绑定面板数据 ——
+      stage: this.stageOf(c),
+      stageName: CIV_STAGES[this.stageOf(c)].name,
+      stageKey: CIV_STAGES[this.stageOf(c)].key,
+      power: c.power ?? 0,
+      actR: Math.round(this.civActR(c)),
+      terrCap: CIV_STAGES[this.stageOf(c)].terrCap,
+      stageHouseCap: CIV_STAGES[this.stageOf(c)].houseCap,
+      housesHome: (this.civBuildCounts.get(c.id)?.[BUILD_KINDS.HOUSE] ?? 0),
+      houseR: CIV_STAGES[this.stageOf(c)].houseR,
+      stageNext: this.stageOf(c) < CIV_STAGE_KINGDOM ? {
+        name: CIV_STAGES[this.stageOf(c) + 1].name,
+        pop: CIV_STAGES[this.stageOf(c)].popUp,
+        houses: CIV_STAGES[this.stageOf(c)].housesUp,
+        power: CIV_STAGES[this.stageOf(c)].powerUp,
+      } : null,
+      stageAge: Math.floor((this.tickCount - (c.stageTick ?? c.foundedTick ?? 0)) / YEAR_TICKS),
+      stageDwellNeed: [8, 10, 12, 16][this.stageOf(c)] ?? 16,
       allianceId: (() => { const al = this.allianceOfCiv(c.id); return al ? al.id : -1; })(),
       allianceName: (() => { const al = this.allianceOfCiv(c.id); return al ? al.name : ''; })(),
       allianceCohesion: (() => { const al = this.allianceOfCiv(c.id); return al ? Math.round(al.cohesion) : 0; })(),
@@ -20016,6 +20515,7 @@ export class GameEngine {
         govYear: c.govYear ?? 0, stability: c.stability ?? 70, culture: c.culture ?? 0, militarism: c.militarism ?? 30,
         income: c.income ?? 0, expense: c.expense ?? 0, festivalCd: c.festivalCd ?? 0, popMilestone: c.popMilestone ?? 0,
         ideas: c.ideas ?? [], tiles: [...c.tiles], frontier: [...c.frontier], color: [...c.color] as [number, number, number],
+        stage: c.stage ?? CIV_STAGE_KINGDOM, power: c.power ?? 0, stageTick: c.stageTick ?? c.foundedTick ?? 0,
       })),
       buildings: this.buildings.map((b) => ({ ...b })),
       rel: [...this.rel.entries()],
@@ -20387,6 +20887,10 @@ export class GameEngine {
       tiles: [...c.tiles],
       frontier: [...c.frontier],
       color: [...c.color] as [number, number, number],
+      // —— 文明自然涌现（v1.11）：旧档王国默认满阶段（零回归），新档聚落按存档阶段恢复 ——
+      stage: c.stage ?? CIV_STAGE_KINGDOM,
+      power: c.power ?? 0,
+      stageTick: c.stageTick ?? c.foundedTick ?? 0,
     }));
     // 科技/政体缓存重建 + 研究中的科技校验（防旧档脏数据；v3：涌现科技同样合法）
     this.techModCache.clear();
@@ -20505,6 +21009,7 @@ export class GameEngine {
     this.panicPeak = 0;
     this.panicEvents = 0;
     this.panicNoteCd = 0;
+    this.wanderNoteCd = -9999; // 游群提示冷却复位
     // v40/v41：神谕 Agent 法则恢复（旧档缺省 = 无法则：神谕机制热加载读档后零成本重建）
     this.agentLaws = new AgentLawSystem(this);
     if (Array.isArray(v3s.alws)) {

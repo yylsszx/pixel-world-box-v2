@@ -13,7 +13,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sh
 import {
   X, Crown, Users, Landmark, Home, Coins, BookOpen, Swords, Crosshair, FlaskConical,
   Lightbulb, Lock, Check, ChevronRight, Scale, Coins as CoinsIcon, Palette, Shield,
-  TrendingUp, TrendingDown, Sparkles, PartyPopper, Scroll, Castle, TriangleAlert, Sword, Wheat, Ship, Brain,
+  TrendingUp, TrendingDown, Sparkles, PartyPopper, Scroll, Castle, TriangleAlert, Sword, Wheat, Ship, Brain, Tent,
 } from 'lucide-react';
 
 interface CivInfo {
@@ -26,6 +26,20 @@ interface CivInfo {
   houses: number;
   houseCap: number;
   kingName: string;
+  // —— 文明自然涌现（v1.11）：阶段/实力/绑定数据 ——
+  stage: number;
+  stageName: string;
+  stageKey: string;
+  power: number;
+  actR: number;
+  terrCap: number;
+  stageHouseCap: number;
+  /** 住宅类建筑存量（阶段住宅上限的对照值；civ.houses 是含田市塔的建筑总数） */
+  housesHome: number;
+  houseR: number;
+  stageAge: number;
+  stageDwellNeed: number;
+  stageNext: { name: string; pop: number; houses: number; power: number } | null;
   gold: number;
   knowledge: number;
   food: number;
@@ -281,6 +295,50 @@ function SocietyTab({ civ }: { civ: CivInfo }) {
 
   return (
     <div className="flex flex-col gap-2">
+      {/* —— 文明自然涌现：社会形态 × 深度绑定（领土/房屋分布/活动范围/实力四系联动） —— */}
+      <section className="rounded-sm border-2 border-teal-800/60 bg-zinc-900/70">
+        <header className="flex items-center gap-1.5 border-b-2 border-zinc-800 px-2 py-1">
+          <Tent className="h-3.5 w-3.5 text-teal-300" aria-hidden />
+          <h4 className="text-[10px] font-bold uppercase tracking-widest text-teal-200">涌现 · 社会形态</h4>
+          <span className="ml-auto font-mono text-[8px] text-teal-500">{civ.stageName} · 驻留 {civ.stageAge} 年</span>
+        </header>
+        <div className="px-2 py-1.5">
+          {/* 聚落实力（复合值：扩张速率与活动范围的增益源） */}
+          <p className="mb-0.5 flex items-center justify-between text-[9px] font-bold uppercase tracking-wider text-zinc-500">
+            <span>聚落实力</span>
+            <span className={`font-mono ${civ.power >= 60 ? 'text-emerald-300' : civ.power >= 30 ? 'text-lime-300' : 'text-amber-300'}`}>{civ.power} / 100</span>
+          </p>
+          <StatBar value={civ.power} max={100} tone={civ.power >= 60 ? 'bg-emerald-400' : civ.power >= 30 ? 'bg-lime-400' : 'bg-amber-400'} />
+          {/* 深度绑定四系：领土 / 房屋分布 / 住房存量 / 活动范围 —— 全部随社会形态与实力联动 */}
+          <div className="mt-1.5 grid grid-cols-2 gap-x-2 gap-y-1 text-[9px] text-zinc-400">
+            <span className="flex items-center justify-between" title="领土上限随社会形态封顶；扩张速率 = 阶段基准 × 实力增益">
+              <span>领土 <b className={`font-mono ${civ.tiles >= civ.terrCap ? 'text-amber-300' : 'text-zinc-200'}`}>{civ.tiles}</b></span>
+              <span className="text-zinc-600">/ {civ.terrCap >= 9999 ? '∞' : civ.terrCap}</span>
+            </span>
+            <span className="flex items-center justify-between" title="新建筑须落在聚落中心此半径内（营地紧凑成团 → 王都摊开成城）">
+              <span>房屋分布 <b className="font-mono text-zinc-200">{civ.houseR >= 999 ? '∞' : `${civ.houseR} 格`}</b></span>
+            </span>
+            <span className="flex items-center justify-between" title="住宅存量按阶段封顶（人口随之受束——聚落规模与社会形态互相成就；农田集市另计名额）">
+              <span>住宅 <b className={`font-mono ${civ.housesHome >= civ.stageHouseCap ? 'text-amber-300' : 'text-zinc-200'}`}>{civ.housesHome}</b></span>
+              <span className="text-zinc-600">/ {civ.stageHouseCap >= 999 ? '∞' : civ.stageHouseCap}</span>
+            </span>
+            <span className="flex items-center justify-between" title="人口活动半径：国民在聚落引力圈内生活，随阶段与实力增长">
+              <span>活动范围 <b className="font-mono text-zinc-200">{civ.actR} 格</b></span>
+            </span>
+          </div>
+          {civ.stageNext && (
+            <p className="mt-1.5 border-t border-zinc-800 pt-1 text-[9px] leading-relaxed text-zinc-500">
+              升格{civ.stageNext.name}：人口 ≥ {civ.stageNext.pop} · 住房 ≥ {civ.stageNext.houses} · 实力 ≥ {civ.stageNext.power} · 驻留 ≥ {civ.stageDwellNeed} 年
+            </p>
+          )}
+          {civ.stage < 4 && (
+            <p className="mt-1 text-[8px] leading-relaxed text-zinc-600" title="社会形态解锁表：营地=茅舍 / 村落=农田渔场（农业革命）/ 部落=集市箭塔矿井 / 酋邦=兵营神殿图书馆港口 / 王国=城堡与全部">
+              建筑随形态解锁：{civ.stage >= 1 ? '农田✓' : '农田✗'} {civ.stage >= 2 ? '集市✓' : '集市✗'} {civ.stage >= 3 ? '兵营✓' : '兵营✗'} {civ.stage >= 4 ? '城堡✓' : '城堡✗'}——技术随社会逐层涌现
+            </p>
+          )}
+        </div>
+      </section>
+
       {/* —— 政治 —— */}
       <section className="rounded-sm border-2 border-violet-800/60 bg-zinc-900/70">
         <header className="flex items-center gap-1.5 border-b-2 border-zinc-800 px-2 py-1">
@@ -427,6 +485,45 @@ function OverviewTab({ civ, onJumpCapital }: { civ: CivInfo; onJumpCapital: () =
   const st = stabTone(civ.stability);
   return (
     <div className="flex flex-col gap-2">
+      {/* —— 文明自然涌现：社会形态阶梯（游群→营地→村落→部落→酋邦→王国）—— */}
+      <div className="flex flex-col gap-1.5 rounded-sm border-2 border-teal-800/60 bg-teal-950/20 px-2 py-1.5">
+        <p className="flex items-center justify-between text-[10px] font-bold text-teal-200">
+          <span className="flex items-center gap-1"><Tent className="h-3 w-3" aria-hidden />社会形态 · {civ.stageName}</span>
+          <span className="font-mono text-[9px] font-normal text-teal-400">驻留 {civ.stageAge} 年{civ.stage < 4 ? ` / 需 ${civ.stageDwellNeed} 年` : ''}</span>
+        </p>
+        <div className="flex items-center gap-0.5">
+          {['营地', '村落', '部落', '酋邦', '王国'].map((nm, i) => (
+            <div key={nm} className="flex flex-1 flex-col items-center gap-0.5">
+              <div
+                className={`h-1.5 w-full border-2 ${i < civ.stage ? 'border-teal-500 bg-teal-500' : i === civ.stage ? 'border-amber-300 bg-amber-300/60 animate-pulse' : 'border-zinc-700 bg-zinc-800'}`}
+                title={nm}
+              />
+              <span className={`text-[8px] font-bold ${i === civ.stage ? 'text-amber-200' : i < civ.stage ? 'text-teal-400' : 'text-zinc-600'}`}>{nm}</span>
+            </div>
+          ))}
+        </div>
+        {civ.stageNext && (
+          <div className="flex flex-col gap-0.5 border-t border-teal-900/60 pt-1 text-[9px]">
+            <p className="text-[8px] font-bold uppercase tracking-wider text-zinc-500">通向{civ.stageNext.name}</p>
+            <p className="flex items-center justify-between text-zinc-400">
+              <span>人口</span>
+              <span className={`font-mono ${civ.pop >= civ.stageNext.pop ? 'text-emerald-300' : 'text-zinc-300'}`}>{civ.pop}/{civ.stageNext.pop}</span>
+            </p>
+            <StatBar value={Math.min(civ.pop, civ.stageNext.pop)} max={civ.stageNext.pop} tone={civ.pop >= civ.stageNext.pop ? 'bg-emerald-400' : 'bg-teal-500'} height={3} />
+            <p className="flex items-center justify-between text-zinc-400">
+              <span>住房</span>
+              <span className={`font-mono ${civ.houses >= civ.stageNext.houses ? 'text-emerald-300' : 'text-zinc-300'}`}>{civ.houses}/{civ.stageNext.houses}</span>
+            </p>
+            <StatBar value={Math.min(civ.houses, civ.stageNext.houses)} max={civ.stageNext.houses} tone={civ.houses >= civ.stageNext.houses ? 'bg-emerald-400' : 'bg-teal-500'} height={3} />
+            <p className="flex items-center justify-between text-zinc-400">
+              <span>聚落实力</span>
+              <span className={`font-mono ${civ.power >= civ.stageNext.power ? 'text-emerald-300' : 'text-zinc-300'}`}>{civ.power}/{civ.stageNext.power}</span>
+            </p>
+            <StatBar value={Math.min(civ.power, civ.stageNext.power)} max={civ.stageNext.power} tone={civ.power >= civ.stageNext.power ? 'bg-emerald-400' : 'bg-teal-500'} height={3} />
+          </div>
+        )}
+      </div>
+
       <div className="grid grid-cols-2 gap-x-2 gap-y-1 rounded-sm border-2 border-zinc-800 bg-zinc-900/60 px-2 py-2 text-[10px] text-zinc-400">
         <span className="flex items-center gap-1"><Users className="h-3 w-3 text-zinc-500" aria-hidden />人口 <b className="font-mono text-zinc-200">{civ.pop}</b><span className="text-zinc-600">/{civ.houseCap}</span></span>
         <span className="flex items-center gap-1"><Landmark className="h-3 w-3 text-zinc-500" aria-hidden />领土 <b className="font-mono text-zinc-200">{civ.tiles}</b></span>
@@ -640,7 +737,8 @@ function CivPanelBody({ civId, onClose }: { civId: number; onClose: () => void }
           <div className="min-w-0 flex-1">
             <p className="truncate text-[13px] font-bold text-zinc-100">{civ.name}</p>
             <p className="truncate text-[9px] font-bold uppercase tracking-wider text-zinc-500">
-              {race?.name ?? civ.raceName}王国 · {civ.govName} · 国王 {civ.kingName}
+              {race?.name ?? civ.raceName}{civ.stage >= 4 ? '王国' : civ.stageName} · {civ.govName}
+              {civ.stage >= 4 ? ` · 国王 ${civ.kingName}` : civ.stage >= 2 ? ` · 酋长 ${civ.kingName}` : ' · 无冕先民'}
             </p>
           </div>
           <Button
