@@ -121,6 +121,8 @@ export interface CxSnapshot {
   /** 全场世代总和 / 推理累计耗时 µs 均摊 */
   totalGens: number;
   inferUs: number;
+  /** 是否由 Rust/WASM 内核执行前向与变异（false = JS 回退路径） */
+  kernel: boolean;
 }
 
 // ---------------- 持久化后端（IndexedDB；Node 测试注入内存实现） ----------------
@@ -565,6 +567,7 @@ export class CortexHost {
       civs,
       totalGens,
       inferUs: this.inferN > 0 ? (this.inferNs / this.inferN) / 1000 : 0,
+      kernel: this.kernel !== null,
     };
   }
 

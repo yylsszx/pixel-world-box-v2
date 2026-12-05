@@ -218,7 +218,7 @@ function CortexBody() {
           {snap == null ? '启动中' : snap.degraded ? '未持久化（内存演化）' : 'IndexedDB 已持久化'}
         </span>
         <span aria-hidden>·</span>
-        <span className="font-mono">{snap ? (cortexClient.mode === 'worker' ? 'Worker' : cortexClient.mode === 'inline' ? '内联' : '待机') : ''}</span>
+        <span className="font-mono">{snap ? `${cortexClient.mode === 'worker' ? 'Worker' : cortexClient.mode === 'inline' ? '内联' : '待机'} · ${snap.kernel ? 'Rust/WASM 内核' : 'JS 回退'}` : ''}</span>
       </div>
 
       {/* —— 文明列表 —— */}
