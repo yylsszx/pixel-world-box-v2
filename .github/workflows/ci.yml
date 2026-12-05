@@ -61,3 +61,9 @@ jobs:
         run: node scripts/check-wasm-abi.mjs --rebuild
       - name: 门 2c 皮层内核可复现构建（rust-cortex 重建产物与提交 wasm md5 一致）
         run: node scripts/check-cortex-wasm.mjs --rebuild
+      - name: 皮层内核重建产物留存（门 2c 不一致时取回比对）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wbcortex-rebuilt
+          path: rust-cortex/target/wasm32-unknown-unknown/release/wbcortex.wasm
