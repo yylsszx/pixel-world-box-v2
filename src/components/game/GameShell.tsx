@@ -36,6 +36,7 @@ import { SaveDialog } from './SaveDialog';
 import { TitleScreen } from './TitleScreen';
 import { Onboarding } from './Onboarding';
 import { ErrorBoundary } from './ErrorBoundary';
+import { RuntimeFaults } from './RuntimeFaults';
 // —— 交互体系 2.0（Task 45-b）：仅在用户主动唤起时出现的浮层/菜单/芯片 ——
 import { CommandPalette } from './interact/CommandPalette';
 import { KeymapOverlay } from './interact/KeymapOverlay';
@@ -76,6 +77,8 @@ export function GameShell() {
     <main className="relative h-dvh w-full overflow-hidden bg-[#131009] text-[#f1e8d6] select-none" aria-label="Pixel World Box 游戏">
       {/* 画布永远在错误边界之外：即使 HUD 层渲染崩溃，世界仍继续模拟（错误只打断界面，不打断存档） */}
       <GameCanvas />
+      {/* 运行时错误提示条：无开发者工具的设备（平板 / 手机）也能看到出错原因 */}
+      <RuntimeFaults />
       <ErrorBoundary>
         {cinema ? (
           <CinemaExit />
