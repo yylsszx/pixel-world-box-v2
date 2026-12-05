@@ -85,6 +85,8 @@ export const EVENT_CATEGORY: Record<WorldEventKind, Exclude<EventFilter, 'all'>>
   oracle: 'world',
   // —— 季节 × 万物（换季宣告） ——
   season: 'world',
+  // —— 兴衰起伏（局部退化：荒废/出走/收缩/降阶） ——
+  decline: 'kingdom',
 };
 
 /** 手动存档槽位（3 槽）+ 独立自动存档槽 + 旧单槽只读兼容 */

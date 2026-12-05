@@ -40,6 +40,9 @@ interface CivRow {
   stage?: number;
   stageName?: string;
   power?: number;
+  /** 兴衰起伏（v1.12）：凋敝观察中 / 濒临散场（局部退化的两道警示灯） */
+  declining?: boolean;
+  languishing?: boolean;
 }
 
 function KingdomRow({
@@ -83,6 +86,22 @@ function KingdomRow({
               title={`社会形态：${civ.stageName}（游群合作繁衍凝聚，逐层演化终成王国）`}
             >
               {civ.stageName}
+            </span>
+          )}
+          {civ.languishing && (
+            <span
+              className="shrink-0 rounded-sm border border-red-800/70 bg-red-500/15 px-1 text-[8px] font-bold leading-[14px] text-red-300"
+              title="兴衰起伏：人口低于存活线——持续 8 年即解体还荒（幸存者重归荒野游群）"
+            >
+              濒散
+            </span>
+          )}
+          {civ.declining && !civ.languishing && (
+            <span
+              className="shrink-0 rounded-sm border border-rose-800/70 bg-rose-500/10 px-1 text-[8px] font-bold leading-[14px] text-rose-300"
+              title="兴衰起伏：凋敝观察中（人口住房萎缩或实力长期崩塌）——持续 12 年即降阶"
+            >
+              凋敝
             </span>
           )}
           {civ.allianceName && (

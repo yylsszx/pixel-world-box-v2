@@ -40,6 +40,13 @@ interface CivInfo {
   stageAge: number;
   stageDwellNeed: number;
   stageNext: { name: string; pop: number; houses: number; power: number } | null;
+  // —— 兴衰起伏（v1.12）：局部退化压力读数 + 凋敝/衰竭观察进度 ——
+  decline: { weathering: boolean; exodus: boolean; shrink: boolean };
+  declining: boolean;
+  declineYears: number;
+  languishing: boolean;
+  languishYears: number;
+  riseFall: boolean;
   gold: number;
   knowledge: number;
   food: number;
@@ -520,6 +527,26 @@ function OverviewTab({ civ, onJumpCapital }: { civ: CivInfo; onJumpCapital: () =
               <span className={`font-mono ${civ.power >= civ.stageNext.power ? 'text-emerald-300' : 'text-zinc-300'}`}>{civ.power}/{civ.stageNext.power}</span>
             </p>
             <StatBar value={Math.min(civ.power, civ.stageNext.power)} max={civ.stageNext.power} tone={civ.power >= civ.stageNext.power ? 'bg-emerald-400' : 'bg-teal-500'} height={3} />
+          </div>
+        )}
+        {/* —— 兴衰起伏（v1.12）：局部退化压力读数（文明整体进步，聚落有枯荣） —— */}
+        {civ.riseFall && (
+          <div className="flex flex-col gap-1 border-t border-stone-800/80 pt-1">
+            <p className="text-[8px] font-bold uppercase tracking-wider text-zinc-500">兴衰</p>
+            <div className="flex flex-wrap gap-1">
+              {(!civ.decline.weathering && !civ.decline.exodus && !civ.decline.shrink && !civ.declining && !civ.languishing) ? (
+                <span className="rounded-sm border border-emerald-800/70 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">欣欣向荣</span>
+              ) : (
+                <>
+                  {civ.decline.weathering && <span className="rounded-sm border border-stone-600 bg-stone-500/10 px-1.5 py-0.5 text-[9px] font-bold text-stone-300" title="人去屋空/实力凋敝/饥荒年月——最外围建筑正被岁月侵蚀为废墟">建筑荒废</span>}
+                  {civ.decline.exodus && <span className="rounded-sm border border-orange-700/70 bg-orange-500/10 px-1.5 py-0.5 text-[9px] font-bold text-orange-300" title="动荡/饥荒中的居民正背井离乡，重归荒野游群">人口出走</span>}
+                  {civ.decline.shrink && <span className="rounded-sm border border-sky-800/70 bg-sky-500/10 px-1.5 py-0.5 text-[9px] font-bold text-sky-300" title="人烟稀疏/实力不济——最边缘领土正释放回荒野">版图收缩</span>}
+                  {civ.declining && <span className="rounded-sm border border-rose-800/70 bg-rose-500/10 px-1.5 py-0.5 text-[9px] font-bold text-rose-300" title="凋敝观察中：持续 12 年即降阶">凋敝观察 {civ.declineYears}/12 年</span>}
+                  {civ.languishing && <span className="rounded-sm border border-red-800/70 bg-red-500/15 px-1.5 py-0.5 text-[9px] font-bold text-red-300" title="人口低于存活线：持续 8 年即解体还荒">濒临散场 {civ.languishYears}/8 年</span>}
+                </>
+              )}
+            </div>
+            <p className="text-[8px] leading-tight text-zinc-600">废墟 40-80 年风蚀归土 · 出走者或在他乡重燃火种 · 个体有生老盛衰</p>
           </div>
         )}
       </div>

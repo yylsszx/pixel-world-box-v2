@@ -13,7 +13,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
 import { Slider } from '@/components/ui/slider';
-import { Pause, Play, FastForward, ChevronsRight, Check, Undo2, Redo, Biohazard, Gauge, RefreshCw, CircleHelp, Map as MapIcon, Clock, Users, Swords, Flame, Save, FolderOpen, Volume2, VolumeX, Crown, ScrollText, Sailboat, SlidersHorizontal, Hash, Zap, Waves, Sparkles, Layers, Snowflake, Thermometer, Droplets, Flag, TreePine, Scale, Baby, Rabbit, TrendingUp, Ghost, Swords as SwordsIcon, Skull as SkullIcon, Rocket, Terminal, Bone, Heart, Leaf, Camera, Trophy, MountainSnow, CloudRain, Sun, CloudSnow, Flower2, Tornado, GitBranch, Mountain, Handshake, UsersRound, BrainCircuit, Network, Activity, ImageDown, Music, Gamepad2, History, ChevronDown, House, BookOpen, Orbit, Search, LayoutGrid, Gavel, Dna, Tent, Sprout } from 'lucide-react';
+import { Pause, Play, FastForward, ChevronsRight, Check, Undo2, Redo, Biohazard, Gauge, RefreshCw, CircleHelp, Map as MapIcon, Clock, Users, Swords, Flame, Save, FolderOpen, Volume2, VolumeX, Crown, ScrollText, Sailboat, SlidersHorizontal, Hash, Zap, Waves, Sparkles, Layers, Snowflake, Thermometer, Droplets, Flag, TreePine, Scale, Baby, Rabbit, TrendingUp, TrendingDown, Ghost, Swords as SwordsIcon, Skull as SkullIcon, Rocket, Terminal, Bone, Heart, Leaf, Camera, Trophy, MountainSnow, CloudRain, Sun, CloudSnow, Flower2, Tornado, GitBranch, Mountain, Handshake, UsersRound, BrainCircuit, Network, Activity, ImageDown, Music, Gamepad2, History, ChevronDown, House, BookOpen, Orbit, Search, LayoutGrid, Gavel, Dna, Tent, Sprout } from 'lucide-react';
 import type { OverlayMode, WorldLaws } from '@/lib/game/types';
 import { RACES } from '@/lib/game/types';
 import { ICONS, RACE_DOT } from '@/lib/game/constants';
@@ -112,6 +112,8 @@ const LAW_DEFS: { key: keyof WorldLaws | 'zombieVirus'; label: string; desc: str
   // —— 文明自然涌现（v1.11：游群→聚落→层层演化→国家） ——
   { key: 'civEmergence', label: '文明涌现', desc: '放置文明生物不再直接建国：游群合作繁衍凝聚成聚落，社会形态逐层演化终成国家', icon: Tent },
   { key: 'autoEmergeCivs', label: '自动涌现', desc: '荒野周期性自然出现文明游群，无需播种（需开启文明涌现）', icon: Sprout },
+  // —— 兴衰起伏（v1.12：局部退化——文明整体进步，个体与局部有生老病死） ——
+  { key: 'riseFall', label: '兴衰起伏', desc: '局部退化：衰退聚落建筑荒废化为废墟、居民出走、版图收缩、凋敝降阶乃至聚落解体；个体有生老盛衰。关闭 = 回到只进不退的恒进世界', icon: TrendingDown },
   // —— 自然引擎法则（板块/大气/四季/天灾） ——
   { key: 'tectonics', label: '板块构造', desc: '板块漂移积累应力：地震/造山/裂谷/火山喷发', icon: MountainSnow },
   { key: 'atmosphere', label: '大气环流', desc: '风场/湿度平流/云雨与气旋孕育', icon: Waves },

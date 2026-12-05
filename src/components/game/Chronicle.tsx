@@ -126,6 +126,8 @@ export const KIND_META: Record<WorldEventKind, { icon: LucideIcon; color: string
   oracle: { icon: Wand2, color: 'text-fuchsia-300' },
   // —— 季节 × 万物（换季宣告/生物节律） ——
   season: { icon: Sun, color: 'text-amber-200' },
+  // —— 兴衰起伏（局部退化：荒废/出走/收缩/降阶） ——
+  decline: { icon: TrendingDown, color: 'text-stone-400' },
 };
 
 /** 过滤分类的元信息（图标 + 标签 + 主题色） */

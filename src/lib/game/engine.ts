@@ -643,6 +643,12 @@ export class GameEngine {
   /** 各文明建筑分类计数（civsTick 每 5 tick 重建：civId → [kind 计数]） */
   civBuildCounts = new Map<number, number[]>();
 
+  // ---------------- 兴衰起伏（v1.12：局部退化——文明整体进步，个体与局部有生老病死） ----------------
+  /** 废墟坍灭倒计时（tileIdx → 坍灭 tick：风蚀 40-80 年后归于尘土；入档——废墟生命周期跨存档延续） */
+  ruinUntil = new Map<number, number>();
+  /** 衰退播报节流（civId → 上次 decline 事件 tick，防刷屏）。瞬态不入档 */
+  lastDeclineEventTick = new Map<number, number>();
+
   // ---------------- 守土体系（个体守军层：驻墙列阵 × 巷战堵截） ----------------
   /** 兵临登记（defenseTick 每 10 tick 重建：civId → 威胁焦点军团旗坐标；判据与解围驰援同源——交战敌军团旗距王都 14 格内）。瞬态不入档 */
   civSiege = new Map<number, { x: number; y: number; tick: number }>();
@@ -950,6 +956,9 @@ export class GameEngine {
     this.totalWars.clear();
     this.civBuildCounts.clear();
     this.lastSiegeEventTick = 0;
+    // 兴衰起伏状态重置（新世界无废墟无衰退账）
+    this.ruinUntil.clear();
+    this.lastDeclineEventTick.clear();
     // 军团方阵 / 战争档案 / 文明旨意重置
     this.armies = [];
     this.armySeq = 1;
@@ -2017,6 +2026,11 @@ export class GameEngine {
     const civ = this.civs[civId];
     if (!civ || !civ.alive) return;
     this.owner[i] = civId;
+    // 兴衰起伏：收复废墟——旧址上的残迹被清平，家园在故土上重建（版图收缩后重张的既视感）
+    if (this.building[i] === BUILD_KINDS.RUIN) {
+      this.ruinUntil.delete(i);
+      this.destroyBuilding(i);
+    }
     // 占领层同步清除（转正/割让/新占都走主权移交，不留虚界残影）
     if (this.occCiv[i] !== -1) { this.occCiv[i] = -1; this.occStr[i] = 0; this.occSet.delete(i); }
     civ.tiles.push(i);
@@ -6751,9 +6765,10 @@ export class GameEngine {
   }
 
   /** 施放箭矢：命中时对单体敌人结算伤害，或轰击敌国建筑。
-   *  时代深化（v0.76）：弹道随军备等级进化——箭矢 → 曳光弹（火器）→ 激光束（定向能） */
+   *  时代深化（v0.76）：弹道随军备等级进化——箭矢 → 曳光弹（火器）→ 激光束（定向能）。
+   *  兴衰起伏（v1.12）：无主游民（civ=-1，含拾弓的出走者/游群）射普通箭——armamentOf 防御（存量潜伏 bug 根治） */
   castArrow(u: Unit, tx: number, ty: number, dmg: number) {
-    const armLv = this.armamentOf(this.civs[u.civ]);
+    const armLv = u.civ >= 0 && this.civs[u.civ] ? this.armamentOf(this.civs[u.civ]) : 0;
     const kind = armLv >= 7 ? 'laser' : armLv >= 5 ? 'bullet' : 'arrow';
     this.fx(kind, Math.max(0.5, Math.min(W - 0.5, tx)), Math.max(0.5, Math.min(H - 0.5, ty)), 12, { x0: u.x, y0: u.y, src: u.civ, r: 0, dmg });
   }
@@ -7611,6 +7626,13 @@ export class GameEngine {
           if (starved >= 1 + sev) break;
           v.u.hp = 0;
           v.u.dead = true;
+          // v1.12 兴衰起伏·存量 bug 根治：饿殍也走人口/家族记账（此前绕过 5673 行统一收尸块——
+          // 饥荒死人不减 pop → 幽灵人口：pop 虚高撑实力、撑永不解体的空壳聚落、撑死灰复燃的纸面复国）
+          if (v.u.civ >= 0 && this.civs[v.u.civ]) this.civs[v.u.civ].pop--;
+          if (v.u.fam != null) {
+            const df = this.families.get(v.u.fam);
+            if (df) { df.members--; this.famPackVer++; }
+          }
           this.addCorpse(v.u.x, v.u.y, false, false);
           collectUnitDead(v.u.id, true);
           starved++;
@@ -9565,22 +9587,239 @@ export class GameEngine {
     }
   }
 
-  /** 凋敝降阶（深度绑定的反向腿）：人口跌回低阶门槛一半以下且住房萎缩 → 观察 12 年 → 聚落凋敝降阶。
-   *  营地无阶可降；王国只兴亡不降阶（亡国走 eliminateCiv）。 */
+  /** 凋敝降阶（深度绑定的反向腿·v1.12 强化）：判据（任一持续 12 年）——
+   *  ① 人口跌回低阶门槛一半以下且住房萎缩；② 多通道同时受压（荒废/外流/收缩三通道 ≥2 活跃——
+   *  衰退压力的综合信号，与 CivPanel 兴衰读数同源）。营地无阶可降；王国也可凋零为酋邦（王冠蒙尘）；
+   *  旧档王国（stage 字段缺失）豁免降阶——旧存档零回归口径。 */
   stageDecay(civ: Civ) {
+    if (!this.laws.riseFall) return;
     const st = this.stageOf(civ);
-    if (st <= 0 || st >= CIV_STAGE_KINGDOM) return;
+    if (st <= 0) return; // 营地无阶可降
+    if (st >= CIV_STAGE_KINGDOM && civ.stage == null) return; // 旧档王国豁免
     const lower = CIV_STAGES[st - 1];
-    if (civ.pop <= Math.max(2, Math.floor(lower.popUp * 0.5)) && civ.houses < lower.housesUp) {
+    const atrophy = civ.pop <= Math.max(2, Math.floor(lower.popUp * 0.5)) && civ.houses < lower.housesUp;
+    const flags = this.declineFlagsOf(civ);
+    const pressure = (flags.weathering ? 1 : 0) + (flags.exodus ? 1 : 0) + (flags.shrink ? 1 : 0) >= 2;
+    if (atrophy || pressure) {
       if (civ.decayTick == null) civ.decayTick = this.tickCount;
       else if (this.tickCount - civ.decayTick > 480) {
         civ.stage = st - 1;
         civ.stageTick = this.tickCount;
         civ.decayTick = undefined;
+        civ.stability = Math.max(0, (civ.stability ?? 70) - 8);
         const center = this.civCenterOf(civ);
-        this.addEvent('settle', `「${civ.name}」繁华散尽——凋敝为${CIV_STAGES[st - 1].word}`, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+        if (st === CIV_STAGE_KINGDOM) {
+          this.addEvent('decline', `「${civ.name}」王冠蒙尘——王国凋敝为酋邦，权威随岁月风化`, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+          this.toast(`「${civ.name}」王冠蒙尘，凋敝为酋邦`, 'danger');
+        } else {
+          this.addEvent('decline', `「${civ.name}」繁华散尽——凋敝为${CIV_STAGES[st - 1].word}`, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+        }
       }
     } else civ.decayTick = undefined;
+  }
+
+  // ================== 兴衰起伏（v1.12：局部退化——文明整体进步，个体与局部有生老病死） ==================
+  // 世界不是只进不退的传送带：聚落会荒废、人口会出走、版图会收缩、王冠会蒙尘、营地会散场；
+  // 而出走者的游群又会在别处重新凝聚——局部的一枯一荣，汇成世界整体的漫长进步。
+
+  /** 建筑化为废墟（岁月侵蚀/聚落解体）：从文明计数除名 → 无主残迹（civ=-1，不入经济/防御/灯窗任何计数）
+   *  → 坠入 40-80 年风蚀倒计时（确定性哈希，无 rng 消耗——双路径位级一致）。 */
+  becomeRuin(i: number): boolean {
+    const bi = this.bIdx.get(i);
+    if (bi === undefined) return false;
+    const b = this.buildings[bi];
+    if (b.kind === BUILD_KINDS.RUIN) return false;
+    const civ = this.civs[b.civ];
+    if (civ) {
+      civ.houses--;
+      if (b.kind === BUILD_KINDS.CAPITAL) civ.capital = -1;
+    }
+    this.homeCacheAt = -99999; // 归家缓存失效：夜归人不再走向废墟
+    this.bedCnt.delete(i); // 床位账除名：荒宅无床
+    b.kind = BUILD_KINDS.RUIN;
+    b.civ = -1;
+    this.building[i] = BUILD_KINDS.RUIN;
+    this.bHp.delete(i);
+    this.damagedSet.delete(i);
+    this.ruinUntil.set(i, this.tickCount + 1600 + ((i * 2654435761 >>> 0) % 1600));
+    this.fx('smoke', b.x, b.y, 36, { r: 1.5 });
+    return true;
+  }
+
+  /** 释放一块领土（版图收缩的单格动作）：主权归无主、账面除名、画面转荒野。 */
+  releaseTile(i: number, civ: Civ) {
+    if (this.owner[i] !== civ.id) return;
+    this.owner[i] = -1;
+    this.markDirty(i);
+    const k = civ.tiles.indexOf(i);
+    if (k >= 0) {
+      civ.tiles[k] = civ.tiles[civ.tiles.length - 1];
+      civ.tiles.pop();
+    }
+    if (this.overlayMode === 'political' || this.overlayMode === 'alliance') this.overlayDirty = true;
+  }
+
+  /** 衰退播报（decline 事件节流：每国 12 年至多一条——荒废是常态，不必聒噪）。 */
+  declineEvent(civ: Civ, text: string) {
+    const last = this.lastDeclineEventTick.get(civ.id) ?? -1e9;
+    if (this.tickCount - last < 480) return;
+    this.lastDeclineEventTick.set(civ.id, this.tickCount);
+    const center = this.civCenterOf(civ);
+    this.addEvent('decline', text, { colorHex: civ.colorHex, x: center?.x ?? 0, y: center?.y ?? 0 });
+  }
+
+  /** 衰退压力读数（UI/CivPanel 兴衰面板）：当前聚落正承受哪些局部退化压力。 */
+  declineFlagsOf(civ: Civ): { weathering: boolean; exodus: boolean; shrink: boolean } {
+    const power = civ.power ?? 40;
+    const cap = this.popCapOf(civ);
+    return {
+      weathering: (cap > civ.pop * 2.2 && civ.pop < 14) || power < 22 || (civ.food ?? 60) < -60,
+      exodus: ((civ.stability ?? 70) < 25 || (civ.food ?? 60) < -80 || power < 15) && civ.pop > 2,
+      shrink: (civ.tiles.length > Math.max(10, civ.pop * 2.4) || power < 25) && civ.tiles.length > 9,
+    };
+  }
+
+  /** 兴衰主拍（civsTick 每 120 tick = 3 年一轮，逐聚落）：① 岁月侵蚀（衰退压力下最外围建筑化为废墟）
+   *  ② 人口外流（动荡/饥荒中的出走者重归荒野游群） ③ 版图收缩（人口稀疏/实力崩塌的边缘领土释放）。
+   *  健康聚落三通道全部静默（维护良好/民心安稳/人地相称）；全引擎级 JS 通道——双路径逐位一致。 */
+  riseFallTick(civ: Civ) {
+    if (!this.laws.riseFall || !civ.alive || civ.pop <= 0) return;
+    const center = this.civCenterOf(civ);
+    const flags = this.declineFlagsOf(civ);
+    // —— ① 岁月侵蚀：人去屋空 / 实力凋敝 / 饥荒年月 → 最外围建筑撑不住了（王都/城墙/奇观/攻城器械不蚀）——
+    if (flags.weathering && this.rng() < 0.75) {
+      const skip = new Set<number>([BUILD_KINDS.CAPITAL, BUILD_KINDS.WALL, BUILD_KINDS.RAM, BUILD_KINDS.CATAPULT, ...WONDERS]);
+      let best: Building | null = null;
+      let bestD = -1;
+      for (const b of this.buildings) {
+        if (b.civ !== civ.id || skip.has(b.kind)) continue;
+        const d = center ? Math.abs(b.x + 0.5 - center.x) + Math.abs(b.y + 0.5 - center.y) : this.rng() * 10;
+        if (d > bestD) { bestD = d; best = b; }
+      }
+      if (best && this.becomeRuin(best.i)) {
+        this.declineEvent(civ, `「${civ.name}」的边陲${BUILDING_DEFS[best.kind]?.name ?? '屋舍'}在风雨中倾颓——无人修缮的家园化为废墟`);
+      }
+    }
+    // —— ② 人口外流：稳定度崩盘 / 深度饥荒 / 实力见底 → 有人背井离乡（国王与军团不弃国）——
+    if (flags.exodus) {
+      const kingId = civ.kingId ?? -1;
+      for (const u of this.units) {
+        if (u.dead || u.civ !== civ.id || u.boat || u.army != null || u.id === kingId) continue;
+        if ((u.job ?? 0) !== JOB_KEY.peasant) this.setJob(u, JOB_KEY.peasant); // 弃业离乡（职人属性随 setJob 重算，无主弓手不再走国军弹道）
+        u.civ = -1; // 重归荒野——游群系统接手（合作繁衍/凝聚新营地/融入他乡：局部之枯反哺文明扩散）
+        civ.pop--;
+        this.fx('dust', u.x, u.y, 20);
+        this.declineEvent(civ, `「${civ.name}」的居民背井离乡——${u.name}踏上流亡之路，故园渐成废墟`);
+        break; // 每轮至多一人出走（三年一户：温吞的凋零而非猝死）
+      }
+    }
+    // —— ③ 版图收缩：人烟稀疏 / 实力不济 → 最边缘领土释放回荒野（与扩张通道对偶：版图有涨有落）——
+    if (flags.shrink && civ.tiles.length > 9) {
+      let bestI = -1;
+      let bestScore = -1;
+      for (const i of civ.tiles) {
+        if (this.building[i] > 0) continue; // 不弃有建筑的地（不主动制造孤儿建筑）
+        const x = i % W;
+        const y = (i / W) | 0;
+        let nbr = 0;
+        if (x > 0 && this.owner[i - 1] === civ.id) nbr++;
+        if (x < W - 1 && this.owner[i + 1] === civ.id) nbr++;
+        if (y > 0 && this.owner[i - W] === civ.id) nbr++;
+        if (y < H - 1 && this.owner[i + W] === civ.id) nbr++;
+        const d = center ? Math.abs(x + 0.5 - center.x) + Math.abs(y + 0.5 - center.y) : 0;
+        const score = d + (4 - nbr) * 2; // 最远且最孤立者优先释放
+        if (score > bestScore) { bestScore = score; bestI = i; }
+      }
+      if (bestI >= 0) this.releaseTile(bestI, civ);
+    }
+  }
+
+  /** 废墟坍灭巡检（世界级，每 120 tick）：风蚀寿尽的废墟归于尘土；总量软帽防长线膨胀。 */
+  ruinCrumbleTick() {
+    if (this.ruinUntil.size === 0) return;
+    // 软帽：超过 500 座时按坍灭序提前风化最老的 8 座（残迹是记忆，不是地皮）
+    if (this.ruinUntil.size > 500) {
+      const byUntil = [...this.ruinUntil.entries()].sort((a, b) => a[1] - b[1]);
+      for (let k = 0; k < 8 && k < byUntil.length; k++) {
+        this.ruinUntil.delete(byUntil[k][0]);
+        this.destroyBuilding(byUntil[k][0]);
+      }
+    }
+    for (const [i, until] of [...this.ruinUntil.entries()]) {
+      if (this.tickCount < until) continue;
+      this.ruinUntil.delete(i);
+      const b = this.buildings[this.bIdx.get(i) ?? -1];
+      if (b) this.fx('smoke', b.x, b.y, 30, { r: 1.2 });
+      this.destroyBuilding(i);
+    }
+  }
+
+  /** 实点在籍国民数（对账版：逐单位清点——不信任 civ.pop 的累计账，抗任何记账漂移；含军团/航员）。
+   *  64 人封顶短路（>任何存活线即认定健康——大循环免全量扫）。 */
+  realPopOf(civ: Civ): number {
+    let n = 0;
+    for (const u of this.units) {
+      if (!u.dead && u.civ === civ.id) { n++; if (n >= 64) break; }
+    }
+    return n;
+  }
+
+  /** 聚落解体（衰竭终局）：人口低于存活线（营地/村落 3 人、部落/酋邦 5 人）持续 8 年 →
+   *  建筑全数化为废墟、领土尽数释放、幸存者重归荒野游群——不是灭亡（无征服者），是散场。
+   *  王国不走此路（王国的终局是既有的亡国/消亡通道——国家的死法与聚落不同）。 */
+  dissolveSettlement(civ: Civ) {
+    if (!civ.alive) return;
+    // ① 建筑 → 废墟（断壁残垣留给荒野）
+    for (const b of [...this.buildings]) {
+      if (b.civ === civ.id) this.becomeRuin(b.i);
+    }
+    // ② 幸存者 → 游群（civ=-1：scanBands 接手，可能在别处重新凝聚——文明不死，只是换了个地方）
+    let survivors = 0;
+    for (const u of this.units) {
+      if (u.dead || u.civ !== civ.id) continue;
+      if ((u.job ?? 0) !== JOB_KEY.peasant) this.setJob(u, JOB_KEY.peasant); // 弃业还荒
+      u.civ = -1;
+      survivors++;
+    }
+    civ.pop = 0;
+    // ③ 消亡（领土释放/外交清账走 eliminateCiv；建筑已是无主废墟不会被销毁）
+    this.addEvent('collapse', `「${civ.name}」的聚落终于散了——${survivors > 0 ? `${survivors} 名幸存者回到荒野，` : ''}只剩断壁残垣任风蚀`, { colorHex: civ.colorHex, x: this.civCenterX(civ), y: this.civCenterY(civ) });
+    this.toast(`「${civ.name}」的聚落散了`, 'danger');
+    this.eliminateCiv(civ);
+  }
+
+  /** 个体盛衰曲线（每 40 tick = 1 年，无 rng 纯确定性——双路径逐位一致）：
+   *  幼年柔弱（力量未长成）→ 壮年恢复（伤病与成长的复原）→ 老年衰退（不可逆的衰老）。
+   *  SoA 列直写（UnitShell setter → arena 列），内核战斗自动取用——老兵真的会老。
+   *  地板取种族基线（科技地板跟装备走）：特质/基因的强者衰老后仍强于凡人，只是不如自己的当年。 */
+  senescenceTick() {
+    for (let k = 0; k < this.units.length; k++) {
+      const u = this.units[k];
+      if (u.dead || u.boat || (u.stasis ?? 0) > 0) continue;
+      if (u.maxAge > 500) continue; // 不朽造物/亡灵不老
+      const def = RACES[u.race];
+      if (!def) continue;
+      const r = u.age / u.maxAge;
+      const tD = u.tDmg ?? 1;
+      if (r > 0.65) {
+        // 老年衰退：向物种半力地板滑落（×0.93/年——约 8 年衰去三成，英雄迟暮）
+        const fd = def.dmg * tD * 0.5;
+        const fs = def.speed * 0.55;
+        if (u.dmg > fd) u.dmg = Math.max(fd, u.dmg * 0.93);
+        if (u.speed > fs) u.speed = Math.max(fs, u.speed * 0.95);
+      } else if (r < 0.15) {
+        // 幼年柔弱：孩童力气未长成（×0.95/年 向下——少年不能挥动父亲的剑）
+        const fd = def.dmg * tD * 0.6;
+        const fs = def.speed * 0.75;
+        if (u.dmg > fd) u.dmg = Math.max(fd, u.dmg * 0.95);
+        if (u.speed > fs) u.speed = Math.max(fs, u.speed * 0.96);
+      } else {
+        // 壮年恢复：只托举低于种族基线者（成长/康复——不碰特质/科技/基因的加成部分）
+        const fd = def.dmg * tD;
+        if (u.dmg < fd) u.dmg = Math.min(fd, u.dmg * 1.05);
+        if (u.speed < def.speed) u.speed = Math.min(def.speed, u.speed * 1.04);
+      }
+    }
   }
 
   /** 聚落引力圈（人口活动范围·深度绑定，每 30 tick 一轮软牵引）：
@@ -9716,16 +9955,32 @@ export class GameEngine {
         civ.power = this.powerOf(civ);
         this.tryStageUp(civ);
         this.stageDecay(civ);
+        // —— 兴衰起伏：衰竭解体（涌现聚落人口低于存活线持续 8 年 → 散场还荒；王国走既有亡国通道）——
+        //    实点在籍（realPopOf）而非 civ.pop 累计账——空壳聚落不可凭纸面人口续命
+        if (this.laws.riseFall && civ.stage != null && this.stageOf(civ) < CIV_STAGE_KINGDOM && civ.pop > 0) {
+          const floor = this.stageOf(civ) <= 1 ? 3 : 5;
+          if (this.realPopOf(civ) < floor) {
+            if (civ.languishTick == null) civ.languishTick = this.tickCount;
+            else if (this.tickCount - civ.languishTick > 320) { this.dissolveSettlement(civ); continue; }
+          } else civ.languishTick = undefined;
+        }
       }
     }
+    // —— 兴衰起伏：个体盛衰曲线（每 40 tick = 1 年，相位 20 错开；无 rng 纯确定性） ——
+    if (this.tickCount % 40 === 20 && this.laws.riseFall) this.senescenceTick();
+    // —— 兴衰起伏：废墟坍灭巡检（每 120 tick，世界级） ——
+    if (this.tickCount % 120 === 60 && this.laws.riseFall) this.ruinCrumbleTick();
     // —— 城墙：有城防科技的王国环绕首都修筑城墙圈（分批砌筑） ——
     if (this.tickCount % 20 === 0) this.wallTick();
     for (const civ of this.civs) {
       if (!civ.alive) continue;
-      // 幽灵王国消亡：人口持续为 0（哪怕还有空房）超过 10 年 → 自然消亡，领土归无主
+      // 幽灵王国消亡：人口持续为 0（哪怕还有空房）超过 10 年 → 自然消亡，领土归无主（兴衰起伏：断壁残垣化为废墟留给荒野）
       if (civ.pop <= 0) {
         if (civ.popZeroTick == null) civ.popZeroTick = this.tickCount;
-        else if (this.tickCount - civ.popZeroTick > 400) { this.eliminateCiv(civ); continue; }
+        else if (this.tickCount - civ.popZeroTick > 400) {
+          if (this.laws.riseFall) for (const b of [...this.buildings]) { if (b.civ === civ.id) this.becomeRuin(b.i); }
+          this.eliminateCiv(civ); continue;
+        }
       } else civ.popZeroTick = undefined;
       // 幽灵王国自愈：有国民但零领土零边境（水上建国/旧存档数据/家园尽毁）
       // → 每 600 tick 在一名在世成员脚下重新播种（旧存档读入后同样生效）
@@ -9774,6 +10029,8 @@ export class GameEngine {
       }
       // housing & building variety：按人口压力/战争/财富/知识选择建造目标
       // v0.54：粮压也触发建造（一田养三口——仓廪不足就恳田建渔场，不等住房拥挤）
+      // —— 兴衰起伏主拍（相位 60 错开建造窗口）：岁月侵蚀/人口外流/版图收缩（健康聚落三通道静默） ——
+      if (this.tickCount % 120 === 60 && civ.pop > 0) this.riseFallTick(civ);
       if (this.tickCount % 120 === 0 && civ.pop > 0) {
         const cap = this.popCapOf(civ);
         const cnt = this.civBuildCounts.get(civ.id);
@@ -11360,7 +11617,12 @@ export class GameEngine {
       occA: w.occA ?? 0, occB: w.occB ?? 0,
       popA0: w.popA0 ?? a?.pop ?? 0,
       popB0: w.popB0 ?? b?.pop ?? 0,
-      lastActiveTick: this.tickCount,
+      // v1.12 兴衰起伏·存量保真补漏：厌战度/战事签名随档往返（此前 normalizeWarInfo 重建时静默丢弃——
+      // 读档即清零厌战账，长跑世界的停战节奏在存档边界被重置；幂等性门由此暴露）
+      wearA: w.wearA ?? 0,
+      wearB: w.wearB ?? 0,
+      sigMark: w.sigMark ?? 0,
+      lastActiveTick: w.lastActiveTick ?? this.tickCount,
     };
   }
 
@@ -18783,6 +19045,7 @@ export class GameEngine {
           techCount: (c.techs ?? []).length, research,
           gov: c.gov ?? 0, govName: GOV_DEFS[c.gov ?? 0]?.name ?? '部落制',
           stage: this.stageOf(c), stageName: CIV_STAGES[this.stageOf(c)].name, power: c.power ?? 0,
+          declining: c.decayTick != null, languishing: c.languishTick != null,
           stability: Math.round(c.stability ?? 70), culture: Math.round(c.culture ?? 0),
           militarism: Math.round(c.militarism ?? 30),
           income: Math.round(c.income ?? 0), expense: Math.round(c.expense ?? 0),
@@ -19764,6 +20027,13 @@ export class GameEngine {
       } : null,
       stageAge: Math.floor((this.tickCount - (c.stageTick ?? c.foundedTick ?? 0)) / YEAR_TICKS),
       stageDwellNeed: [8, 10, 12, 16][this.stageOf(c)] ?? 16,
+      // —— 兴衰起伏（v1.12）：衰退压力读数 + 凋敝/衰竭观察进度（CivPanel 兴衰面板） ——
+      decline: this.declineFlagsOf(c),
+      declining: c.decayTick != null,
+      declineYears: c.decayTick != null ? Math.floor((this.tickCount - c.decayTick) / YEAR_TICKS) : 0,
+      languishing: c.languishTick != null,
+      languishYears: c.languishTick != null ? Math.floor((this.tickCount - c.languishTick) / YEAR_TICKS) : 0,
+      riseFall: this.laws.riseFall,
       allianceId: (() => { const al = this.allianceOfCiv(c.id); return al ? al.id : -1; })(),
       allianceName: (() => { const al = this.allianceOfCiv(c.id); return al ? al.name : ''; })(),
       allianceCohesion: (() => { const al = this.allianceOfCiv(c.id); return al ? Math.round(al.cohesion) : 0; })(),
@@ -20518,6 +20788,8 @@ export class GameEngine {
         stage: c.stage ?? CIV_STAGE_KINGDOM, power: c.power ?? 0, stageTick: c.stageTick ?? c.foundedTick ?? 0,
       })),
       buildings: this.buildings.map((b) => ({ ...b })),
+      // v1.12 兴衰起伏：废墟坍灭倒计时（旧档缺省 = 无废墟）
+      ruins: [...this.ruinUntil.entries()],
       rel: [...this.rel.entries()],
       met: [...this.met],
       cam: { ...this.cam },
@@ -20538,7 +20810,17 @@ export class GameEngine {
       // 军团方阵 / 战争档案 / 文明旨意
       armies: this.armies.map((a) => ({ ...a, members: [...a.members] })),
       armySeq: this.armySeq,
-      warData: [...this.warData.values()].map((w) => ({ ...w })),
+      // v1.12 兴衰起伏：战争档案规范键序输出（可选字段的内存插入序随战事演化而变——
+      // 显式定序让幂等性与字段演化顺序解耦，厌战度/战事签名随档往返保真）
+      warData: [...this.warData.values()].map((w) => ({
+        key: w.key, a: w.a, b: w.b, startTick: w.startTick, startYear: w.startYear, total: w.total,
+        scoreA: w.scoreA, scoreB: w.scoreB, exA: w.exA, exB: w.exB, casA: w.casA, casB: w.casB,
+        razedA: w.razedA, razedB: w.razedB, battles: w.battles, giveUpAt: w.giveUpAt,
+        reason: w.reason, reasonText: w.reasonText, aggressor: w.aggressor,
+        goal: w.goal, goalNow: w.goalNow, occA: w.occA, occB: w.occB,
+        popA0: w.popA0, popB0: w.popB0, lastActiveTick: w.lastActiveTick,
+        sigMark: w.sigMark ?? 0, wearA: w.wearA ?? 0, wearB: w.wearB ?? 0,
+      })),
       // 动态战线：活跃占领格稀疏编码 [tileIdx, civId, str]
       front: [...this.occSet].map((i) => [i, this.occCiv[i], this.occStr[i]] as [number, number, number]),
       warShame: [...this.warShame.entries()],
@@ -20903,6 +21185,25 @@ export class GameEngine {
     this.buildings = data.buildings.map((b) => ({ ...b }));
     this.bIdx.clear();
     this.buildings.forEach((b, i) => this.bIdx.set(b.i, i));
+    // v1.12 兴衰起伏：恢复废墟坍灭倒计时（旧档缺省 = 空）；并清理孤儿行/非废墟脏行
+    this.ruinUntil.clear();
+    {
+      const savedRuins = (data as SaveDataV2).ruins;
+      if (Array.isArray(savedRuins)) {
+        for (const row of savedRuins) {
+          if (!Array.isArray(row) || !Number.isFinite(row[0]) || !Number.isFinite(row[1])) continue;
+          const bi = this.bIdx.get(row[0] | 0);
+          if (bi === undefined || this.buildings[bi].kind !== BUILD_KINDS.RUIN) continue;
+          this.ruinUntil.set(row[0] | 0, row[1] | 0);
+        }
+      }
+      // 孤儿废墟兜底：存档里有废墟却无倒计时行（脏档/手改档）→ 按当前 tick 补发 40-80 年风蚀寿命（防永久卡格）
+      for (const b of this.buildings) {
+        if (b.kind === BUILD_KINDS.RUIN && !this.ruinUntil.has(b.i)) {
+          this.ruinUntil.set(b.i, this.tickCount + 1600 + ((b.i * 2654435761 >>> 0) % 1600));
+        }
+      }
+    }
     // 时代深化（v0.76）：奇观读档默认竣工（bHp 不入档与普通建筑满血同哲学——
     // 组装中的奇观读档即视为落成，竣工加成由 rebuildWonderDone 在尾部恢复）
     for (const b of this.buildings) {

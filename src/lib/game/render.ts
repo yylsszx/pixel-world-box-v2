@@ -1664,6 +1664,39 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
       }
     }
   }
+  // —— 兴衰起伏（v1.12）：废墟残迹——无主建筑的地面 decal（倾颓聚落的记忆；生命最后 5 年淡出归土） ——
+  if (engine.ruinUntil.size > 0) {
+    for (const b of engine.buildings) {
+      if (b.kind !== BUILD_KINDS.RUIN) continue;
+      if (b.x < x0 - 2 || b.x > x1 + 2 || b.y < y0 - 2 || b.y > y1 + 3) continue;
+      const bx = b.x * 2;
+      const by = b.y * 2;
+      const until = engine.ruinUntil.get(b.i);
+      const remain = until != null ? until - engine.tickCount : 1000;
+      const alpha = remain < 200 ? Math.max(0.25, remain / 200) : 1; // 风蚀渐隐
+      const h = (b.i * 2654435761) >>> 0;
+      // 残垣：两段断墙 + 碎石带（哈希变体：1/8 带歪斜残柱，1/4 带焦黑梁木）
+      wc.fillStyle = `rgba(86,80,72,${0.92 * alpha})`;
+      wc.fillRect(bx - 2, by, 2, 2);
+      wc.fillRect(bx + 1, by - 1, 2, 1);
+      wc.fillStyle = `rgba(114,108,98,${0.85 * alpha})`;
+      wc.fillRect(bx - 1, by + 1, 3, 1);
+      if ((h & 7) === 0) {
+        wc.fillStyle = `rgba(96,90,82,${0.9 * alpha})`;
+        wc.fillRect(bx, by - 2, 1, 2);
+      }
+      if ((h & 3) === 1) {
+        wc.fillStyle = `rgba(52,44,38,${0.8 * alpha})`;
+        wc.fillRect(bx + 2, by - 2, 1, 1);
+      }
+      // 荒草从瓦砾间探出（岁月的绿色注脚；闪烁的飘摇感）
+      if ((h & 3) !== 2 && remain > 100) {
+        const sway = (frameCount >> 4) & 1;
+        wc.fillStyle = `rgba(118,142,84,${0.7 * alpha})`;
+        wc.fillRect(bx - 2 + sway, by - 1, 1, 1);
+      }
+    }
+  }
   if (engine.corpses.length > 0) {
     for (const c of engine.corpses) {
       if (c.x < x0 - 2 || c.x > x1 + 2 || c.y < y0 - 2 || c.y > y1 + 2) continue;

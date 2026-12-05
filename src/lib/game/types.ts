@@ -428,11 +428,15 @@ export const BUILDING_DEFS: BuildingDef[] = [
   // —— 海洋开发（海带养殖/石油平台）——
   { key: 'kelp', name: '海带田', hp: 50, popCap: 1, cost: 10, needKnowledge: 12, desc: '浅海养殖：浮球阵列随波摇摆，产出粮食' },
   { key: 'rig', name: '石油平台', hp: 320, cost: 60, needKnowledge: 55, desc: '海上铜铁巨构：钻井采油财富大增，但井口火炬污染海洋' },
+  // —— 兴衰起伏（v1.12：无主残迹，不属于任何文明）——
+  { key: 'ruin', name: '废墟', hp: 40, cost: 0, desc: '湮没的聚落残迹：无主无灯不入国力，风蚀 40-80 年后归于尘土；被收复时自动清墟重建' },
 ];
 export const BUILD_KINDS = {
   HOUSE: 1, CAPITAL: 2, TOWER: 3, FARM: 4, BARRACKS: 5, CASTLE: 6, PORT: 7, LIBRARY: 8, MARKET: 9, TEMPLE: 10, WALL: 11, FISHERY: 12,
-  RAM: 13, CATAPULT: 14, PYRAMID: 15, LIGHTHOUSE: 16, CATHEDRAL: 17, MINE: 18, KELP: 19, RIG: 20,
+  RAM: 13, CATAPULT: 14, PYRAMID: 15, LIGHTHOUSE: 16, CATHEDRAL: 17, MINE: 18, KELP: 19, RIG: 20, RUIN: 21,
 } as const;
+/** 兴衰起伏：废墟是无主建筑（civ=-1）——岁月侵蚀的残迹；不入住宅/经济/防御任何计数，只入存档与画面 */
+export const IS_RUIN = (kind: number): boolean => kind === BUILD_KINDS.RUIN;
 /** 大型奇观（2×2 巨构：每国限一座，分阶段组装） */
 export const WONDERS = new Set<number>([BUILD_KINDS.PYRAMID, BUILD_KINDS.LIGHTHOUSE, BUILD_KINDS.CATHEDRAL]);
 /** 攻城营械（战争期间临时部署：和平时自毁） */
@@ -795,6 +799,8 @@ export interface Civ {
   stageTick?: number;
   /** 凋敝观察起点 tick（人口与住房跌回低阶并持续 → 聚落降阶；undefined = 无观察中） */
   decayTick?: number;
+  /** 衰竭计时起点 tick（涌现聚落人口低于存活线持续 8 年 → 解体还荒；undefined = 人口健康） */
+  languishTick?: number;
 }
 
 /** 外脑谕令白名单（/api/civ-brain 第三通道）：每项对应一个有限时效（10 年）的轻量引擎效果 */
@@ -1211,6 +1217,8 @@ export type WorldEventKind =
   | 'naval'
   // —— 季节 × 万物（换季宣告/生物节律） ——
   | 'season'
+  // —— 兴衰起伏（局部退化：荒废/出走/收缩/降阶） ——
+  | 'decline'
   // —— 文明中枢（civ-brain：外脑年度国策决断） ——
   | 'brain'
   // —— 超限纪元（无限演化：文明突破时代天花板的升华大典） ——
@@ -1820,6 +1828,8 @@ export interface WorldLaws {
   civEmergence: boolean;
   /** 自动涌现：荒野周期性自然出现文明游群（需文明涌现开启——文明火种自发生燃） */
   autoEmergeCivs: boolean;
+  /** 兴衰起伏：局部退化通道（建筑荒废/人口外流/领土收缩/形态降阶/聚落解体/个体盛衰）——文明整体进步，个体与局部有生老病死（关闭 = 回到只进不退的恒进世界） */
+  riseFall: boolean;
 }
 
 export const DEFAULT_LAWS: WorldLaws = {
@@ -1838,6 +1848,7 @@ export const DEFAULT_LAWS: WorldLaws = {
   naturalDisasters: true,
   civEmergence: true,
   autoEmergeCivs: false,
+  riseFall: true,
 };
 
 // ---------------- 物品与装备 ----------------
@@ -2222,6 +2233,8 @@ export interface SaveDataV2 {
   imods?: [string, string][];
   /** v5：图鉴注册重链 [uid, raceId]（读档后放置面板 cre: 工具 → 恢复后的动态种族 id） */
   creg?: [string, number][];
+  /** v1.12 兴衰起伏：废墟坍灭倒计时行 [tileIdx, 坍灭Tick]（旧档缺省 = 无废墟） */
+  ruins?: [number, number][];
   /** 与 v1 相同的其余字段 */
   savedAt: number;
   source: 'manual' | 'auto';
