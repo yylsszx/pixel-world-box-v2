@@ -29,8 +29,10 @@ jobs:
         run: npx tsc --noEmit
       - name: Lint
         run: npx eslint src || true
-      - name: 单元测试（cortex 决定论/演化/持久化/性能）
+      - name: 单元测试（cortex 决定论/演化/持久化/Rust 内核对账/性能）
         run: npx tsx scripts/cortex-test.ts
+      - name: 神谕守卫回归测试（协议泄漏清洗 / 落地校验 / 只读守卫）
+        run: npx tsx scripts/oracle-guard-test.ts
       - name: 门 2a WASM/ABI 同步（提交产物导出面 + 版本 + ACT 协议表）
         run: node scripts/check-wasm-abi.mjs
       - name: 门 1 跨路径 parity（800 tick 双路径位级一致——硬门）
@@ -57,3 +59,11 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund || npm install --ignore-scripts --no-audit --no-fund
       - name: 门 2b 可复现构建（rust-core 重建产物与提交 wasm md5 逐字节一致）
         run: node scripts/check-wasm-abi.mjs --rebuild
+      - name: 门 2c 皮层内核可复现构建（rust-cortex 重建产物与提交 wasm md5 一致）
+        run: node scripts/check-cortex-wasm.mjs --rebuild
+      - name: 皮层内核重建产物留存（门 2c 不一致时取回比对）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wbcortex-rebuilt
+          path: rust-cortex/target/wasm32-unknown-unknown/release/wbcortex.wasm

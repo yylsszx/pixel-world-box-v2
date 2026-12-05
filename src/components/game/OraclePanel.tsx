@@ -1215,6 +1215,8 @@ function OracleBody() {
                   }
                 : prev,
             ),
+          confirmTool: async (name: string, args: Record<string, unknown>) =>
+            window.confirm(`神谕请求执行破坏性操作「${name}」\n参数：${JSON.stringify(args).slice(0, 200)}\n是否允许？`),
           onToolResult: (call: AgentToolCall, r: AgentToolResult) =>
             setLive((prev) => {
               if (!prev) return prev;

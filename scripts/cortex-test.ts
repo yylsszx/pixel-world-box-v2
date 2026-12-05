@@ -216,9 +216,130 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
   const ROUNDS = 1000;
   for (let i = 0; i < ROUNDS; i++) hp.handle({ t: 'infer', ids, x: xb.slice() });
   const us = ((performance.now() - t0) * 1000) / (ROUNDS * 100);
-  check('⑥ 性能：100 文明批量推理均摊', us < 50, `${us.toFixed(2)} µs/决策（${(100 / ((us * 1e-6) * 100)).toFixed(0)} 文明/ms 吞吐）`);
+  check('⑥ 性能：100 文明批量推理均摊（JS 回退路径，预算 300× 裕量）', us < 150, `${us.toFixed(2)} µs/决策（${(100 / ((us * 1e-6) * 100)).toFixed(0)} 文明/ms 吞吐）`);
   const snapP = hp.snapshot();
   check('⑥ 性能：快照含推理耗时统计', snapP.inferUs > 0, `${snapP.inferUs.toFixed(2)} µs`);
+}
+
+// ---------------- ⑯-⑲ Rust/WASM 内核（v3） ----------------
+{
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const kmod = await import('../src/lib/game/cortex/cx-kernel');
+  const kernelFromModule = kmod.kernelFromModule;
+  type CxKernel = import('../src/lib/game/cortex/cx-kernel').CxKernel;
+  const { cxSigmaInit, CX_SV_TAU } = await import('../src/lib/game/cortex/nn');
+  const wasmPath = path.join(process.cwd(), 'public', 'wasm', 'wbcore_cx.wasm');
+  let kernel: CxKernel | null = null;
+  if (fs.existsSync(wasmPath)) {
+    kernel = kernelFromModule(await WebAssembly.compile(fs.readFileSync(wasmPath)));
+  }
+  check('⑯ 内核装载：结构指纹（46/64/64/15，v3）校验通过', kernel !== null, wasmPath);
+  if (kernel) {
+    // 前向对账：Rust f32 对 JS f64，同一权重同一输入 → 输出逐维一致
+    const kn = 16;
+    const ws = Array.from({ length: kn }, (_, i) => {
+      const r = mulberry32(900 + i);
+      const w = cxInit(r, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+      for (let j = 0; j < w.length; j++) w[j] += (r() - 0.5) * 0.4;
+      return w;
+    });
+    const xs = new Float32Array(kn * CX_IN);
+    for (let i = 0; i < xs.length; i++) xs[i] = rng() * 2 - 1;
+    const yr = kernel.forward(ws, xs);
+    const sc = makeScratch();
+    let maxDiff = 0;
+    for (let k = 0; k < kn; k++) {
+      const yj = cxForward(ws[k], xs.subarray(k * CX_IN, (k + 1) * CX_IN), sc);
+      for (let j = 0; j < CX_OUT; j++) maxDiff = Math.max(maxDiff, Math.abs(yj[j] - yr[k * CX_OUT + j]));
+    }
+    check('⑰ 前向对账：Rust 与 JS 路径输出一致（<1e-4）', maxDiff < 1e-4, `最大偏差 ${maxDiff.toExponential(2)}`);
+    // 超过单批上限（MAXN=128）：129 个文明分两批，末尾文明的策略不得丢失
+    const wide = Array.from({ length: 129 }, (_, i) => {
+      const r = mulberry32(7000 + i);
+      const w = cxInit(r, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+      for (let j = 0; j < w.length; j++) w[j] += (r() - 0.5) * 0.4;
+      return w;
+    });
+    const xw = new Float32Array(129 * CX_IN);
+    for (let i = 0; i < xw.length; i++) xw[i] = rng() * 2 - 1;
+    const yb = kernel.forward(wide, xw);
+    const yLastJs = cxForward(wide[128], xw.subarray(128 * CX_IN), sc);
+    let lastDiff = 0;
+    for (let j = 0; j < CX_OUT; j++) lastDiff = Math.max(lastDiff, Math.abs(yLastJs[j] - yb[128 * CX_OUT + j]));
+    check('⑰ 分块推理：129 个文明时第 129 个仍得到自己的策略输出', yb.length === 129 * CX_OUT && lastDiff < 1e-4, `最大偏差 ${lastDiff.toExponential(2)}`);
+    // 变异决定论 + 步长自适应
+    const sv = cxSigmaInit();
+    const r1 = kernel.mutate(ws[0], sv, 1, mulberry32(5));
+    const r2 = kernel.mutate(ws[0], sv, 1, mulberry32(5));
+    let same = r1.w.length === r2.w.length;
+    for (let i = 0; same && i < r1.w.length; i++) if (r1.w[i] !== r2.w[i]) same = false;
+    check('⑱ 变异决定论：同种子 → 逐位相同的新权重', same);
+    const svBefore = sv.slice();
+    kernel.adapt(sv, r1.noise);
+    const moved = sv.some((v, i) => v !== svBefore[i]);
+    const inRange = sv.every((v) => v >= 0.002 && v <= 0.5);
+    check('⑲ 步长自适应：收编后逐参数步长改变且留在钳制域', moved && inRange);
+    void CX_SV_TAU;
+    // Rust 路径的演化：同一玩具环境 300 代，误差同样显著下降
+    const hk = new CortexHost(null);
+    hk.setKernel(kernel);
+    await hk.init('rust-world', seeds);
+    hk.handle({ t: 'config', diffusion: false });
+    const xk = new Float32Array(N * CX_IN);
+    for (let k = 0; k < N; k++) xk.set(xFixed, k * CX_IN);
+    for (let gen = 0; gen < 300; gen++) {
+      const ids = Int32Array.from(seeds.map((s) => s.id));
+      const dec = hk.handle({ t: 'infer', ids, x: xk.slice() })[0];
+      if (dec.t !== 'decisions') throw new Error('bad');
+      const r = new Float32Array(N);
+      const v = new Float32Array(N);
+      for (let k = 0; k < N; k++) {
+        const p = decodePolicy(dec.y.subarray(k * CX_OUT, (k + 1) * CX_OUT));
+        let s = 0;
+        dims().forEach((key, j) => {
+          s += (p.persona[key] - targets[k][j]) ** 2;
+        });
+        r[k] = -s + (rng() - 0.5) * 0.02;
+      }
+      hk.handle({ t: 'reward', ids, r, v });
+      hk.handle({ t: 'advance', ids, year: gen * 10 });
+    }
+    const snapK = hk.snapshot();
+    let rmseK = 0;
+    {
+      const ids = Int32Array.from(seeds.map((s) => s.id));
+      const dec = hk.handle({ t: 'infer', ids, x: xk.slice() })[0];
+      if (dec.t !== 'decisions') throw new Error('bad');
+      for (let k = 0; k < N; k++) {
+        const p = decodePolicy(dec.y.subarray(k * CX_OUT, (k + 1) * CX_OUT));
+        dims().forEach((key, j) => {
+          rmseK += (p.persona[key] - targets[k][j]) ** 2 / N;
+        });
+      }
+      rmseK = Math.sqrt(rmseK / 6);
+    }
+    check('⑳ Rust 路径演化：300 代后目标误差显著下降', rmseK < avg0 * 0.6, `RMSE ${avg0.toFixed(3)} → ${rmseK.toFixed(3)}，收编 ${snapK.civs.reduce((a, c) => a + c.adopted, 0)} 代`);
+    // 速度：Rust 批量前向不得慢于 JS 路径
+    const big = Array.from({ length: 100 }, (_, i) => ({ id: i, seed: seedOf('perf-rust', i), instinct: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], born: 0, race: i }));
+    const idsBig = Int32Array.from(big.map((b) => b.id));
+    const xb = new Float32Array(100 * CX_IN);
+    for (let i = 0; i < xb.length; i++) xb[i] = rng() * 2 - 1;
+    const hr = new CortexHost(null);
+    hr.setKernel(kernel);
+    await hr.init('perf-rust', big);
+    for (let i = 0; i < 50; i++) hr.handle({ t: 'infer', ids: idsBig, x: xb.slice() });
+    const tr = performance.now();
+    for (let i = 0; i < 1000; i++) hr.handle({ t: 'infer', ids: idsBig, x: xb.slice() });
+    const usR = ((performance.now() - tr) * 1000) / 100000;
+    const hj = new CortexHost(null);
+    await hj.init('perf-js', big);
+    for (let i = 0; i < 50; i++) hj.handle({ t: 'infer', ids: idsBig, x: xb.slice() });
+    const tj = performance.now();
+    for (let i = 0; i < 1000; i++) hj.handle({ t: 'infer', ids: idsBig, x: xb.slice() });
+    const usJ = ((performance.now() - tj) * 1000) / 100000;
+    check('㉑ 速度：Rust 内核批量推理不慢于 JS 路径', usR <= usJ * 1.05, `Rust ${usR.toFixed(2)} µs/决策 对 JS ${usJ.toFixed(2)}`);
+  }
 }
 
 console.log(`\n文明皮层核心测试：${pass} 通过，${fail} 失败`);

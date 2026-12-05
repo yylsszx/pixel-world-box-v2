@@ -13,9 +13,13 @@
 //   ⑥ 周期事务：每 5 心跳刷快照（面板/神谕共用）；每 30 心跳 + 页面隐藏时落盘 IndexedDB
 import type { GameEngine } from '../engine';
 import { CortexHost, seedOf, type CxCivSeed, type CxMsgIn, type CxMsgOut, type CxSnapshot } from './cortex-core';
+import { CX_KERNEL_FILE, loadCxKernel } from './cx-kernel';
 import { openCxDb, idbPersist } from './idb-persist';
 import { collectMetrics, featuresOf, rewardOf, type CxMetrics } from './features';
-import { CX_IN, CX_OUT, decodePolicy } from './nn';
+import { CX_DIRECTIVES, CX_IN, CX_OUT, cxWriteContext, decodePolicy } from './nn';
+
+/** Rust 内核地址（静态导出 basePath 与游戏引擎 wasm 同目录） */
+const CX_KERNEL_URL = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ''}/${CX_KERNEL_FILE}`;
 
 /** 一个世代 = 10 游戏年（1x 速度 ≈ 27s；10x ≈ 2.7s） */
 export const CX_GEN_YEARS = 10;
@@ -51,6 +55,8 @@ class CortexClient {
   private lastValues = new Map<number, number>();
   private lastAdvanceYear = new Map<number, number>();
   private lastDirectiveYear = new Map<number, number>();
+  /** 决策记忆（v3 网络的时间输入）：文明 → 上次人格 / 上次谕令 */
+  private lastPol = new Map<number, { persona: number[]; directive: number }>();
   private snap: CxSnapshot | null = null;
   private listeners = new Set<() => void>();
   private fullRefresh = false;
@@ -114,11 +120,12 @@ class CortexClient {
     this.lastValues.clear();
     this.lastAdvanceYear.clear();
     this.lastDirectiveYear.clear();
+    this.lastPol.clear();
     this.snap = null;
     if (typeof window !== 'undefined' && !this.worker && !this.host) this.spawn();
     if (!this.worker && !this.host) return; // SSR / spawn 失败：静默待下轮
     if (this.worker) {
-      this.send({ t: 'init', worldKey, civs: seeds }); // ready 回执在 onmessage 里翻转
+      this.send({ t: 'init', worldKey, civs: seeds, wasmUrl: CX_KERNEL_URL }); // ready 回执在 onmessage 里翻转
     } else if (this.host) {
       const outs = await this.host.init(worldKey, seeds);
       if (token !== this.initToken) return; // 期间又换世界：丢弃本次结果
@@ -160,6 +167,7 @@ class CortexClient {
     this.mode = 'inline';
     const db = await openCxDb();
     this.host = new CortexHost(db ? idbPersist(db) : null);
+    this.host.setKernel(await loadCxKernel(CX_KERNEL_URL));
     if (this.worldKey) await this.reinit(this.worldKey, []);
   }
 
@@ -200,6 +208,12 @@ class CortexClient {
         vs.push(this.lastValues.get(m.id) ?? 0);
       }
       if (ids.length > 0) {
+        // 世界相对化（v3）：减去其余文明平均成绩的一半——丰年普涨 / 灾年普跌是环境所致，
+        // 不是网络的功劳；只留「比同期邻居经营得更好」的那部分作为演化信号
+        if (ids.length > 1) {
+          const total = rs.reduce((a, b) => a + b, 0);
+          for (let i = 0; i < rs.length; i++) rs[i] -= 0.5 * ((total - rs[i]) / (rs.length - 1));
+        }
         this.send({ t: 'reward', ids: Int32Array.from(ids), r: Float32Array.from(rs), v: Float32Array.from(vs) });
       }
     }
@@ -230,6 +244,8 @@ class CortexClient {
       const hot = m.atWarCount > 0 || due || m.occLose > 0;
       if (hot || this.fullRefresh || (this.hb + m.id) % 3 === 0) {
         featuresOf(m, ctx, prevMap.get(m.id), feats, n * CX_IN);
+        const lp = this.lastPol.get(m.id);
+        cxWriteContext(feats, n * CX_IN, lp?.persona, lp?.directive);
         active.push(m.id);
         n++;
       }
@@ -271,6 +287,7 @@ class CortexClient {
           const id = m.ids[k];
           const pol = decodePolicy(m.y.subarray(k * CX_OUT, k * CX_OUT + CX_OUT));
           this.lastValues.set(id, pol.value);
+          this.lastPol.set(id, { persona: [pol.persona.war, pol.persona.build, pol.persona.farm, pol.persona.trade, pol.persona.sea, pol.persona.faith], directive: pol.directive === 'none' ? 0 : CX_DIRECTIVES.indexOf(pol.directive) });
           this.applyPersona(eng, id, pol);
           this.applyDirective(eng, id, pol);
         }

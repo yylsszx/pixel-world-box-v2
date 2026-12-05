@@ -1,0 +1,14 @@
+[package]
+name = "wbcortex"
+version = "3.0.0"
+edition = "2021"
+description = "像素世界盒子 文明皮层决策网络内核（批量前向 + 逐参数自适应变异）"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+codegen-units = 1

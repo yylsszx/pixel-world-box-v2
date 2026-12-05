@@ -9,6 +9,8 @@
     "lint": "eslint .",
     "train:neuro": "bun scripts/train-neuro.ts",
     "test:unit": "tsx scripts/cortex-test.ts",
+    "test:guard": "tsx scripts/oracle-guard-test.ts",
+    "build:cortex-wasm": "bash scripts/build-cortex-wasm.sh",
     "test:parity": "node scripts/parity-run.mjs",
     "test:perf": "node scripts/v099-perf-profile.mjs 1200 600 1",
     "test:e2e": "node scripts/worker-smoke.mjs",

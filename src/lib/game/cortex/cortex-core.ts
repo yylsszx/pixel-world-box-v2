@@ -16,15 +16,19 @@ import {
   CX_O_W3,
   CX_OUT,
   CX_PARAMS,
+  CX_SV_TAU,
+  cxAdaptSigma,
   cxForward,
   cxInit,
   cxMutate,
+  cxSigmaInit,
   cxValid,
   makeScratch,
   mulberry32,
   type CxScratch,
   type Rng,
 } from './nn';
+import type { CxKernel } from './cx-kernel';
 
 // ---------------- 演化超参（「终版数值，禁止随手调整」——同项目惯例） ----------------
 /** σ 初始值（权重尺度） */
@@ -68,7 +72,7 @@ export interface CxCivSeed {
   race: number;
 }
 export type CxMsgIn =
-  | { t: 'init'; worldKey: string; civs: CxCivSeed[] }
+  | { t: 'init'; worldKey: string; civs: CxCivSeed[]; wasmUrl?: string }
   | { t: 'ensure'; civs: CxCivSeed[] }
   | { t: 'drop'; ids: number[] }
   | { t: 'infer'; ids: Int32Array; x: Float32Array }
@@ -135,6 +139,8 @@ export interface CxRecord {
   born: number;
   hist: number[];
   savedAt: number;
+  /** v3 逐参数步长向量（缺失 = 旧存档 → 重置为初值） */
+  sv?: Float32Array;
 }
 export interface CxPersist {
   /** 读出该 worldKey 的全部记录（可按前缀扫描后过滤） */
@@ -149,6 +155,10 @@ interface CxInst {
   parent: Float32Array;
   candidate: Float32Array;
   scratch: CxScratch;
+  /** 逐参数步长向量（v3；全局 sigma 是它的倍率） */
+  sigmaVec: Float32Array;
+  /** 上次变异各坐标的标准噪声（收编后自适应的依据） */
+  lastNoise: Float32Array;
   sigma: number;
   gen: number;
   /** 父代基线适应度（锚点；比较基准） */
@@ -208,10 +218,17 @@ export class CortexHost {
   private rng: Rng = mulberry32(0xc0ffee);
   private lastPersist: Promise<unknown> = Promise.resolve();
   private scratch: CxScratch = makeScratch();
+  /** Rust/WASM 内核（null = JS 回退路径） */
+  kernel: CxKernel | null = null;
   /** 全局推理序号（休眠判定基准） */
   private seq = 0;
 
   constructor(private persist: CxPersist | null) {}
+
+  /** 接入 Rust/WASM 内核（装载成功后调用；传 null = 退回 JS 路径） */
+  setKernel(k: CxKernel | null): void {
+    this.kernel = k;
+  }
 
   /** init：装载数据库记录（同世界续演化）+ 新文明本能初始化 */
   async init(worldKey: string, civs: CxCivSeed[]): Promise<CxMsgOut[]> {
@@ -255,6 +272,8 @@ export class CortexHost {
       parent,
       candidate: parent.slice(),
       scratch: makeScratch(),
+      sigmaVec: cxSigmaInit(),
+      lastNoise: new Float32Array(CX_PARAMS),
       sigma: CX_SIGMA0,
       gen: 0,
       fitEMA: 0,
@@ -297,6 +316,7 @@ export class CortexHost {
     inst.diffusions = r.diffusions;
     inst.born = r.born;
     inst.hist = Array.isArray(r.hist) ? r.hist.slice(-CX_HIST_LEN) : [];
+    if (r.sv && r.sv.length === CX_PARAMS && cxValid(r.sv)) inst.sigmaVec = r.sv.slice();
     return inst;
   }
 
@@ -347,27 +367,52 @@ export class CortexHost {
     this.seq++;
     const seq = this.seq;
     const t0 = nowNs();
-    for (let k = 0; k < n; k++) {
-      const inst = this.insts.get(ids[k]);
-      if (!inst) continue; // 未注册：留零（client ensure 后即有）
-      const out = cxForward(elite ? inst.parent : inst.candidate, x.subarray(k * CX_IN, k * CX_IN + CX_IN), inst.scratch);
-      y.set(out, k * CX_OUT);
-      if (elite) {
-        // 精英透视不改写执政账本（lastValue/lastPersona 保留候选的真实状态）
-        continue;
+    if (this.kernel) {
+      // Rust/WASM 批量前向：整批一次过线（每文明权重写入内核缓冲区）
+      const slots: number[] = [];
+      const weights: Float32Array[] = [];
+      for (let k = 0; k < n; k++) {
+        const inst = this.insts.get(ids[k]);
+        if (!inst) continue; // 未注册：留零（client ensure 后即有）
+        slots.push(k);
+        weights.push(elite ? inst.parent : inst.candidate);
       }
-      inst.lastValue = Math.tanh(out[14]);
-      for (let j = 0; j < 6; j++) inst.lastPersona[j] = out[j];
-      inst.lastDirective = argmaxDir(out);
-      inst.lastDirP = softmaxPDir(out, inst.lastDirective);
-      inst.dormant = false;
-      inst.lastSeenSeq = seq;
+      if (slots.length > 0) {
+        const xs = new Float32Array(slots.length * CX_IN);
+        for (let j = 0; j < slots.length; j++) xs.set(x.subarray(slots[j] * CX_IN, slots[j] * CX_IN + CX_IN), j * CX_IN);
+        const yr = this.kernel.forward(weights, xs);
+        for (let j = 0; j < slots.length; j++) {
+          const out = yr.subarray(j * CX_OUT, (j + 1) * CX_OUT);
+          y.set(out, slots[j] * CX_OUT);
+          // 精英透视不改写执政账本（lastValue/lastPersona 保留候选的真实状态）
+          if (!elite) this.noteInfer(this.insts.get(ids[slots[j]])!, out, seq);
+        }
+      }
+    } else {
+      for (let k = 0; k < n; k++) {
+        const inst = this.insts.get(ids[k]);
+        if (!inst) continue; // 未注册：留零（client ensure 后即有）
+        const out = cxForward(elite ? inst.parent : inst.candidate, x.subarray(k * CX_IN, k * CX_IN + CX_IN), inst.scratch);
+        y.set(out, k * CX_OUT);
+        if (elite) continue; // 精英透视不改写执政账本
+        this.noteInfer(inst, out, seq);
+      }
     }
     // 两个心跳未被推理 → 休眠（client 活跃集调度所数；面板可见）
     for (const inst of this.insts.values()) inst.dormant = seq - inst.lastSeenSeq > 2;
     this.inferNs += nowNs() - t0;
     this.inferN += n;
     return { t: 'decisions', ids, y };
+  }
+
+  /** 候选路径的执政账本更新（自我评估 / 人格 / 谕令 / 休眠计时） */
+  private noteInfer(inst: CxInst, out: ArrayLike<number>, seq: number): void {
+    inst.lastValue = Math.tanh(out[14]);
+    for (let j = 0; j < 6; j++) inst.lastPersona[j] = out[j];
+    inst.lastDirective = argmaxDir(out);
+    inst.lastDirP = softmaxPDir(out, inst.lastDirective);
+    inst.dormant = false;
+    inst.lastSeenSeq = seq;
   }
 
   /** 奖励入账（r = 本窗适应度；v = 本窗开始时网络的自我评估） */
@@ -392,11 +437,14 @@ export class CortexHost {
       inst.hist.push(Math.round(fit * 1000) / 1000);
       if (inst.hist.length > CX_HIST_LEN) inst.hist.shift();
       let note: 'adopt' | 'reject' | 'pulse' | 'revolt' | 'diffuse' = 'reject';
-      // 噪声裕量门：须超出父代锚点 0.15×噪声带宽才算真改进（防「打赢近期平均即收编」的漂移病态）
+      // 噪声裕量门：须超出父代锚点 CX_MARGIN_K×噪声带宽才算真改进（防「打赢近期平均即收编」的漂移病态）
       const margin = CX_MARGIN_K * inst.spread + 0.01;
       const better = fit > inst.fitEMA + margin;
       if (better && cxValid(inst.candidate)) {
         inst.parent = inst.candidate;
+        // v3 逐参数步长自适应：本次奏效的变异里，大步坐标放大、小步坐标收缩
+        if (this.kernel) this.kernel.adapt(inst.sigmaVec, inst.lastNoise);
+        else cxAdaptSigma(inst.sigmaVec, inst.lastNoise, CX_SV_TAU);
         inst.adopted++;
         inst.stagnation = 0;
         inst.succWindow++;
@@ -436,6 +484,16 @@ export class CortexHost {
         inst.sigma = clamp(inst.sigma * 1.6, CX_SIGMA_MIN, CX_SIGMA_MAX);
         note = 'pulse';
       }
+      /** 生成下一代候选：全局 σ/σ0 × 用户倍率作逐参数步长的倍率；Rust 内核优先 */
+      const nextCandidate = (src: Float32Array): Float32Array => {
+        const scale = clamp((inst.sigma / CX_SIGMA0) * this.sigmaScale, 0.02, 6);
+        if (this.kernel) {
+          const r = this.kernel.mutate(src, inst.sigmaVec, scale, inst.rng);
+          inst.lastNoise.set(r.noise);
+          return r.w;
+        }
+        return cxMutate(src, inst.sigmaVec, scale, inst.rng, inst.lastNoise);
+      };
       // 文明革新：长期僵死 → 人格重置回种族本能，隐层认知保留（世代账本保留）
       if (inst.stagnation >= CX_STAG_REVOLT) {
         const seed = (Math.floor(this.rng() * 0xffffffff) ^ inst.id) >>> 0;
@@ -447,6 +505,7 @@ export class CortexHost {
         born.revolutions = inst.revolutions + 1;
         born.sigma = clamp(inst.sigma, 0.06, 0.15);
         born.hist = inst.hist;
+        born.sigmaVec = inst.sigmaVec; // 步长地形是学来的：人格重置不丢
         this.insts.set(inst.id, born);
         events.push({ id: inst.id, adopted: false, fit, sigma: born.sigma, gen: born.gen, note: 'revolt' });
         continue;
@@ -455,14 +514,13 @@ export class CortexHost {
       if (this.diffusion && ranked.length >= 6 && inst.fitEMA < ranked[Math.floor(ranked.length * 0.6)].fitEMA && this.rng() < CX_DIFFUSE_P) {
         const donor = ranked[Math.floor(this.rng() * Math.max(1, Math.floor(ranked.length * 0.3)))];
         if (donor && donor.id !== inst.id) {
-          const s = clamp(inst.sigma * CX_DIFFUSE_SIGMA_MUL, CX_SIGMA_MIN, CX_SIGMA_MAX);
-          inst.parent = cxMutate(donor.parent, s, inst.rng);
+          inst.parent = nextCandidate(donor.parent);
           inst.diffusions++;
           inst.sigma = clamp(inst.sigma, CX_SIGMA_MIN, CX_SIGMA_MAX);
           note = 'diffuse';
         }
       }
-      inst.candidate = cxMutate(inst.parent, clamp(inst.sigma * this.sigmaScale, 0.002, 0.6), inst.rng);
+      inst.candidate = nextCandidate(inst.parent);
       inst.candReward = 0;
       inst.candWindows = 0;
       events.push({ id: inst.id, adopted: note === 'adopt', fit, sigma: inst.sigma, gen: inst.gen, note });
@@ -529,6 +587,7 @@ export class CortexHost {
         diffusions: i.diffusions,
         born: i.born,
         hist: i.hist,
+        sv: i.sigmaVec,
         savedAt: Date.now(),
       });
     }

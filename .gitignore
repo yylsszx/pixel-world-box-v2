@@ -73,3 +73,6 @@ oracle-server/dsh-runtime/
 
 # dotnet 持久工具链（沙箱重置免重装；M-U28 起 .dotnet 挂项目内）
 /.dotnet/
+
+# 皮层 Rust 内核构建产物
+rust-cortex/target/

@@ -1,0 +1,4 @@
+# 让 wasm 产物跨平台逐字节一致（可复现构建门的前提）：
+# panic 位置串在 Windows 上是 src\lib.rs、Linux 上是 src/lib.rs——统一重映射为正斜杠。
+[build]
+rustflags = ["--remap-path-prefix=src\\=src/"]

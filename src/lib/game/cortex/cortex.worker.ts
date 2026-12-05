@@ -9,6 +9,7 @@
 //     在 µs 级推理下互不干扰且调度开销为零，是「相对独立」的更优工程解。
 //   · 协议约定：client 必须等 init 的 ready 回执后再发心跳消息（装载完成才推理）
 import { CortexHost, type CxMsgIn, type CxMsgOut } from './cortex-core';
+import { loadCxKernel } from './cx-kernel';
 import { openCxDb, idbPersist } from './idb-persist';
 
 let host: CortexHost | null = null;
@@ -32,6 +33,8 @@ function post(m: CxMsgOut): void {
 
 async function dispatch(msg: CxMsgIn): Promise<void> {
   const h = await ensureHost();
+  // Rust/WASM 内核：init 时按 client 给的 URL 装载（失败 → 宿主自动走 JS 回退）
+  if (msg.t === 'init' && msg.wasmUrl) h.setKernel(await loadCxKernel(msg.wasmUrl));
   const out = msg.t === 'init' ? await h.init(msg.worldKey, msg.civs) : h.handle(msg);
   const list = out instanceof Promise ? await out : out;
   for (const m of list) post(m);
