@@ -30,6 +30,8 @@
 
 **性能账（诚实记录）**：皮层推理/决策成本约 ×5-7（42K 参数 + 深反传 + 回放 K=3）：Rust 内核实测 ~988µs/决策（100 文明批），心跳预算视角 150ms/2s ≈ 7.5% 占空比（百文明极端世界；常态 <30 文明 <2.5%）；单位三头热路径 µs 级（acc 3.9µs @Node）——parity 与 rl-smoke 实测全绿。cortex-test ⑥ 预算 300→1500µs/决策（v5 规模配额）。
 
+**推送通道实录**：本沙箱对 github.com:443 间歇阻断（api.github.com 正常）——git push 三次超时后走 **Git Data API 通道**推送（blobs → tree → commit → update ref，新增 scripts/push-via-api.mjs）：远端 main = a38435e4（内容树与本地 aadf954 完全一致；API 通道提交的元数据不同导致 sha 异形）。下次会话 github.com 可达时 `git fetch && git reset --hard origin/main` 对齐即可（内容零差异）。
+
 **遗留池（下期）**：① rust-trainer 训练产物暂存文件（src_weights_*.ts / src_foundation.ts）由 install 脚本搬运——后续可改 --out 直写；② 好奇心内在奖励形（2·me−4·me²）的系数为手调经验值，可由元参数一并演化；③ 文明健身房动力学为引擎子系统的抽象近似（教练环境）——皮层终身学习在真实引擎面上继续超越（在线 AC/回放/演化三腿已在位）；④ NeuroPanel 推理基准 benchUs 为 Node 实测口径。
 
 ## 2026-12-06 #115（线上崩溃回归根治·v1.13.2）：bindArena 漏键崩溃循环 + 弹窗轰炸 + 性能幻象全面排查，升位 v1.13.2
