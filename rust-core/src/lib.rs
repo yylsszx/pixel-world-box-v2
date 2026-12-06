@@ -213,7 +213,7 @@ pub const OFF_ITMN: u32 = 90;
 pub const OFF_ITMK: u32 = 91;
 pub const OFF_ITMXY: u32 = 92; // f64 × 2
 // 神经
-pub const OFF_NEUW: u32 = 93; // f64 × 2048（ACC@0 STANCE@256 FBC@576 FRL@768）
+pub const OFF_NEUW: u32 = 93; // f64 × 6144（NeuroCore-2 双隐层：ACC@0 STANCE@1408 FBC@2816 FRL@4096）
 pub const OFF_NCTL: u32 = 94; // bit0 enabled; bits1-2 flightMode(0=bc 1=rl)
 // 标量
 pub const OFF_RNGS: u32 = 95;
@@ -823,7 +823,9 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    15 // v1.13.0【机制内核化 + 战术演化核】：emerge.rs 三通道（wb_senescence_tick / wb_range_tick /
+    16 // v1.14.0【神经智能体超级升级】：NeuroCore-2 双隐层——NEUW 段 2048→6144 f64
+    //        （ACC@0 STANCE@1408 FBC@2816 FRL@4096；units.rs fwd2 双隐层前向与 neuro.ts fwd2 位等）。
+    // v1.13.0【机制内核化 + 战术演化核】：emerge.rs 三通道（wb_senescence_tick / wb_range_tick /
     //        wb_band_scan）+ TACW 战术权重段（flight/stance 头输入调制）+ USCAR/UEXIL 真相列。
     //        段尾追加 195-204（旧段偏移不变）；TS 侧 wb_version 校验与 pack 辅助同步成对更新。
     // v1.10.0【跨路径根因十三】：wb_pack_end 网格改读 BKLX/BKLY tick 顶快照（NaN=新生行不入网格）；
@@ -1179,7 +1181,7 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     place!(OFF_ITMXY, MAX_ITEMS * 2 * 8);
     // 神经
     align8!();
-    place!(OFF_NEUW, 2048 * 8);
+    place!(OFF_NEUW, 6144 * 8);
     align8!();
     place!(OFF_NCTL, 1);
     // 标量

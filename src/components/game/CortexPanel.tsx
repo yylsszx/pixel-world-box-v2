@@ -120,6 +120,10 @@ function CivRow({ c, maxAbsFit }: { c: CxCivSnap; maxAbsFit: number }) {
           <div className="flex items-center justify-between font-mono text-[8px] text-zinc-600" title="在线步 = 每心跳完成一次转移的 actor-critic 更新；回放步 = 从环形账本抽样的离线重学（v' 以现权重重估 + off-policy 比率校正）">
             <span>AC 在线 {c.acN} 步 · 回放 {c.acR} 步</span>
             <span>|δ| {c.acDelta.toFixed(3)} · 缓冲 {c.replayFill}/48</span>
+            <span>
+              RSI 好奇 {c.curiSum >= 0 ? '+' : ''}{c.curiSum.toFixed(3)} × {c.curiN} · 洞察 {c.insightStrength.toFixed(2)}
+              {typeof c.meta === 'object' && c.meta.length === 5 ? ` · 元参[${c.meta.map((v) => v.toFixed(3)).join(' ')}]` : ''}
+            </span>
           </div>
           <FitSpark hist={c.hist} />
         </div>

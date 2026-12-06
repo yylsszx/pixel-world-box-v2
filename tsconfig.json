@@ -39,6 +39,7 @@
     ".next-prodtest/dev/types/**/*.ts"
   ],
   "exclude": [
+    "rust-trainer",
     "node_modules",
     "examples",
     "third_party",

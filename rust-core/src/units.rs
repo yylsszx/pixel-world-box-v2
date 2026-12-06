@@ -454,29 +454,43 @@ fn wild_alive() -> i32 {
     n
 }
 
-// ---------------- 神经推理（三头 + 教师） ----------------
-// NEUW 布局：ACC@0(10×16+16 + 16×1+1=193) STANCE@256(12×16+16+16×4+4=260) FBC@576(9×16+16+16×2+2=178) FRL@768
+// ---------------- 神经推理（三头 + 教师）—— NeuroCore-2 双隐层 ----------------
+// NEUW 布局（v1.14.0 超级升级：双隐层 32/24，10.3× 参数）：
+//   ACC@0    10×32+32 + 32×24+24 + 24×1+1   = 1169
+//   STANCE@1408  12×32+32 + 32×24+24 + 24×4+4 = 1308
+//   FBC@2816   9×32+32 + 32×24+24 + 24×2+2  = 1162
+//   FRL@4096   同 FBC = 1162；段总长 6144 f64
 const NW_ACC: usize = 0;
-const NW_STANCE: usize = 256;
-const NW_FBC: usize = 576;
-const NW_FRL: usize = 768;
+const NW_STANCE: usize = 1408;
+const NW_FBC: usize = 2816;
+const NW_FRL: usize = 4096;
 
-fn fwd_tanh_acc(w: usize, n_in: usize, n_h: usize, n_out: usize, f: &[f64]) -> Vec<f64> {
-    // 与 neuro.ts fwd 位精确：hid/out 均为 Float32Array（存储即 f32 舍入！）
-    let mut hid = vec![0f64; n_h];
+/// 双隐层前向（与 neuro.ts fwd2 位精确：hid1/hid2/out 均为 Float32Array——存储即 f32 舍入！）
+/// 布局：w1[n_in×h1] b1[h1] w2[h1×h2] b2[h2] w3[h2×n_out] b3[n_out]
+fn fwd2(w: usize, n_in: usize, n_h1: usize, n_h2: usize, n_out: usize, f: &[f64]) -> Vec<f64> {
+    let mut h1 = vec![0f64; n_h1];
+    let mut h2 = vec![0f64; n_h2];
     let mut out = vec![0f64; n_out];
-    for t in 0..n_h {
-        let mut s = f64_at(OFF_NEUW, w + n_in * n_h + t); // b1[t]
+    for t in 0..n_h1 {
+        let mut s = f64_at(OFF_NEUW, w + n_in * n_h1 + t); // b1[t]
         for i in 0..n_in {
-            s += f[i] * f64_at(OFF_NEUW, w + i * n_h + t);
+            s += f[i] * f64_at(OFF_NEUW, w + i * n_h1 + t);
         }
-        hid[t] = fd_tanh(s) as f32 as f64; // f32 舍入（Float32Array 语义）
+        h1[t] = fd_tanh(s) as f32 as f64; // f32 舍入（Float32Array 语义）
     }
-    let w2base = w + n_in * n_h + n_h; // w2 起点
+    let w2base = w + n_in * n_h1 + n_h1; // w2 起点
+    for t in 0..n_h2 {
+        let mut s = f64_at(OFF_NEUW, w2base + n_h1 * n_h2 + t); // b2[t]
+        for i in 0..n_h1 {
+            s += h1[i] * f64_at(OFF_NEUW, w2base + i * n_h2 + t);
+        }
+        h2[t] = fd_tanh(s) as f32 as f64; // f32 舍入
+    }
+    let w3base = w2base + n_h1 * n_h2 + n_h2; // w3 起点
     for j in 0..n_out {
-        let mut s = f64_at(OFF_NEUW, w2base + n_h * n_out + j); // b2[j]
-        for t in 0..n_h {
-            s += hid[t] * f64_at(OFF_NEUW, w2base + t * n_out + j);
+        let mut s = f64_at(OFF_NEUW, w3base + n_h2 * n_out + j); // b3[j]
+        for t in 0..n_h2 {
+            s += h2[t] * f64_at(OFF_NEUW, w3base + t * n_out + j);
         }
         out[j] = s as f32 as f64; // f32 舍入
     }
@@ -510,7 +524,7 @@ fn neuro_acc(f: &[f64; 10]) -> f64 {
     if u8_at(OFF_NCTL, 0) & 1 == 0 {
         return teacher_acc(f);
     }
-    let out = fwd_tanh_acc(NW_ACC, 10, 16, 1, f);
+    let out = fwd2(NW_ACC, 10, 32, 24, 1, f);
     1.0 / (1.0 + fd_exp(-out[0]))
 }
 fn neuro_stance(f: &[f64; 12]) -> usize {
@@ -519,7 +533,7 @@ fn neuro_stance(f: &[f64; 12]) -> usize {
     if u8_at(OFF_NCTL, 0) & 1 == 0 {
         return teacher_stance(f);
     }
-    let out = fwd_tanh_acc(NW_STANCE, 12, 10, 4, f);
+    let out = fwd2(NW_STANCE, 12, 32, 24, 4, f);
     let mut best = 0usize;
     for j in 1..out.len() {
         if out[j] > out[best] {
@@ -537,7 +551,7 @@ fn neuro_flight(f: &[f64; 9]) -> (usize, f64, f64) {
     }
     let mode = (u8_at(OFF_NCTL, 0) >> 1) & 3;
     let w = if mode == 1 { NW_FRL } else { NW_FBC };
-    let out = fwd_tanh_acc(w, 9, 8, 2, f);
+    let out = fwd2(w, 9, 32, 24, 2, f);
     let m = js_max(out[0], out[1]);
     let e0 = fd_exp(out[0] - m);
     let e1 = fd_exp(out[1] - m);

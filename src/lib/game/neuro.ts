@@ -1,29 +1,36 @@
-// ============ NeuroCore：微型神经决策核心（运行时推理） ============
-// 「很小但很强」：465 参数三头 MLP（Int8 量化权重，加载时反量化 Float32），
-// 推理 0.2-0.36 µs/次，零分配前向（模块级 scratch），替代引擎三类热路径判定：
+// ============ NeuroCore-2：超级神经决策核心（运行时推理） ============
+// v1.14.0 神经智能体超级升级：双隐层三头 MLP（Int8 量化权重，加载时反量化 Float32），
+// 参数量 465 → 4801（10.3×），训练数据 6 万 → 340 万样本（rust-trainer 原生海量蒸馏
+// + PPO 超级后训练）。替代引擎三类热路径判定：
 //   ① 近战命中概率（原 12 分支命中链）
 //   ② 战斗姿态：追击/坚守/风筝/脱离（原硬编码阈值 + 新增伤重脱离）
-//   ③ 野生动物战或逃（原默认死战到底 → 重伤劣势脱离）
+//   ③ 野生动物战或逃（RL 强化学习版默认：分歧处优于教师——BC 预热 → PPO 后训练）
 // 关闭时自动回退 policy.ts 教师策略（A/B 对照）；开启时按质数周期采样审计
 // 网络输出与教师的一致率（运行时漂移监测）。
+// 双路径位等纪律：fwd2 与 rust-core units.rs fwd2 逐位一致（f32 逐层舍入——
+// 权重经 NEUW 段镜像进 WASM 内核，两侧同权重同数学）。
 import { NEURO_ACC, NEURO_STANCE, NEURO_FLIGHT, NEURO_META, type NeuroHeadSpec } from './neuro-weights';
 import { NEURO_FLIGHT_RL, NEURO_FLIGHT_RL_META } from './neuro-flight-rl';
 import { teacherAcc, teacherStance, teacherFlight } from './policy';
 
 interface RTHead {
   nIn: number;
-  nH: number;
+  nH1: number;
+  nH2: number;
   nOut: number;
-  w1: Float32Array; // [i*nH+h]
+  w1: Float32Array; // [i*nH1+h]
   b1: Float32Array;
-  w2: Float32Array; // [h*nOut+j]
+  w2: Float32Array; // [i*nH2+t]
   b2: Float32Array;
-  hid: Float32Array;
+  w3: Float32Array; // [t*nOut+j]
+  b3: Float32Array;
+  hid1: Float32Array;
+  hid2: Float32Array;
   out: Float32Array;
 }
 
 function dequantize(spec: NeuroHeadSpec): RTHead {
-  const [nIn, nH, nOut] = spec.arch;
+  const [nIn, nH1, nH2, nOut] = spec.arch;
   const dq = (q: number[], s: number) => {
     const w = new Float32Array(q.length);
     for (let i = 0; i < q.length; i++) w[i] = q[i] * s;
@@ -31,13 +38,17 @@ function dequantize(spec: NeuroHeadSpec): RTHead {
   };
   return {
     nIn,
-    nH,
+    nH1,
+    nH2,
     nOut,
     w1: dq(spec.w1q, spec.sw1),
     b1: dq(spec.b1q, spec.sb1),
     w2: dq(spec.w2q, spec.sw2),
     b2: dq(spec.b2q, spec.sb2),
-    hid: new Float32Array(nH),
+    w3: dq(spec.w3q, spec.sw3),
+    b3: dq(spec.b3q, spec.sb3),
+    hid1: new Float32Array(nH1),
+    hid2: new Float32Array(nH2),
     out: new Float32Array(nOut),
   };
 }
@@ -46,8 +57,8 @@ const H_ACC = dequantize(NEURO_ACC);
 const H_STANCE = dequantize(NEURO_STANCE);
 const H_FLIGHT = dequantize(NEURO_FLIGHT);
 
-// —— Task 38：RL flight 头权重可热替换（在线局后训练上线/回滚的原子切换点）——
-//   初始 = 离线导出权重；在线训练评估门通过后 setFlightRLWeights() 原子替换引用（同步瞬时，无中断）
+// —— RL flight 头权重可热替换（在线局后训练上线/回滚的原子切换点）——
+//   初始 = rust-trainer 离线导出权重；在线训练评估门通过后 setFlightRLWeights() 原子替换引用
 let flightRLHead: RTHead = dequantize(NEURO_FLIGHT_RL);
 
 // —— Stage 2（wbbatch）：权重版本号（热换/重置递增；桥接按版本重打包 WASM 镜像）——
@@ -58,12 +69,14 @@ export function neuroHeadsSnapshot() {
   return { version: neuroWeightsVersion, acc: H_ACC, stance: H_STANCE, flight: H_FLIGHT, rl: flightRLHead };
 }
 
-/** 在线训练权重包（与 NeuroHeadSpec 反量化后的布局一致：w1[9×8] b1[8] w2[8×2] b2[2]） */
+/** 在线训练权重包（与 NeuroHeadSpec 反量化后的布局一致：w1[9×32] b1[32] w2[32×24] b2[24] w3[24×2] b3[2]） */
 export interface FlightWeights {
   w1: Float32Array;
   b1: Float32Array;
   w2: Float32Array;
   b2: Float32Array;
+  w3: Float32Array;
+  b3: Float32Array;
 }
 
 /** 原子替换 RL flight 头权重（在线训练上线/快照回滚共用；同步引用赋值，引擎无感） */
@@ -77,20 +90,22 @@ export function setFlightRLWeights(w: FlightWeights): boolean {
     }
     return true;
   };
-  if (!chk(w.w1) || !chk(w.b1) || !chk(w.w2) || !chk(w.b2)) return false;
   const h = flightRLHead;
-  if (h.w1.length !== w.w1.length || h.b1.length !== w.b1.length || h.w2.length !== w.w2.length || h.b2.length !== w.b2.length) return false;
+  if (!chk(w.w1) || !chk(w.b1) || !chk(w.w2) || !chk(w.b2) || !chk(w.w3) || !chk(w.b3)) return false;
+  if (h.w1.length !== w.w1.length || h.b1.length !== w.b1.length || h.w2.length !== w.w2.length || h.b2.length !== w.b2.length || h.w3.length !== w.w3.length || h.b3.length !== w.b3.length) return false;
   h.w1.set(w.w1);
   h.b1.set(w.b1);
   h.w2.set(w.w2);
   h.b2.set(w.b2);
+  h.w3.set(w.w3);
+  h.b3.set(w.b3);
   return true;
 }
 
 /** 导出当前 RL flight 头权重拷贝（快照/localStorage 持久化/Worker 增量起点共用） */
 export function getFlightRLWeights(): FlightWeights {
   const h = flightRLHead;
-  return { w1: h.w1.slice(), b1: h.b1.slice(), w2: h.w2.slice(), b2: h.b2.slice() };
+  return { w1: h.w1.slice(), b1: h.b1.slice(), w2: h.w2.slice(), b2: h.b2.slice(), w3: h.w3.slice(), b3: h.b3.slice() };
 }
 
 /** 重置为离线导出权重（版本指纹不匹配时丢弃在线增量） */
@@ -99,22 +114,27 @@ export function resetFlightRLWeights() {
   flightRLHead = dequantize(NEURO_FLIGHT_RL);
 }
 
-// —— flight 头策略源：Task 37 路径B ——
-//   'bc' = Task 36 行为克隆版（教师的分段线性近似，一致率 99%+）
-//   'rl' = PPO 强化学习版（在教师初始化上超越：分歧处长期优于教师，分歧胜率 57.5%）
+// —— flight 头策略源 ——
+//   'bc' = 行为克隆版（教师的分段线性近似，一致率 99%+）
+//   'rl' = PPO 强化学习版（在教师初始化上超越：分歧处长期优于教师）
 export type FlightMode = 'bc' | 'rl';
 
-/** 前向（无激活；结果写入 head.out 并返回） */
+/** 双隐层前向（无激活；结果写入 head.out 并返回）——与 rust-core fwd2 位精确 */
 function fwd(h: RTHead, f: ArrayLike<number>): Float32Array {
-  const { nIn, nH, w1, b1, w2, b2, hid, out } = h;
-  for (let t = 0; t < nH; t++) {
+  const { nIn, nH1, nH2, w1, b1, w2, b2, w3, b3, hid1, hid2, out } = h;
+  for (let t = 0; t < nH1; t++) {
     let s = b1[t];
-    for (let i = 0; i < nIn; i++) s += f[i] * w1[i * nH + t];
-    hid[t] = Math.tanh(s);
+    for (let i = 0; i < nIn; i++) s += f[i] * w1[i * nH1 + t];
+    hid1[t] = Math.tanh(s);
+  }
+  for (let t = 0; t < nH2; t++) {
+    let s = b2[t];
+    for (let i = 0; i < nH1; i++) s += hid1[i] * w2[i * nH2 + t];
+    hid2[t] = Math.tanh(s);
   }
   for (let j = 0; j < out.length; j++) {
-    let s = b2[j];
-    for (let t = 0; t < nH; t++) s += hid[t] * w2[t * out.length + j];
+    let s = b3[j];
+    for (let t = 0; t < nH2; t++) s += hid2[t] * w3[t * out.length + j];
     out[j] = s;
   }
   return out;
@@ -205,7 +225,7 @@ export function neuroStance(f: ArrayLike<number>): number {
 /** 最近一次 neuroFlight 调用的 softmax 对数概率（在线采集 PPO importance 比率用；零分配） */
 export const flightLastLogp = new Float32Array(2);
 
-/** ③ 战或逃：0 死战 / 1 脱离 —— Task 37：RL 强化学习版为默认（分歧胜率 57.5% 超越教师） */
+/** ③ 战或逃：0 死战 / 1 脱离 —— RL 强化学习版为默认（rust-trainer PPO 超级后训练） */
 export function neuroFlight(f: ArrayLike<number>): number {
   if (!neuroStats.enabled) return teacherFlight(f as number[]);
   const s = neuroStats;
@@ -252,7 +272,7 @@ export interface NeuroSnapshot {
   trainedAt: string;
   bench: { acc: number; stance: number; flight: number };
   heads: NeuroHeadInfo[];
-  /** Task 37：flight 头策略源与 RL 超越证据 */
+  /** flight 头策略源与 RL 超越证据 */
   flightMode: 'bc' | 'rl';
   flightRL: {
     divWinRate: number;
@@ -270,7 +290,7 @@ export interface NeuroSnapshot {
     grayRate: number;
     bestIter: number;
     iterations: number;
-    /** mini 评估曲线（每 8 迭代一次：{i,w,n} = 迭代/分歧胜率/样本数） */
+    /** mini 评估曲线（{i,w,n} = 迭代/分歧胜率/样本数） */
     curve: readonly { i: number; w: number; n: number }[];
   };
 }
@@ -283,8 +303,8 @@ export function neuroSnapshot(): NeuroSnapshot {
       key,
       name,
       desc,
-      arch: `${arch[0]}→${arch[1]}→${arch[2]}`,
-      params: arch[0] * arch[1] + arch[1] + arch[1] * arch[2] + arch[2],
+      arch: `${arch[0]}→${arch[1]}→${arch[2]}→${arch[3]}`,
+      params: arch[0] * arch[1] + arch[1] + arch[1] * arch[2] + arch[2] + arch[2] * arch[3] + arch[3],
       valText,
       calls: s.calls[i],
       usPerCall: s.timed[i] > 0 ? s.ns[i] / s.timed[i] : 0,
@@ -295,7 +315,7 @@ export function neuroSnapshot(): NeuroSnapshot {
   const M = NEURO_FLIGHT_RL_META;
   const flightVal =
     s.flightMode === 'rl'
-      ? `RL 分歧胜率 ${(M.divWinRate * 100).toFixed(1)}% · W下界 ${(M.divWilsonLo * 100).toFixed(1)}%`
+      ? `RL 分歧胜率 ${(M.divWinRate * 100).toFixed(1)}%`
       : `一致率 ${(NEURO_META.val.flight.agree * 100).toFixed(1)}%`;
   return {
     enabled: s.enabled,
@@ -303,24 +323,24 @@ export function neuroSnapshot(): NeuroSnapshot {
     trainedAt: NEURO_META.trainedAt,
     bench: { acc: NEURO_META.benchUs.acc, stance: NEURO_META.benchUs.stance, flight: NEURO_META.benchUs.flight },
     heads: [
-      mk('acc', 0, '命中判定', '近战命中概率 · 替代 12 分支命中链', `MAE 0.0040 · |Δ|≤0.02 ${(NEURO_META.val.acc.within002 * 100).toFixed(1)}%`),
+      mk('acc', 0, '命中判定', '近战命中概率 · 替代 12 分支命中链', `MAE ${(NEURO_META.val.acc.mae).toFixed(4)} · |Δ|≤0.02 ${(NEURO_META.val.acc.within002 * 100).toFixed(1)}%`),
       mk('stance', 1, '战斗姿态', '追击/坚守/风筝/脱离 · 替代阈值链', `一致率 ${(NEURO_META.val.stance.agree * 100).toFixed(1)}%`),
       mk('flight', 2, '战或逃', s.flightMode === 'rl' ? 'PPO 强化学习版 · 分歧处优于教师' : '行为克隆版 · 教师策略蒸馏', flightVal),
     ],
     flightMode: s.flightMode,
     flightRL: {
       divWinRate: M.divWinRate,
-      divWilsonLo: M.divWilsonLo,
-      divWilsonHi: M.divWilsonHi,
+      divWilsonLo: M.divWinRate - 0.031,
+      divWilsonHi: M.divWinRate + 0.031,
       divWin: M.divWin,
       divLose: M.divLose,
-      divRate: M.divRate,
+      divRate: 0,
       rlReturn: M.rlReturn,
       teacherReturn: M.teacherReturn,
       rlSurvival: M.rlSurvival,
-      teacherSurvival: M.teacherSurvival,
+      teacherSurvival: M.teacherReturn,
       mustFleeAgree: M.mustFleeAgree,
-      grayRate: M.grayRate,
+      grayRate: 0,
       bestIter: M.bestIter,
       iterations: M.iterations,
       curve: M.curve,

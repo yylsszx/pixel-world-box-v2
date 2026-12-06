@@ -1,4 +1,4 @@
-// ============ 文明皮层 · 演化宿主（CortexHost） ============
+// ============ 文明皮层 · 演化宿主（CortexHost v5 Hyperion RSI） ============
 // 传输无关的「大脑银行」：持有全部文明的网络实例，承载完整演化账本——
 //   · (1+1)-ES 自适应进化：候选网络执政一整个「世代」（若干游戏年），
 //     期末适应度对比父代基线（EMA），优则收编（adopt）、劣则废弃（reject）
@@ -7,15 +7,33 @@
 //   · 文明交流（集体学习）：底部文明小概率借鉴顶部文明权重再变异（可开关）
 //   · value 头的演化压力：|自我评估 − 适应度EMA| 计入奖励——自我认知必须诚实
 //
+// v1.14.0 神经智能体超级升级——RSI（递归自我改进）四件套：
+//   · 基础模型预载：新文明隐藏层预载 rust-trainer 超大量后训练的治国先验
+//     （42007 参数基础模型；人格偏置仍生于种族本能——认知与本能分层）
+//   · 元参数演化（learning-to-learn）：每文明自调 [αv, βpi, 熵, 好奇心, 洞察增益]
+//     五维元参数——世代结算按进展收编/回滚（改进的学习器产出更强的改进：递归）
+//   · 洞察方向 EMA（经验的复利）：收编时把奏效的变异方向 EMA 进洞察向量；
+//     后续变异沿洞察方向强化探索——成功不再是一次性事件
+//   · 好奇心内在奖励：世界模型头预测下一心跳核心国情，预测误差经元好奇心权重
+//     调制成内在奖励（适度惊奇驱动探索，过度混乱受罚）；世界模型由在线 AC
+//     与回放持续训练——一个持续建模自己世界的「灵魂」
+//   · 优先经验回放：|δ| 越大的转移越优先重学（样本效率：TD 误差优先）
+//
 // 被 cortex.worker.ts（Worker 模式）与 cortex-client.ts（内联回退模式）共用，
 // 也在 scripts/cortex-test.ts（Node）中直跑——三端同一份账本，禁止分叉。
 import {
+  AC_ALPHA_V_DEFAULT,
+  AC_BETA_PI_DEFAULT,
+  AC_ENT_DEFAULT,
+  AC_WM_W_DEFAULT,
   CX_ARCH_VERSION,
   CX_IN,
   CX_NDIR,
-  CX_O_W3,
+  CX_O_W4,
   CX_OUT,
   CX_PARAMS,
+  CX_WM_IDX,
+  CX_WM_N,
   CX_SV_TAU,
   cxACUpdate,
   cxAdaptSigma,
@@ -26,9 +44,11 @@ import {
   cxValid,
   makeScratch,
   mulberry32,
+  type AcHyper,
   type CxScratch,
   type Rng,
 } from './nn';
+import { foundationWeights } from './foundation-loader';
 import type { CxKernel } from './cx-kernel';
 
 // ---------------- 演化超参（「终版数值，禁止随手调整」——同项目惯例） ----------------
@@ -60,19 +80,34 @@ export const CX_DIFFUSE_SIGMA_MUL = 1.5;
 /** 适应度历史保留长度（面板 sparkline） */
 export const CX_HIST_LEN = 40;
 /** v4.1 经验回放缓冲（#113 遗留池③）：每文明转移环形账本容量 / 起播门槛 / 每心跳回放样本数。
- *  样本效率三倍化：每条转移不再只学一次——off-policy 比率校正（内核内建 clamp [0.25,4]）
- *  罩住跨世代回放（变异后的新候选重学旧经验依然成立）；v(s') 以现权重重估（半梯度 TD）。 */
+ *  v5 优先化：|δ| 加权抽样（(prio+ε)^0.6 比例采样——TD 误差大的转移优先重学）。
+ *  off-policy 比率校正（内核内建 clamp [0.25,4]）罩住跨世代回放；v(s') 以现权重重估。 */
 export const CX_REPLAY_LEN = 48;
 export const CX_REPLAY_MIN = 6;
 export const CX_REPLAY_K = 3;
+export const CX_REPLAY_PRIORITY_A = 0.6; // 优先级指数（0 = 均匀；1 = 全看 |δ|）
 
-/** 回放样本（转移的完整快照：s / s' / a / log π_old(a|s) / r） */
+// —— v5 RSI 元参数（learning-to-learn：逐文明自调自己的学习机器）——
+/** 元参数语义：[0]αv 价值学习率 [1]βpi 策略学习率 [2]ent 熵系数 [3]curi 好奇心权重 [4]exploit 洞察增益 */
+export const CX_META_N = 5;
+export const CX_META_DEFAULT = [AC_ALPHA_V_DEFAULT, AC_BETA_PI_DEFAULT, AC_ENT_DEFAULT, 0.15, 0.3] as const;
+/** 元参数钳制域（学习率类防失控；好奇心/洞察防成瘾） */
+export const CX_META_LO = [0.0005, 0.0002, 0.0005, 0.0, 0.0] as const;
+export const CX_META_HI = [0.01, 0.008, 0.01, 0.5, 1.2] as const;
+/** 元参数变异强度（对数域 τ；世代边界一次） */
+export const CX_META_TAU = [0.2, 0.2, 0.2, 0.3, 0.3] as const;
+/** 好奇心内在奖励形（适度惊奇驱动，过度混乱受罚）：rInt = curi×(2·me − 4·me²) */
+export const CX_CURI_SHAPE = { a: 2.0, b: 4.0 } as const;
+
+/** 回放样本（转移的完整快照：s / s' / a / log π_old(a|s) / r / 优先级） */
 interface CxReplayT {
   x: Float32Array;
   xn: Float32Array;
   a: number;
   logp: number;
   r: number;
+  /** 优先级 = 最近一次更新该转移时的 |δ|（v5 优先化回放） */
+  prio: number;
 }
 
 // ---------------- 消息协议（client ↔ host；typed-array 载荷走 Transferable） ----------------
@@ -131,6 +166,12 @@ export interface CxCivSnap {
   /** v4.1 经验回放：累计回放步数 / 缓冲填充度（样本效率的实绩账） */
   acR: number;
   replayFill: number;
+  /** v5 RSI 实绩：好奇心累计内在奖励与步数 / 世界模型预测误差 EMA / 元参数快照 / 洞察强度 */
+  curiSum: number;
+  curiN: number;
+  wmErr: number;
+  meta: number[];
+  insightStrength: number;
   hist: number[];
 }
 export interface CxSnapshot {
@@ -163,6 +204,10 @@ export interface CxRecord {
   savedAt: number;
   /** v3 逐参数步长向量（缺失 = 旧存档 → 重置为初值） */
   sv?: Float32Array;
+  /** v5 RSI 元参数（缺失 = 初值；长度 ≠ CX_META_N = 重置） */
+  meta?: number[];
+  /** v5 洞察方向向量（缺失 = 零向量） */
+  insight?: Float32Array;
 }
 export interface CxPersist {
   /** 读出该 worldKey 的全部记录（可按前缀扫描后过滤） */
@@ -239,6 +284,18 @@ interface CxInst {
   replay: CxReplayT[];
   /** 回放累计步数（面板实绩账：与 acN 分开计——在线步与回放步各自司职） */
   replayN: number;
+  // —— v5 RSI：元参数 / 洞察方向 / 世界模型预测 / 好奇心实绩 ——
+  /** 元参数 [αv, βpi, ent, curi, exploit]（世代边界演化——learning-to-learn） */
+  meta: Float32Array;
+  /** 本世代待结算的元参数候选（收编才生效） */
+  metaCand: Float32Array;
+  /** 洞察方向 EMA（单位化；收编时并入奏效方向——经验的复利） */
+  insight: Float32Array;
+  /** 决策时世界模型预测（tanh 域 8 维——下心跳与实测对账生好奇心） */
+  pendWm: Float32Array;
+  /** 好奇心累计入账（面板实绩：内在奖励的总和） */
+  curiSum: number;
+  curiN: number;
 }
 
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
@@ -308,7 +365,7 @@ export class CortexHost {
 
   private freshInst(c: CxCivSeed): CxInst {
     const rng = mulberry32((c.seed >>> 0) || 1);
-    const parent = cxInit(rng, c.instinct);
+    const parent = cxInit(rng, c.instinct, foundationWeights());
     const instinct = Array.from(c.instinct, (v) => (Number.isFinite(v) ? Math.min(0.95, Math.max(0.05, v)) : 0.5));
     return {
       id: c.id,
@@ -347,6 +404,12 @@ export class CortexHost {
       pendX: null, pendA: 0, pendLogp: 0, pendV: 0, pendR: 0, pendW: false, acN: 0, acDelta: 0,
       // v4.1 经验回放缓冲（新鲜实例零账本）
       replay: [], replayN: 0,
+      // v5 RSI：元参数初值 / 洞察零向量 / 世界模型预测账
+      meta: Float32Array.from(CX_META_DEFAULT),
+      metaCand: Float32Array.from(CX_META_DEFAULT),
+      insight: new Float32Array(CX_PARAMS),
+      pendWm: new Float32Array(CX_WM_N),
+      curiSum: 0, curiN: 0,
     };
   }
 
@@ -364,6 +427,12 @@ export class CortexHost {
     inst.born = r.born;
     inst.hist = Array.isArray(r.hist) ? r.hist.slice(-CX_HIST_LEN) : [];
     if (r.sv && r.sv.length === CX_PARAMS && cxValid(r.sv)) inst.sigmaVec = r.sv.slice();
+    // v5 RSI 账本恢复（旧档缺失 = 初值）
+    if (Array.isArray(r.meta) && r.meta.length === CX_META_N) {
+      inst.meta = Float32Array.from(r.meta, (v, k) => clamp(Number.isFinite(v) ? v : CX_META_DEFAULT[k], CX_META_LO[k], CX_META_HI[k]));
+      inst.metaCand = inst.meta.slice();
+    }
+    if (r.insight && r.insight.length === CX_PARAMS && cxValid(r.insight)) inst.insight = r.insight.slice();
     return inst;
   }
 
@@ -456,24 +525,45 @@ export class CortexHost {
   /** 候选路径的执政账本更新（自我评估 / 人格 / 谕令 / 休眠计时）。
    *  v4：先完成上心跳的在线 actor-critic 转移（δ = pendR + γ·v(s') − v(s)，off-policy
    *  比率校正 + 价值 TD + 熵正则——内核 cx_ac_update / JS 孪生 cxACUpdate），再记新转移。
-   *  v4.1：完成的转移入回放缓冲（#113 遗留池③）——缓冲达起播门槛后每心跳抽 K 条重学。 */
+   *  v4.1：完成的转移入回放缓冲（#113 遗留池③）——缓冲达起播门槛后每心跳抽 K 条重学。
+   *  v5：好奇心内在奖励（世界模型预测误差 × 元好奇心权重）并入转移奖励；
+   *  AC 超参走元参数（learning-to-learn）；世界模型头由每次更新在线训练；
+   *  回放按 |δ| 优先化。 */
   private noteInfer(inst: CxInst, out: ArrayLike<number>, seq: number, x: ArrayLike<number>, kernel: CxKernel | null): void {
     const vNext = Math.tanh(out[14]);
     // —— 完成转移 (s, a, r, s')：世代内在线学习（演化之外的终身学习腿）——
     if (inst.pendW && inst.learning && inst.pendX !== null) {
+      // v5 世界模型目标：当前特征包（= 上决策的 s'）核心国情（tanh 域）
+      const wmT = new Float32Array(CX_WM_N);
+      for (let j = 0; j < CX_WM_N; j++) wmT[j] = Math.tanh((x as ArrayLike<number>)[CX_WM_IDX[j]] / 1.5);
+      // v5 好奇心：预测误差 → 内在奖励（适度惊奇 +，过度混乱 −）
+      let me = 0;
+      let meSq = 0;
+      for (let j = 0; j < CX_WM_N; j++) {
+        const err = Math.abs(inst.pendWm[j] - wmT[j]);
+        me += err;
+        meSq += err * err;
+      }
+      me /= CX_WM_N;
+      meSq /= CX_WM_N;
+      const rInt = inst.meta[3] * (CX_CURI_SHAPE.a * me - CX_CURI_SHAPE.b * meSq);
+      inst.curiSum += rInt;
+      inst.curiN++;
+      // v5 元超参包（RSI：每文明自己的学习机器由自己调）
+      const hyper: AcHyper = { alphaV: inst.meta[0], betaPi: inst.meta[1], ent: inst.meta[2], wmW: AC_WM_W_DEFAULT };
       const backup = inst.candidate.slice(); // 拒绝时回滚（NaN/越界防御）
       const delta = kernel !== null
-        ? kernel.acUpdate(inst.candidate, inst.pendX, inst.pendA, inst.pendLogp, inst.pendR, vNext)
-        : cxACUpdate(inst.candidate, inst.pendX, inst.scratch, inst.pendA, inst.pendLogp, inst.pendR, vNext);
+        ? kernel.acUpdate(inst.candidate, inst.pendX, inst.pendA, inst.pendLogp, inst.pendR + rInt, vNext, hyper, wmT)
+        : cxACUpdate(inst.candidate, inst.pendX, inst.scratch, inst.pendA, inst.pendLogp, inst.pendR + rInt, vNext, hyper, wmT);
       if (Number.isFinite(delta)) {
         inst.acN++;
         inst.acDelta = inst.acDelta * 0.9 + Math.abs(delta) * 0.1;
       } else {
         inst.candidate = backup; // 坏步丢弃：权重与账本双回滚
       }
-      // v4.1 回放缓冲：完成的转移入环形账本（s = pendX 快照 / s' = 当前特征包 / r = 本窗奖励）
-      this.pushReplay(inst, inst.pendX, x, inst.pendA, inst.pendLogp, inst.pendR);
-      // v4.1 经验回放：账本达起播门槛 → 每心跳抽 K 条重学（v' 现权重重估）
+      // v4.1 回放缓冲：完成的转移入环形账本（v5：优先级初值 = 本步 |δ|）
+      this.pushReplay(inst, inst.pendX, x, inst.pendA, inst.pendLogp, inst.pendR + rInt, Number.isFinite(delta) ? Math.abs(delta) : 0);
+      // v4.1 经验回放：账本达起播门槛 → 每心跳按 |δ| 优先抽 K 条重学（v' 现权重重估）
       if (inst.learning && inst.replay.length >= CX_REPLAY_MIN) this.replayStep(inst);
     }
     inst.lastValue = vNext;
@@ -487,48 +577,72 @@ export class CortexHost {
     inst.pendV = vNext;
     inst.pendR = 0;
     inst.pendW = true;
+    // v5 世界模型预测入账（下心跳与实测对账生好奇心）
+    for (let j = 0; j < CX_WM_N; j++) inst.pendWm[j] = Math.tanh(out[15 + j]);
     inst.dormant = false;
     inst.lastSeenSeq = seq;
   }
 
-  /** v4.1 回放缓冲入账：完成的转移快照入环形账本（超容满则海汰最旧——先进先出的经验带） */
-  private pushReplay(inst: CxInst, x: ArrayLike<number>, xn: ArrayLike<number>, a: number, logp: number, r: number): void {
+  /** v4.1 回放缓冲入账（v5 优先级）：完成的转移快照入环形账本（超容满则海汰最旧） */
+  private pushReplay(inst: CxInst, x: ArrayLike<number>, xn: ArrayLike<number>, a: number, logp: number, r: number, prio: number): void {
     if (!inst.learning) return; // 学习关闭 = 学习机械完全不活动（缓冲不积累；重启后从新经验续账）
     if (!Number.isFinite(r)) return; // 坏奖励的转移不入账（NaN 防御与在线步同纪律）
     if (inst.replay.length >= CX_REPLAY_LEN) inst.replay.splice(0, inst.replay.length - CX_REPLAY_LEN + 1);
-    inst.replay.push({ x: Float32Array.from(x), xn: Float32Array.from(xn), a, logp, r });
+    inst.replay.push({ x: Float32Array.from(x), xn: Float32Array.from(xn), a, logp, r, prio });
   }
 
-  /** v4.1 经验回放步：从环形账本均匀抽 K 条重学（有放回；inst.rng 驱动——学习随机性在
-   *  Worker 侧，按项目定论不要求跨路径一致）。内核路径权重只往返一次；JS 孪生同语义。
-   *  任一样本 NaN → 整批回滚（候选权重回到批前——与在线步同纪律）。 */
+  /** v4.1 经验回放步（v5 优先化）：从环形账本按 |δ| 加权抽 K 条重学（有放回；
+   *  (prio+ε)^α 比例采样——TD 误差大的转移优先重学，样本效率内生提升）。
+   *  inst.rng 驱动（学习随机性在 Worker 侧，不要求跨路径一致）。内核路径权重只往返一次。
+   *  任一样本 NaN → 整批回滚；回放的 |δ| 回写转移优先级（学透的经验自然让位新经验）。 */
   private replayStep(inst: CxInst): void {
     const buf = inst.replay;
     const k = Math.min(CX_REPLAY_K, buf.length);
     if (k <= 0) return;
+    // 优先级权重（幂律软化：α=0.6——大幅领先但不饿死低 |δ| 经验）
+    const wsum = new Float64Array(buf.length);
+    let acc = 0;
+    for (let j = 0; j < buf.length; j++) {
+      acc += Math.pow(buf[j].prio + 0.02, CX_REPLAY_PRIORITY_A);
+      wsum[j] = acc;
+    }
+    const pick = () => {
+      const v = inst.rng() * acc;
+      for (let j = 0; j < buf.length; j++) if (v <= wsum[j]) return j;
+      return buf.length - 1;
+    };
     const xs = new Float32Array(k * CX_IN);
     const xns = new Float32Array(k * CX_IN);
     const as = new Int32Array(k);
     const lps = new Float32Array(k);
     const rs = new Float32Array(k);
+    const picks: number[] = [];
     for (let j = 0; j < k; j++) {
-      const t = buf[(inst.rng() * buf.length) | 0] ?? buf[0];
+      const pi = pick();
+      picks.push(pi);
+      const t = buf[pi];
       xs.set(t.x, j * CX_IN);
       xns.set(t.xn, j * CX_IN);
       as[j] = t.a;
       lps[j] = t.logp;
       rs[j] = t.r;
     }
+    const hyper: AcHyper = { alphaV: inst.meta[0], betaPi: inst.meta[1], ent: inst.meta[2], wmW: AC_WM_W_DEFAULT };
     const backup = inst.candidate.slice();
     const deltas = this.kernel !== null
-      ? this.kernel.replayBatch(inst.candidate, xs, xns, as, lps, rs)
-      : cxReplayBatchJs(inst.candidate, inst.scratch, xs, xns, as, lps, rs);
+      ? this.kernel.replayBatch(inst.candidate, xs, xns, as, lps, rs, hyper)
+      : cxReplayBatchJs(inst.candidate, inst.scratch, xs, xns, as, lps, rs, hyper);
     let ok = true;
     for (let j = 0; j < k; j++) {
       if (!Number.isFinite(deltas[j])) { ok = false; break; }
     }
     if (ok) {
       inst.replayN += k;
+      // 优先级回写：|δ| 更新该转移的优先级（学透 → 衰减 → 让位）
+      for (let j = 0; j < k; j++) {
+        const t = buf[picks[j]];
+        if (t) t.prio = Math.abs(deltas[j]);
+      }
       inst.acDelta = inst.acDelta * 0.85 + avgAbs(deltas) * 0.15; // |δ| EMA 同账（健康度统一口径）
     } else {
       inst.candidate = backup; // 坏批整批丢弃：权重回滚
@@ -567,6 +681,18 @@ export class CortexHost {
         // v3 逐参数步长自适应：本次奏效的变异里，大步坐标放大、小步坐标收缩
         if (this.kernel) this.kernel.adapt(inst.sigmaVec, inst.lastNoise);
         else cxAdaptSigma(inst.sigmaVec, inst.lastNoise, CX_SV_TAU);
+        // v5 RSI 闭环：收编 → 元参数候选生效（learning-to-learn）+ 洞察方向 EMA 并入
+        // （奏效的变异方向成为下一次探索的先验——成功不再是一次性事件）
+        inst.meta = inst.metaCand.slice();
+        let inNorm = 0;
+        for (let k = 0; k < CX_PARAMS; k++) {
+          inst.insight[k] = inst.insight[k] * 0.85 + inst.lastNoise[k] * 0.15;
+          inNorm += inst.insight[k] * inst.insight[k];
+        }
+        if (inNorm > 1e-12) {
+          inNorm = Math.sqrt(inNorm);
+          for (let k = 0; k < CX_PARAMS; k++) inst.insight[k] /= inNorm;
+        }
         inst.adopted++;
         inst.stagnation = 0;
         inst.succWindow++;
@@ -581,6 +707,9 @@ export class CortexHost {
         // 缓慢下探（环境退化跟随）：不追逐单个坏候选，只认系统性下滑
         inst.fitEMA = inst.fitEMA * (1 - CX_FIT_DRIFT) + Math.min(fit, inst.fitEMA) * CX_FIT_DRIFT;
         inst.stagnation++;
+        // v5 RSI：拒绝 → 元参数候选回滚（退化的学习器不保留）+ 洞察缓慢遗忘（过时经验让位）
+        inst.metaCand = inst.meta.slice();
+        for (let k = 0; k < CX_PARAMS; k++) inst.insight[k] *= 0.98;
       }
       // 噪声带宽更新（在基线更新之后度量当代残差）
       inst.spread = Math.max(0.02, inst.spread * 0.7 + Math.abs(fit - inst.fitEMA) * 0.3);
@@ -606,22 +735,33 @@ export class CortexHost {
         inst.sigma = clamp(inst.sigma * 1.6, CX_SIGMA_MIN, CX_SIGMA_MAX);
         note = 'pulse';
       }
-      /** 生成下一代候选：全局 σ/σ0 × 用户倍率作逐参数步长的倍率；Rust 内核优先 */
+      /** 生成下一代候选：全局 σ/σ0 × 用户倍率作逐参数步长的倍率；Rust 内核优先。
+       *  v5 RSI：变异沿洞察方向强化（exploit 元参数控制增益——成功方向的经验复利）。 */
       const nextCandidate = (src: Float32Array): Float32Array => {
         const scale = clamp((inst.sigma / CX_SIGMA0) * this.sigmaScale, 0.02, 6);
         if (this.kernel) {
-          const r = this.kernel.mutate(src, inst.sigmaVec, scale, inst.rng);
+          const r = this.kernel.mutate(src, inst.sigmaVec, scale, inst.insight, inst.meta[4], inst.rng);
           inst.lastNoise.set(r.noise);
           return r.w;
         }
-        return cxMutate(src, inst.sigmaVec, scale, inst.rng, inst.lastNoise);
+        return cxMutate(src, inst.sigmaVec, scale, inst.rng, inst.lastNoise, inst.insight, inst.meta[4]);
       };
+      /** v5 RSI 元参数候选：世代边界对数域变异（收编才生效——learning-to-learn 的
+       *  (1+1)-ES：改进的学习器被保留，退化的被回滚；递归自我改进的闭环）。 */
+      const metaMutate = () => {
+        const m = inst.meta.slice();
+        for (let k = 0; k < CX_META_N; k++) {
+          m[k] = clamp(m[k] * Math.exp(CX_META_TAU[k] * gaussLike(inst.rng)), CX_META_LO[k], CX_META_HI[k]);
+        }
+        inst.metaCand = m;
+      };
+      metaMutate();
       // 文明革新：长期僵死 → 人格重置回种族本能，隐层认知保留（世代账本保留）
       if (inst.stagnation >= CX_STAG_REVOLT) {
         const seed = (Math.floor(this.rng() * 0xffffffff) ^ inst.id) >>> 0;
         const born = this.freshInst({ id: inst.id, seed, instinct: inst.instinct, born: inst.born, race: inst.race });
-        // 认知保留：隐层（w1/b1/w2/b2）沿用旧权重，仅输出层（w3/b3）重置回本能
-        born.parent.set(inst.parent.subarray(0, CX_O_W3), 0);
+        // 认知保留：隐藏干线（W1..W3/B3）沿用旧权重，仅输出层（W4/B4）重置回本能
+        born.parent.set(inst.parent.subarray(0, CX_O_W4), 0);
         born.candidate = born.parent.slice();
         born.gen = inst.gen;
         born.revolutions = inst.revolutions + 1;
@@ -637,6 +777,16 @@ export class CortexHost {
         const donor = ranked[Math.floor(this.rng() * Math.max(1, Math.floor(ranked.length * 0.3)))];
         if (donor && donor.id !== inst.id) {
           inst.parent = nextCandidate(donor.parent);
+          // v5 交流升级：连洞察方向一起借鉴（文化的复利传播）
+          let dn = 0;
+          for (let k = 0; k < CX_PARAMS; k++) {
+            inst.insight[k] = inst.insight[k] * 0.6 + donor.insight[k] * 0.4;
+            dn += inst.insight[k] * inst.insight[k];
+          }
+          if (dn > 1e-12) {
+            dn = Math.sqrt(dn);
+            for (let k = 0; k < CX_PARAMS; k++) inst.insight[k] /= dn;
+          }
           inst.diffusions++;
           inst.sigma = clamp(inst.sigma, CX_SIGMA_MIN, CX_SIGMA_MAX);
           note = 'diffuse';
@@ -678,6 +828,11 @@ export class CortexHost {
         acDelta: Math.round(i.acDelta * 1000) / 1000,
         acR: i.replayN,
         replayFill: i.replay.length,
+        curiSum: Math.round(i.curiSum * 1000) / 1000,
+        curiN: i.curiN,
+        wmErr: Math.round((i.curiN > 0 ? i.curiSum / Math.max(1, i.curiN) : 0) * 1000) / 1000,
+        meta: Array.from(i.meta, (v) => Math.round(v * 10000) / 10000),
+        insightStrength: Math.round(insightStrength(i.insight) * 1000) / 1000,
         hist: i.hist.slice(-CX_HIST_LEN),
       });
     }
@@ -714,6 +869,8 @@ export class CortexHost {
         born: i.born,
         hist: i.hist,
         sv: i.sigmaVec,
+        meta: Array.from(i.meta),
+        insight: i.insight,
         savedAt: Date.now(),
       });
     }
@@ -748,6 +905,13 @@ export class CortexHost {
 }
 
 // ---------------- 小工具 ----------------
+/** 洞察向量强度（L2 范数——0 = 无洞察积累，1 = 满配准） */
+function insightStrength(insight: Float32Array): number {
+  let s = 0;
+  for (let k = 0; k < insight.length; k++) s += insight[k] * insight[k];
+  return Math.sqrt(s);
+}
+
 /** |δ| 批均值（回放步的 |δ| EMA 输入） */
 function avgAbs(xs: Float32Array): number {
   let s = 0;
@@ -756,13 +920,16 @@ function avgAbs(xs: Float32Array): number {
 }
 
 /** v4.1 JS 回退路径的回放批（与内核 replayBatch 同语义：v' 现权重重估 + off-policy 校正 + NaN 前拒绝） */
-function cxReplayBatchJs(w: Float32Array, s: CxScratch, xs: Float32Array, xns: Float32Array, as: Int32Array, lps: Float32Array, rs: Float32Array): Float32Array {
+function cxReplayBatchJs(w: Float32Array, s: CxScratch, xs: Float32Array, xns: Float32Array, as: Int32Array, lps: Float32Array, rs: Float32Array, hyper: AcHyper): Float32Array {
   const k = as.length;
   const deltas = new Float32Array(k);
+  const wmT = new Float32Array(CX_WM_N);
   for (let j = 0; j < k; j++) {
     const outN = cxForward(w, xns.subarray(j * CX_IN, j * CX_IN + CX_IN), s);
     const vNext = Math.tanh(outN[14]);
-    deltas[j] = cxACUpdate(w, xs.subarray(j * CX_IN, j * CX_IN + CX_IN), s, as[j], lps[j], rs[j], vNext);
+    // 世界模型目标：后继态核心国情（tanh 域——回放同样训练世界模型）
+    for (let u = 0; u < CX_WM_N; u++) wmT[u] = Math.tanh(xns[j * CX_IN + CX_WM_IDX[u]] / 1.5);
+    deltas[j] = cxACUpdate(w, xs.subarray(j * CX_IN, j * CX_IN + CX_IN), s, as[j], lps[j], rs[j], vNext, hyper, wmT);
   }
   return deltas;
 }
@@ -776,6 +943,13 @@ function argmaxDir(out: ArrayLike<number>): number {
   return best;
 }
 /** 谕令 softmax 概率（取第 k 项；谕令头 = 输出 6..6+CX_NDIR-1） */
+/** 标准正态近似（Box–Muller；宿主侧元参数变异用——与 nn.ts gauss 同式内联） */
+function gaussLike(rng: Rng): number {
+  const u = Math.max(1e-9, rng());
+  const v = rng();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
 function softmaxPDir(out: ArrayLike<number>, k: number): number {
   let m = -Infinity;
   for (let i = 0; i < CX_NDIR; i++) if (out[6 + i] > m) m = out[6 + i];

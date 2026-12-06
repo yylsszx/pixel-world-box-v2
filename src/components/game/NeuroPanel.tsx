@@ -26,52 +26,60 @@ const HEAD_META: Record<string, { icon: typeof Target; color: string }> = {
   flight: { icon: PawPrint, color: '#6fd66f' },
 };
 
-/** 架构示意图：三列节点（输入→隐层→输出）+ 采样连线 */
+/** 架构示意图：四列节点（输入→隐层1→隐层2→输出，NeuroCore-2 双隐层）+ 采样连线 */
 function ArchViz({ snap }: { snap: NeuroSnapshot }) {
   const arches = snap.heads.map((h) => h.arch.split('→').map(Number));
   const maxIn = Math.max(...arches.map((a) => a[0]));
-  const maxHid = Math.max(...arches.map((a) => a[1]));
+  const maxHid = Math.max(...arches.map((a) => a[1], 0));
   const W = 248;
   const H = 74;
-  const colX = [26, 124, 222];
+  const colX = [20, 96, 172, 232];
   const dot = (n: number, max: number) => {
-    const step = Math.min(9, (H - 10) / Math.max(1, max - 1));
+    const step = Math.min(7, (H - 10) / Math.max(1, max - 1));
     const y0 = H / 2 - (step * (n - 1)) / 2;
     return Array.from({ length: n }, (_, i) => y0 + i * step);
   };
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="h-[74px] w-full" role="img" aria-label="微型网络架构示意">
-      {/* 三头泳道分隔 */}
+    <svg viewBox={`0 0 ${W} ${H}`} className="h-[74px] w-full" role="img" aria-label="决策网络架构示意（双隐层）">
+      {/* 三头泳道 */}
       {[0, 1, 2].map((k) => {
-        const a = arches[k];
+        const a = arches[k]; // [nIn, h1, h2, nOut]（NeuroCore-2 双隐层）
         const yIn = dot(Math.min(a[0], 6), maxIn);
-        const yHid = dot(a[1], maxHid);
-        const yOut = dot(a[2], 3);
+        const yH1 = dot(Math.min(a[1], 10), maxHid);
+        const yH2 = dot(Math.min(a[2], 8), 10);
+        const yOut = dot(a[3], 3);
         const color = Object.values(HEAD_META)[k].color;
         return (
-          <g key={k} transform={`translate(0 ${(k - 1) * 0})`} opacity={0.92}>
-            {/* 采样连线（隐层→输出 全连；输入→隐层 采样） */}
-            {yHid.map((yh, i) =>
-              yOut.map((yo, j) => <line key={`ho${i}-${j}`} x1={colX[1]} y1={yh} x2={colX[2]} y2={yo} stroke={color} strokeWidth={0.4} opacity={0.35} />),
+          <g key={k} opacity={0.92}>
+            {/* 采样连线（相邻层全连采样） */}
+            {yH2.map((yh, i) =>
+              yOut.map((yo, j) => <line key={`ho${i}-${j}`} x1={colX[2]} y1={yh} x2={colX[3]} y2={yo} stroke={color} strokeWidth={0.4} opacity={0.35} />),
+            )}
+            {yH1.map((yh, i) =>
+              yH2.map((yo, j) => (i + j) % 2 === 0 ? <line key={`hh${i}-${j}`} x1={colX[1]} y1={yh} x2={colX[2]} y2={yo} stroke={color} strokeWidth={0.35} opacity={0.28} /> : null),
             )}
             {yIn.map((yi, i) =>
-              yHid.map((yh, j) => (i + j) % 2 === 0 ? <line key={`ih${i}-${j}`} x1={colX[0]} y1={yi} x2={colX[1]} y2={yh} stroke={color} strokeWidth={0.35} opacity={0.22} /> : null),
+              yH1.map((yh, j) => (i + j) % 2 === 0 ? <line key={`ih${i}-${j}`} x1={colX[0]} y1={yi} x2={colX[1]} y2={yh} stroke={color} strokeWidth={0.35} opacity={0.22} /> : null),
             )}
             {yIn.map((yi, i) => (
               <circle key={`i${i}`} cx={colX[0]} cy={yi} r={1.7} fill="#a1a1aa" />
             ))}
-            {yHid.map((yh, i) => (
-              <circle key={`h${i}`} cx={colX[1]} cy={yh} r={2.1} fill={color} />
+            {yH1.map((yh, i) => (
+              <circle key={`h1_${i}`} cx={colX[1]} cy={yh} r={2.1} fill={color} />
+            ))}
+            {yH2.map((yh, i) => (
+              <circle key={`h2_${i}`} cx={colX[2]} cy={yh} r={2.1} fill={color} />
             ))}
             {yOut.map((yo, j) => (
-              <circle key={`o${j}`} cx={colX[2]} cy={yo} r={2.4} fill={color} stroke="#18181b" strokeWidth={0.6} />
+              <circle key={`o${j}`} cx={colX[3]} cy={yo} r={2.4} fill={color} stroke="#18181b" strokeWidth={0.6} />
             ))}
           </g>
         );
       })}
       <text x={colX[0]} y={H - 1} textAnchor="middle" fontSize={5.5} fill="#71717a">输入</text>
-      <text x={colX[1]} y={H - 1} textAnchor="middle" fontSize={5.5} fill="#71717a">tanh 隐层</text>
-      <text x={colX[2]} y={H - 1} textAnchor="middle" fontSize={5.5} fill="#71717a">输出</text>
+      <text x={colX[1]} y={H - 1} textAnchor="middle" fontSize={5.5} fill="#71717a">tanh 隐层1</text>
+      <text x={colX[2]} y={H - 1} textAnchor="middle" fontSize={5.5} fill="#71717a">tanh 隐层2</text>
+      <text x={colX[3]} y={H - 1} textAnchor="middle" fontSize={5.5} fill="#71717a">输出</text>
     </svg>
   );
 }

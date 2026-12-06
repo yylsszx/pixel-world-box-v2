@@ -75,26 +75,34 @@ const GATE_MUSTFIGHT = 0.95; // 必战区绝对门（用户阈值，两口径均
 const GATE_ROLL_SLACK = 0.005; // 滚动门容差（不劣于生产 − 0.5pt）
 const GATE_DIV_DROP = 0.01;
 
-// ============================ 微型 ActorCritic（98 参策略 + 9 参 value，手写零依赖） ============================
+// ============================ ActorCritic（NeuroCore-2：1162 参策略 + 25 参 value，手写零依赖） ============================
+// 与离线 rust-trainer neuro.rs FlightAc 同构：trunk 9→32→24，policy 头 24→2，value 头 24→1（仅训练期）
 const N_IN = 9;
-const N_H = 8;
+const N_H1 = 32;
+const N_H2 = 24;
+const FLAT_LEN = N_IN * N_H1 + N_H1 + N_H1 * N_H2 + N_H2 + N_H2 * 2 + 2; // 1162
 class Net {
-  w1 = new Float32Array(N_IN * N_H);
-  b1 = new Float32Array(N_H);
-  w2 = new Float32Array(N_H * 2);
-  b2 = new Float32Array(2);
-  wv = new Float32Array(N_H); // value 头（仅训练期）
+  w1 = new Float32Array(N_IN * N_H1);
+  b1 = new Float32Array(N_H1);
+  w2 = new Float32Array(N_H1 * N_H2);
+  b2 = new Float32Array(N_H2);
+  w3 = new Float32Array(N_H2 * 2);
+  b3 = new Float32Array(2);
+  wv = new Float32Array(N_H2); // value 头（仅训练期）
   bv = 0;
-  hid = new Float32Array(N_H);
+  hid1 = new Float32Array(N_H1);
+  hid2 = new Float32Array(N_H2);
   p0 = 0.5;
   p1 = 0.5;
   v = 0;
   // 梯度累加器
-  gw1 = new Float32Array(N_IN * N_H);
-  gb1 = new Float32Array(N_H);
-  gw2 = new Float32Array(N_H * 2);
-  gb2 = new Float32Array(2);
-  gwv = new Float32Array(N_H);
+  gw1 = new Float32Array(N_IN * N_H1);
+  gb1 = new Float32Array(N_H1);
+  gw2 = new Float32Array(N_H1 * N_H2);
+  gb2 = new Float32Array(N_H2);
+  gw3 = new Float32Array(N_H2 * 2);
+  gb3 = new Float32Array(2);
+  gwv = new Float32Array(N_H2);
   gbv = 0;
   // Adam 矩
   private ps: Float32Array[] = [];
@@ -107,43 +115,53 @@ class Net {
 
   constructor(flat?: Float32Array) {
     if (flat) this.loadFlat(flat);
-    this.ps = [this.w1, this.b1, this.w2, this.b2, this.wv];
-    this.gs = [this.gw1, this.gb1, this.gw2, this.gb2, this.gwv];
+    this.ps = [this.w1, this.b1, this.w2, this.b2, this.w3, this.b3, this.wv];
+    this.gs = [this.gw1, this.gb1, this.gw2, this.gb2, this.gw3, this.gb3, this.gwv];
     this.ms = this.ps.map((p) => new Float32Array(p.length));
     this.vs = this.ps.map((p) => new Float32Array(p.length));
   }
 
   loadFlat(flat: Float32Array) {
-    this.w1.set(flat.subarray(0, 72));
-    this.b1.set(flat.subarray(72, 80));
-    this.w2.set(flat.subarray(80, 96));
-    this.b2.set(flat.subarray(96, 98));
+    let k = 0;
+    this.w1.set(flat.subarray(k, k + this.w1.length)); k += this.w1.length;
+    this.b1.set(flat.subarray(k, k + this.b1.length)); k += this.b1.length;
+    this.w2.set(flat.subarray(k, k + this.w2.length)); k += this.w2.length;
+    this.b2.set(flat.subarray(k, k + this.b2.length)); k += this.b2.length;
+    this.w3.set(flat.subarray(k, k + this.w3.length)); k += this.w3.length;
+    this.b3.set(flat.subarray(k, k + this.b3.length));
   }
 
   flat(): Float32Array {
-    const out = new Float32Array(98);
+    const out = new Float32Array(FLAT_LEN);
     out.set(this.w1, 0);
-    out.set(this.b1, 72);
-    out.set(this.w2, 80);
-    out.set(this.b2, 96);
+    out.set(this.b1, N_IN * N_H1);
+    out.set(this.w2, N_IN * N_H1 + N_H1);
+    out.set(this.b2, N_IN * N_H1 + N_H1 + N_H1 * N_H2);
+    out.set(this.w3, N_IN * N_H1 + N_H1 + N_H1 * N_H2 + N_H2);
+    out.set(this.b3, FLAT_LEN - 2);
     return out;
   }
 
   copyFrom(o: Net) {
     this.w1.set(o.w1); this.b1.set(o.b1); this.w2.set(o.w2); this.b2.set(o.b2);
-    this.wv.set(o.wv); this.bv = o.bv;
+    this.w3.set(o.w3); this.b3.set(o.b3); this.wv.set(o.wv); this.bv = o.bv;
   }
 
-  /** 前向：填 hid / p0 p1（softmax）/ v */
+  /** 前向：填 hid1/hid2 / p0 p1（softmax）/ v */
   forward(f: ArrayLike<number>) {
-    const { w1, b1, hid, w2, b2 } = this;
-    for (let h = 0; h < N_H; h++) {
+    const { w1, b1, hid1, w2, b2, hid2 } = this;
+    for (let h = 0; h < N_H1; h++) {
       let s = b1[h];
-      for (let i = 0; i < N_IN; i++) s += f[i] * w1[i * N_H + h];
-      hid[h] = Math.tanh(s);
+      for (let i = 0; i < N_IN; i++) s += f[i] * w1[i * N_H1 + h];
+      hid1[h] = Math.tanh(s);
     }
-    const l0 = b2[0] + (hid[0] * w2[0] + hid[1] * w2[2] + hid[2] * w2[4] + hid[3] * w2[6] + hid[4] * w2[8] + hid[5] * w2[10] + hid[6] * w2[12] + hid[7] * w2[14]);
-    const l1 = b2[1] + (hid[0] * w2[1] + hid[1] * w2[3] + hid[2] * w2[5] + hid[3] * w2[7] + hid[4] * w2[9] + hid[5] * w2[11] + hid[6] * w2[13] + hid[7] * w2[15]);
+    for (let t = 0; t < N_H2; t++) {
+      let s = b2[t];
+      for (let i = 0; i < N_H1; i++) s += hid1[i] * w2[i * N_H2 + t];
+      hid2[t] = Math.tanh(s);
+    }
+    const l0 = this.b3[0] + (hid2[0] * this.w3[0] + hid2[1] * this.w3[2] + hid2[2] * this.w3[4] + hid2[3] * this.w3[6] + hid2[4] * this.w3[8] + hid2[5] * this.w3[10] + hid2[6] * this.w3[12] + hid2[7] * this.w3[14] + hid2[8] * this.w3[16] + hid2[9] * this.w3[18] + hid2[10] * this.w3[20] + hid2[11] * this.w3[22] + hid2[12] * this.w3[24] + hid2[13] * this.w3[26] + hid2[14] * this.w3[28] + hid2[15] * this.w3[30] + hid2[16] * this.w3[32] + hid2[17] * this.w3[34] + hid2[18] * this.w3[36] + hid2[19] * this.w3[38] + hid2[20] * this.w3[40] + hid2[21] * this.w3[42] + hid2[22] * this.w3[44] + hid2[23] * this.w3[46]);
+    const l1 = this.b3[1] + (hid2[0] * this.w3[1] + hid2[1] * this.w3[3] + hid2[2] * this.w3[5] + hid2[3] * this.w3[7] + hid2[4] * this.w3[9] + hid2[5] * this.w3[11] + hid2[6] * this.w3[13] + hid2[7] * this.w3[15] + hid2[8] * this.w3[17] + hid2[9] * this.w3[19] + hid2[10] * this.w3[21] + hid2[11] * this.w3[23] + hid2[12] * this.w3[25] + hid2[13] * this.w3[27] + hid2[14] * this.w3[29] + hid2[15] * this.w3[31] + hid2[16] * this.w3[33] + hid2[17] * this.w3[35] + hid2[18] * this.w3[37] + hid2[19] * this.w3[39] + hid2[20] * this.w3[41] + hid2[21] * this.w3[43] + hid2[22] * this.w3[45] + hid2[23] * this.w3[47]);
     const mx = l0 > l1 ? l0 : l1;
     const e0 = Math.exp(l0 - mx);
     const e1 = Math.exp(l1 - mx);
@@ -151,7 +169,7 @@ class Net {
     this.p0 = e0 / z;
     this.p1 = e1 / z;
     let v = this.bv;
-    for (let h = 0; h < N_H; h++) v += hid[h] * this.wv[h];
+    for (let h = 0; h < N_H2; h++) v += hid2[h] * this.wv[h];
     this.v = v;
   }
 
@@ -161,7 +179,7 @@ class Net {
     return this.p1 > this.p0 ? 1 : 0;
   }
 
-  /** 反向累加单样本复合损失梯度（公式 = train-flight-ppo.ts L180-230 逐符号对齐） */
+  /** 反向累加单样本复合损失梯度（PPO-clip + KL 软教师锚 + 熵 + value MSE——双层反传） */
   accumulate(f: ArrayLike<number>, a: number, logpOld: number, adv: number, retTarget: number, beta: number, tA: number, entCoef: number) {
     this.forward(f);
     const p0 = this.p0;
@@ -180,26 +198,38 @@ class Net {
     const d0 = ppoTerm * (a === 0 ? 1 - p0 : -p0) + beta * (p0 - t0) + entCoef * p0 * (Math.log(Math.max(1e-9, p0)) + ent);
     const d1 = ppoTerm * (a === 1 ? 1 - p1 : -p1) + beta * (p1 - t1) + entCoef * p1 * (Math.log(Math.max(1e-9, p1)) + ent);
     const dV = this.v - retTarget;
-    // 输出层参数
-    this.gb2[0] += d0;
-    this.gb2[1] += d1;
-    for (let h = 0; h < N_H; h++) {
-      this.gw2[h * 2] += d0 * this.hid[h];
-      this.gw2[h * 2 + 1] += d1 * this.hid[h];
+    // —— 输出层参数 ——
+    this.gb3[0] += d0;
+    this.gb3[1] += d1;
+    for (let t = 0; t < N_H2; t++) {
+      this.gw3[t * 2] += d0 * this.hid2[t];
+      this.gw3[t * 2 + 1] += d1 * this.hid2[t];
     }
     this.gbv += dV;
-    // 隐层（tanh'）
-    for (let h = 0; h < N_H; h++) {
-      const s = (d0 * this.w2[h * 2] + d1 * this.w2[h * 2 + 1] + dV * this.wv[h]) * (1 - this.hid[h] * this.hid[h]);
-      if (s === 0) continue;
-      this.gb1[h] += s;
-      this.gwv[h] += dV * this.hid[h];
-      for (let i = 0; i < N_IN; i++) this.gw1[i * N_H + h] += s * f[i];
+    // —— hid2 梯度（policy 头 + value 头汇流；tanh'）——
+    const d2 = new Float32Array(N_H2);
+    for (let t = 0; t < N_H2; t++) {
+      const s = d0 * this.w3[t * 2] + d1 * this.w3[t * 2 + 1] + dV * this.wv[t];
+      d2[t] = s * (1 - this.hid2[t] * this.hid2[t]);
+      if (d2[t] === 0) continue;
+      this.gb2[t] += d2[t];
+      this.gwv[t] += dV * this.hid2[t];
+      for (let i = 0; i < N_H1; i++) this.gw2[i * N_H2 + t] += d2[t] * this.hid1[i];
+    }
+    // —— hid1 梯度 ——
+    const d1s = new Float32Array(N_H1);
+    for (let i = 0; i < N_H1; i++) {
+      let s = 0;
+      for (let t = 0; t < N_H2; t++) s += d2[t] * this.w2[i * N_H2 + t];
+      d1s[i] = s * (1 - this.hid1[i] * this.hid1[i]);
+      if (d1s[i] === 0) continue;
+      this.gb1[i] += d1s[i];
+      for (let k = 0; k < N_IN; k++) this.gw1[k * N_H1 + i] += d1s[i] * f[k];
     }
   }
 
   zeroGrad() {
-    this.gw1.fill(0); this.gb1.fill(0); this.gw2.fill(0); this.gb2.fill(0); this.gwv.fill(0); this.gbv = 0;
+    this.gw1.fill(0); this.gb1.fill(0); this.gw2.fill(0); this.gb2.fill(0); this.gw3.fill(0); this.gb3.fill(0); this.gwv.fill(0); this.gbv = 0;
   }
 
   /** Adam 步（梯度均值化 + 全局 L2 裁剪，对齐离线 stepAdam） */
@@ -320,7 +350,7 @@ function evaluate(policy: FlightPolicy) {
 function evalGate(): { passed: boolean; metrics: EvalMetrics; weights?: Float32Array; reason?: string } {
   // ④ 输出范围校验（NaN/溢出）—— 坏权重直接回滚
   const flat = net.flat();
-  for (let i = 0; i < 98; i++) {
+  for (let i = 0; i < FLAT_LEN; i++) {
     if (!Number.isFinite(flat[i]) || Math.abs(flat[i]) > 50) {
       net.copyFrom(prod);
       return { passed: false, metrics: emptyMetrics(), reason: '④ NaN/溢出' };

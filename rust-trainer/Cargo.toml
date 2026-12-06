@@ -1,0 +1,24 @@
+[package]
+name = "pwb-trainer"
+version = "1.14.0"
+edition = "2021"
+description = "pixel-world-box-v2 神经智能体超级训练器（原生离线后训练：单位三头蒸馏 + 战或逃 PPO + 文明皮层基础模型 RL）"
+publish = false
+
+[[bin]]
+name = "neuro"
+path = "src/bin/neuro.rs"
+
+[[bin]]
+name = "cortex"
+path = "src/bin/cortex.rs"
+
+[lib]
+name = "pwb_trainer"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

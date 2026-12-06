@@ -729,7 +729,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 15) throw new Error('wbcore v15 mismatch'); // v1.13.0：emerge.rs 三通道（senescence/range/band_scan）+ TACW 战术演化核 + USCAR/UEXIL 真相列；v1.10.0：网格改读 BKLX/BKLY tick 顶快照 + 内核出生 NaN（跨路径根因十三）；v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
+        if (ex.wb_version() !== 16) throw new Error('wbcore v16 mismatch'); // v1.14.0：NeuroCore-2 双隐层（NEUW 段 2048→6144：ACC@0 STANCE@1408 FBC@2816 FRL@4096）；v1.13.0：emerge.rs 三通道（senescence/range/band_scan）+ TACW 战术演化核 + USCAR/UEXIL 真相列；v1.10.0：网格改读 BKLX/BKLY tick 顶快照 + 内核出生 NaN（跨路径根因十三）；v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
         // v1.8.0 P2.1：ACT 事件流自描述校验（内核表 vs TS act-protocol.ts —— 陈旧 wasm 零存活窗口）
         const actErr = verifyActProtocol(ex.wb_act_proto(), ex.wb_act_schema_len(), (i) => ex.wb_act_schema(i));
         if (actErr) throw new Error(`wbcore ACT 协议不匹配：${actErr}`);
@@ -1277,18 +1277,20 @@ class WbBatch {
       this.traitsKeyCache = tkSig;
     }
 
-    // —— 神经权重（版本变化时重灌：ACC@0 STANCE@256 FLIGHT@576 RL@768）——
+    // —— 神经权重（版本变化时重灌：NeuroCore-2 双隐层 ACC@0 STANCE@1408 FBC@2816 FRL@4096）——
     const heads = neuroHeadsSnapshot();
     if (heads.version !== this.weightsVersion) {
-      const nw = this.cF64(OFF_NEUW, 2048);
-      const put = (base: number, h: { nIn: number; nH: number; nOut: number; w1: Float32Array; b1: Float32Array; w2: Float32Array; b2: Float32Array }) => {
+      const nw = this.cF64(OFF_NEUW, 6144);
+      const put = (base: number, h: { nIn: number; nH1: number; nH2: number; nOut: number; w1: Float32Array; b1: Float32Array; w2: Float32Array; b2: Float32Array; w3: Float32Array; b3: Float32Array }) => {
         let k = 0;
-        for (let i = 0; i < h.nIn * h.nH; i++) nw[base + k++] = h.w1[i];
-        for (let t = 0; t < h.nH; t++) nw[base + k++] = h.b1[t];
-        for (let t = 0; t < h.nH * h.nOut; t++) nw[base + k++] = h.w2[t];
-        for (let j = 0; j < h.nOut; j++) nw[base + k++] = h.b2[j];
+        for (let i = 0; i < h.nIn * h.nH1; i++) nw[base + k++] = h.w1[i];
+        for (let t = 0; t < h.nH1; t++) nw[base + k++] = h.b1[t];
+        for (let i = 0; i < h.nH1 * h.nH2; i++) nw[base + k++] = h.w2[i];
+        for (let t = 0; t < h.nH2; t++) nw[base + k++] = h.b2[t];
+        for (let t = 0; t < h.nH2 * h.nOut; t++) nw[base + k++] = h.w3[t];
+        for (let j = 0; j < h.nOut; j++) nw[base + k++] = h.b3[j];
       };
-      put(0, heads.acc); put(256, heads.stance); put(576, heads.flight); put(768, heads.rl);
+      put(0, heads.acc); put(1408, heads.stance); put(2816, heads.flight); put(4096, heads.rl);
       const ctl = this.cU8(OFF_NCTL, 1);
       ctl[0] = (neuroStats.enabled ? 1 : 0) | ((neuroStats.flightMode === 'rl' ? 1 : 0) << 1);
       this.weightsVersion = heads.version;

@@ -14,7 +14,7 @@
 //      基线序列连续 3 次下滑且累计 >0.015 → 温水煮青蛙警报 + 自动回滚
 //   Q4 中途关游戏：上线即持久化（先写 localStorage 成功再切换权重，失败则不上线）；
 //      未完成候选/经验直接丢弃（训练无状态，只损失一次迭代 —— 预期行为）
-//   Q5 快照存储：98 参 + 元数据 ≈1.2KB/份 × 5 份 < 8KB（localStorage 5MB 的 0.2%）；
+//   Q5 快照存储：1162 参 + 元数据 ≈6KB/份 × 5 份 < 30KB（localStorage 5MB 的 0.6%）；
 //      quota 异常 → 降级内存快照 + console.warn（不阻断游戏）
 //   Q6 与离线脚本共存：localStorage 记录离线权重指纹（trainedAt|divWinRate）——
 //      离线重训后指纹不匹配 → 在线增量自动作废，回退新基线
@@ -42,7 +42,7 @@ const DRIFT_ALERT_COUNT = 3; // 基线连续下滑次数 → 退化警报
 const DRIFT_ALERT_SUM = 0.015; // 基线累计下滑量阈值
 
 interface Snapshot {
-  weights: number[]; // 98
+  weights: number[]; // FLAT_LEN（NeuroCore-2 双隐层 1162）
   at: number; // Date.now()
   promoteIdx: number; // 第几次上线
   divWinRate: number;
@@ -168,27 +168,35 @@ function ensureWorker(): Worker {
 }
 
 // ============================ 上线 / 回滚 ============================
-function weightsToFlat(w: { w1: Float32Array; b1: Float32Array; w2: Float32Array; b2: Float32Array }): Float32Array {
-  const out = new Float32Array(98);
-  out.set(w.w1, 0);
-  out.set(w.b1, 72);
-  out.set(w.w2, 80);
-  out.set(w.b2, 96);
+/** NeuroCore-2 双隐层平铺布局：w1(288) b1(32) w2(768) b2(24) w3(48) b3(2) = 1162 */
+const FLAT_LEN = 9 * 32 + 32 + 32 * 24 + 24 + 24 * 2 + 2;
+const O_W1 = 0;
+const O_B1 = 9 * 32;
+const O_W2 = O_B1 + 32;
+const O_B2 = O_W2 + 32 * 24;
+const O_W3 = O_B2 + 24;
+const O_B3 = O_W3 + 24 * 2;
+
+function weightsToFlat(w: { w1: Float32Array; b1: Float32Array; w2: Float32Array; b2: Float32Array; w3: Float32Array; b3: Float32Array }): Float32Array {
+  const out = new Float32Array(FLAT_LEN);
+  out.set(w.w1, O_W1);
+  out.set(w.b1, O_B1);
+  out.set(w.w2, O_W2);
+  out.set(w.b2, O_B2);
+  out.set(w.w3, O_W3);
+  out.set(w.b3, O_B3);
   return out;
 }
 
 function flatToWeights(flat: ArrayLike<number>) {
-  const w1 = Float32Array.from(flat instanceof Float32Array ? flat.subarray(0, 72) : Array.from(flat).slice(0, 72));
-  const b1 = Float32Array.from(flat instanceof Float32Array ? flat.subarray(72, 80) : Array.from(flat).slice(72, 80));
-  const w2 = Float32Array.from(flat instanceof Float32Array ? flat.subarray(80, 96) : Array.from(flat).slice(80, 96));
-  const b2 = Float32Array.from(flat instanceof Float32Array ? flat.subarray(96, 98) : Array.from(flat).slice(96, 98));
-  return { w1, b1, w2, b2 };
+  const sub = (a: number, b: number) => Float32Array.from(flat instanceof Float32Array ? flat.subarray(a, b) : Array.from(flat).slice(a, b));
+  return { w1: sub(O_W1, O_B1), b1: sub(O_B1, O_W2), w2: sub(O_W2, O_B2), b2: sub(O_B2, O_W3), w3: sub(O_W3, O_B3), b3: sub(O_B3, FLAT_LEN) };
 }
 
 /** 评估门通过 → 上线（先持久化成功再热切换，保证「已上线必已持久化」） */
 function confirmPromote(flat: Float32Array, m: { mustFlee: number; mustFight: number; divWinRate: number; ret: number }) {
   // ④ 主线程侧再校验一次（双保险）
-  for (let i = 0; i < 98; i++) {
+  for (let i = 0; i < FLAT_LEN; i++) {
     if (!Number.isFinite(flat[i]) || Math.abs(flat[i]) > 50) return;
   }
   // 快照当前生产权重（回滚点）—— 上线前的旧权重
@@ -312,12 +320,12 @@ export function restore() {
       console.info('[online-train] 检测到离线权重更新，在线增量已重置');
       return;
     }
-    if (data.currentWeights && data.currentWeights.length === 98) {
+    if (data.currentWeights && data.currentWeights.length === FLAT_LEN) {
       if (setFlightRLWeights(flatToWeights(data.currentWeights))) {
         currentWeights = data.currentWeights;
       }
     }
-    snapshots = Array.isArray(data.snapshots) ? data.snapshots.filter((s) => Array.isArray(s.weights) && s.weights.length === 98) : [];
+    snapshots = Array.isArray(data.snapshots) ? data.snapshots.filter((s) => Array.isArray(s.weights) && s.weights.length === FLAT_LEN) : [];
     promoteCount = data.promoteCount ?? 0;
     if (data.intensity && data.intensity in INTENSITY_HYPER) onlineStats.intensity = data.intensity;
     onlineStats.baselines = data.baselines ?? [];

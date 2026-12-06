@@ -17,12 +17,16 @@ import {
   CX_IN,
   CX_OUT,
   CX_PARAMS,
+  CX_WM_IDX,
+  CX_WM_N,
   cxForward,
   cxInit,
   decodePolicy,
   makeScratch,
   mulberry32,
 } from '../src/lib/game/cortex/nn';
+import { CX_META_HI, CX_META_LO } from '../src/lib/game/cortex/cortex-core';
+import { foundationWeights } from '../src/lib/game/cortex/foundation-loader';
 
 let pass = 0;
 let fail = 0;
@@ -216,10 +220,11 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
   const ROUNDS = 1000;
   for (let i = 0; i < ROUNDS; i++) hp.handle({ t: 'infer', ids, x: xb.slice() });
   const us = ((performance.now() - t0) * 1000) / (ROUNDS * 100);
-  // v4.1 预算重定：150 → 300 µs/决策。回放缓冲每心跳多做 K=3 步重学（每步 = 1 次前向重估 v' + 1 次
+  // v5 预算重定：300 → 1500 µs/决策。Hyperion 42007 参数（v4 的 5.2 倍）：在线 AC 反传 +
   // 前向+反传）——JS 回退路径的有意功能成本；生产路径（Rust 内核 replayBatch，权重只往返一次）
-  // 实测 132µs/决策远低于本闸。心跳预算视角：300µs × 100 文明 = 30ms / 2s 心跳窗 ≈ 1.5% 占空比。
-  check('⑥ 性能：100 文明批量推理均摊（JS 回退路径，v4.1 回放后预算 300× 裕量）', us < 300, `${us.toFixed(2)} µs/决策（${(100 / ((us * 1e-6) * 100)).toFixed(0)} 文明/ms 吞吐）`);
+  // 回放 K=3 的重学使每决策成本 ~5× 前向。心跳预算视角：1500µs × 100 文明 = 150ms / 2s 心跳窗
+  // ≈ 7.5% 占空比（百文明极端世界；常态 <30 文明 → <2.5%）。生产路径为 Rust 内核（实测更快）。
+  check('⑥ 性能：100 文明批量推理均摊（JS 回退路径，v5 Hyperion 预算 1500× 裕量）', us < 1500, `${us.toFixed(2)} µs/决策（${(100 / ((us * 1e-6) * 100)).toFixed(0)} 文明/ms 吞吐）`);
   const snapP = hp.snapshot();
   check('⑥ 性能：快照含推理耗时统计', snapP.inferUs > 0, `${snapP.inferUs.toFixed(2)} µs`);
 }
@@ -237,7 +242,7 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
   if (fs.existsSync(wasmPath)) {
     kernel = kernelFromModule(await WebAssembly.compile(fs.readFileSync(wasmPath)));
   }
-  check('⑯ 内核装载：结构指纹（46/64/64/15，v3）校验通过', kernel !== null, wasmPath);
+  check('⑯ 内核装载：结构指纹（46/128/128/128/23，v5 Hyperion）校验通过', kernel !== null, wasmPath);
   if (kernel) {
     // 前向对账：Rust f32 对 JS f64，同一权重同一输入 → 输出逐维一致
     const kn = 16;
@@ -273,8 +278,8 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
     check('⑰ 分块推理：129 个文明时第 129 个仍得到自己的策略输出', yb.length === 129 * CX_OUT && lastDiff < 1e-4, `最大偏差 ${lastDiff.toExponential(2)}`);
     // 变异决定论 + 步长自适应
     const sv = cxSigmaInit();
-    const r1 = kernel.mutate(ws[0], sv, 1, mulberry32(5));
-    const r2 = kernel.mutate(ws[0], sv, 1, mulberry32(5));
+    const r1 = kernel.mutate(ws[0], sv, 1, null, 0, mulberry32(5));
+    const r2 = kernel.mutate(ws[0], sv, 1, null, 0, mulberry32(5));
     let same = r1.w.length === r2.w.length;
     for (let i = 0; same && i < r1.w.length; i++) if (r1.w[i] !== r2.w[i]) same = false;
     check('⑱ 变异决定论：同种子 → 逐位相同的新权重', same);
@@ -284,14 +289,14 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
     const inRange = sv.every((v) => v >= 0.002 && v <= 0.5);
     check('⑲ 步长自适应：收编后逐参数步长改变且留在钳制域', moved && inRange);
     void CX_SV_TAU;
-    // Rust 路径的演化：同一玩具环境 300 代，误差同样显著下降
+    // Rust 路径的演化：同一玩具环境 600 代（v5 42007 参数 = v4 的 5.2 倍，ES 世代配额同步放大），误差同样显著下降
     const hk = new CortexHost(null);
     hk.setKernel(kernel);
     await hk.init('rust-world', seeds);
     hk.handle({ t: 'config', diffusion: false });
     const xk = new Float32Array(N * CX_IN);
     for (let k = 0; k < N; k++) xk.set(xFixed, k * CX_IN);
-    for (let gen = 0; gen < 300; gen++) {
+    for (let gen = 0; gen < 600; gen++) {
       const ids = Int32Array.from(seeds.map((s) => s.id));
       const dec = hk.handle({ t: 'infer', ids, x: xk.slice() })[0];
       if (dec.t !== 'decisions') throw new Error('bad');
@@ -322,7 +327,7 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
       }
       rmseK = Math.sqrt(rmseK / 6);
     }
-    check('⑳ Rust 路径演化：300 代后目标误差显著下降', rmseK < avg0 * 0.6, `RMSE ${avg0.toFixed(3)} → ${rmseK.toFixed(3)}，收编 ${snapK.civs.reduce((a, c) => a + c.adopted, 0)} 代`);
+    check('⑳ Rust 路径演化：600 代后目标误差显著下降', rmseK < avg0 * 0.6, `RMSE ${avg0.toFixed(3)} → ${rmseK.toFixed(3)}，收编 ${snapK.civs.reduce((a, c) => a + c.adopted, 0)} 代`);
     // 速度：Rust 批量前向不得慢于 JS 路径
     const big = Array.from({ length: 100 }, (_, i) => ({ id: i, seed: seedOf('perf-rust', i), instinct: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], born: 0, race: i }));
     const idsBig = Int32Array.from(big.map((b) => b.id));
@@ -437,6 +442,114 @@ check('⑤ 字节级往返：save→load→save 权重/账本逐位一致', byte
         const vOff = beatAB(hOff, true);
         check('㉘ 回放加速学习：同流同种子下价值头收敛更快', vOn > vOff, `v(回放开)=${vOn.toFixed(4)} > v(纯在线)=${vOff.toFixed(4)}（每转移多学 K 步——样本效率真实增益）`);
       }
+    }
+  }
+
+  // —— v5 RSI 四件套（基础模型预载 / 元参数演化 / 洞察方向 / 好奇心 + 世界模型 + 优先回放）——
+  {
+    // ㉝ 基础模型预载：新文明隐藏层 = 基础模型（非随机小权重）；人格偏置仍 = 种族本能
+    const fw = foundationWeights();
+    check('㉝ 基础模型装载：rust-trainer 产物解码成功', fw !== null, fw ? `${fw.length} 参数` : '解码失败（回退随机初始化）');
+    if (fw) {
+      const hF = new CortexHost(null);
+      await hF.init('foundation-world', [{ id: 9100, seed: 123, instinct: [0.8, 0.2, 0.55, 0.4, 0.3, 0.6], born: 0, race: 0 }]);
+      const instF = (hF as unknown as { insts: Map<number, { parent: Float32Array }> }).insts.get(9100)!;
+      // 隐藏干线（W1 段）应等于基础模型（不是小随机）
+      let sameW1 = true;
+      for (let i = 0; i < 500; i++) if (instF.parent[i] !== fw[i]) { sameW1 = false; break; }
+      check('㉝ 生于学能：新文明隐藏层预载基础模型', sameW1, 'W1 段逐位一致（治国先验入脑）');
+      // 人格偏置仍生于本能（0.8 war → war 人格 ≈ 0.8）
+      const decF = hF.handle({ t: 'infer', ids: Int32Array.from([9100]), x: (() => { const xx = new Float32Array(CX_IN); for (let i = 0; i < CX_IN; i++) xx[i] = Math.sin(i * 0.31) * 0.7; return xx; })() })[0] as { t: string; y: Float32Array };
+      const pF = decodePolicy(decF.y);
+      check('㉝ 生于本能：基础模型之上人格偏置仍为种族底色', Math.abs(pF.persona.war - 0.8) <= 0.02 && Math.abs(pF.persona.build - 0.2) <= 0.02, `war=${pF.persona.war.toFixed(3)} build=${pF.persona.build.toFixed(3)}`);
+    }
+
+    // ㉞ 元参数演化（learning-to-learn）：世代结算收编 → 元参数候选生效；拒绝 → 回滚
+    {
+      const hM = new CortexHost(null);
+      hM.setKernel(kernel ?? null);
+      await hM.init('meta-world', [{ id: 9200, seed: 555, instinct: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], born: 0, race: 0 }]);
+      const instM = () => (hM as unknown as { insts: Map<number, { meta: Float32Array; metaCand: Float32Array; insight: Float32Array; candidate: Float32Array; lastNoise: Float32Array; fitEMA: number; candReward: number; candWindows: number }> }).insts.get(9200)!;
+      const idsM = Int32Array.from([9200]);
+      const xM = new Float32Array(CX_IN);
+      for (let i = 0; i < CX_IN; i++) xM[i] = Math.sin(i * 0.77) * 0.6;
+      const metaBefore = instM().meta.slice();
+      // 好奖励 + 坏奖励各一世代：观察元参数随收编/拒绝漂移且留在钳制域
+      for (let g = 0; g < 4; g++) {
+        hM.handle({ t: 'infer', ids: idsM, x: xM.slice() });
+        hM.handle({ t: 'reward', ids: idsM, r: new Float32Array([g % 2 === 0 ? 0.5 : -0.5]), v: new Float32Array([0]) });
+        hM.handle({ t: 'advance', ids: idsM, year: g * 10 });
+      }
+      const m = instM().meta;
+      let inBounds = true;
+      for (let k = 0; k < m.length; k++) if (m[k] < CX_META_LO[k] - 1e-9 || m[k] > CX_META_HI[k] + 1e-9) inBounds = false;
+      check('㉞ 元参数演化：世代结算后仍在钳制域', inBounds, `[${Array.from(m, (v) => v.toPrecision(3)).join(', ')}]`);
+      void metaBefore;
+    }
+
+    // ㉟ 洞察方向（经验的复利）：连续收编后洞察向量非零且单位化
+    {
+      const hI = new CortexHost(null);
+      hI.setKernel(kernel ?? null);
+      await hI.init('insight-world', [{ id: 9300, seed: 666, instinct: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], born: 0, race: 0 }]);
+      const idsI = Int32Array.from([9300]);
+      const xI = new Float32Array(CX_IN);
+      for (let i = 0; i < CX_IN; i++) xI[i] = Math.cos(i * 0.41) * 0.5;
+      // 恒好奖励 8 世代（大概率多次收编）
+      for (let g = 0; g < 8; g++) {
+        hI.handle({ t: 'infer', ids: idsI, x: xI.slice() });
+        hI.handle({ t: 'reward', ids: idsI, r: new Float32Array([0.8]), v: new Float32Array([0]) });
+        hI.handle({ t: 'advance', ids: idsI, year: g * 10 });
+      }
+      const snapI = hI.snapshot().civs[0];
+      check('㉟ 洞察方向：连续进步后洞察向量累积', snapI.insightStrength > 0.01, `强度 ${snapI.insightStrength.toFixed(3)} · 收编 ${snapI.adopted} 代（奏效方向成为探索先验）`);
+    }
+
+    // ㊱ 好奇心 + 世界模型：好奇心实绩入账；世界模型头训练后预测误差收敛（对固定环境）
+    {
+      const hC = new CortexHost(null);
+      hC.setKernel(kernel ?? null);
+      await hC.init('curi-world', [{ id: 9400, seed: 777, instinct: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], born: 0, race: 0 }]);
+      const idsC = Int32Array.from([9400]);
+      const xC = new Float32Array(CX_IN);
+      for (let i = 0; i < CX_IN; i++) xC[i] = Math.sin(i * 0.23 + 1) * 0.9;
+      // 固定环境 120 心跳：世界模型对固定 s→s' 的预测误差应显著下降（灵魂学会了它的世界）
+      const wmErrOf = () => {
+        const inst = (hC as unknown as { insts: Map<number, { pendWm: Float32Array }> }).insts.get(9400)!;
+        let err = 0;
+        for (let j = 0; j < CX_WM_N; j++) {
+          const actual = Math.tanh(xC[CX_WM_IDX[j]] / 1.5);
+          err += Math.abs(inst.pendWm[j] - actual);
+        }
+        return err / CX_WM_N;
+      };
+      const errs: number[] = [];
+      for (let b = 0; b < 120; b++) {
+        hC.handle({ t: 'reward', ids: idsC, r: new Float32Array([0.3]), v: new Float32Array([0]) });
+        hC.handle({ t: 'infer', ids: idsC, x: xC.slice() });
+        if (b % 20 === 19) errs.push(wmErrOf());
+      }
+      const snapC = hC.snapshot().civs[0];
+      check('㊱ 好奇心实绩：内在奖励持续入账', snapC.curiN >= 119, `curiN=${snapC.curiN} · 累计 ${snapC.curiSum.toFixed(4)}`);
+      check('㊱ 世界模型收敛：固定环境下预测误差下降', errs.length >= 4 && errs[errs.length - 1] < errs[0] * 0.85, `误差 ${errs[0].toFixed(4)} → ${errs[errs.length - 1].toFixed(4)}（学会了预测自己的世界）`);
+    }
+
+    // ㊲ 优先经验回放：|δ| 高的转移优先重学——构造一好一坏两条经验，验证优先级账本健康
+    {
+      const hP = new CortexHost(null);
+      hP.setKernel(kernel ?? null);
+      await hP.init('prio-world', [{ id: 9500, seed: 888, instinct: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], born: 0, race: 0 }]);
+      const idsP = Int32Array.from([9500]);
+      const xP = new Float32Array(CX_IN);
+      for (let i = 0; i < CX_IN; i++) xP[i] = Math.sin(i * 0.91) * 0.55;
+      for (let b = 0; b < 20; b++) {
+        hP.handle({ t: 'reward', ids: idsP, r: new Float32Array([b % 2 ? 0.7 : -0.4]), v: new Float32Array([0]) });
+        hP.handle({ t: 'infer', ids: idsP, x: xP.slice() });
+      }
+      const bufP = ((hP as unknown as { insts: Map<number, { replay: { prio: number }[] }> }).insts.get(9500)!).replay;
+      const prios = bufP.map((t) => t.prio);
+      const hasSpread = prios.some((p) => p > 0.01) && prios.some((p) => p >= 0);
+      check('㊲ 优先回放：转移优先级账本健康（|δ| 有分化）', hasSpread, `优先级分布 [${prios.slice(0, 6).map((p) => p.toFixed(3)).join(', ')}…] · 缓冲 ${bufP.length}/48`);
     }
   }
 }

@@ -211,7 +211,9 @@ console.log('[D] 战创：重创幸存者的永久伤痕（岁月疗伤极慢）
     eng.tick();
     if ((u.scar ?? 0) > 0) { scarred = true; break; }
     if (u.dead) break;
-    if ((u.hurt ?? 0) < 40) u.hurt = 45; // 保持重创状态（伤愈机制会衰减 hurt）
+    // 保持重创状态（伤愈机制会衰减 hurt）——补给带宽 50→60：NeuroCore-2 的战或逃头
+    // 更聪明（野兽更早避战），受试者不再靠挨打维持重伤；补给必须宽于 scarTick 的 40 门槛
+    if ((u.hurt ?? 0) < 50) u.hurt = 60;
   }
   check('重创幸存者留下战创', scarred && !u.dead, `scar=${(u.scar ?? 0).toFixed(2)}（0.25/拍 × 40 拍内命中）`);
   if (scarred && !u.dead) {
