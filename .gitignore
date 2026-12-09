@@ -73,3 +73,6 @@ oracle-server/dsh-runtime/
 
 # dotnet 持久工具链（沙箱重置免重装；M-U28 起 .dotnet 挂项目内）
 /.dotnet/
+
+# 误伤例外：神谕本地推理 provider（local-* 规则的天敌——构建必需）
+!src/lib/oracle/local-provider.ts
