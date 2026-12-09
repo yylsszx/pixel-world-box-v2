@@ -135,9 +135,15 @@ export function buildOracleContext(eng: GameEngine): string {
 
   // —— 涌现层：动态种化新物种 + 涌现武器谱系（不可预测发展的证据链） ——
   if (eng.dynRaces.size > 0) {
+    // 【性能修复】旧版每动态物种全表扫 units（O(种×单位)≈ 64×3400=21 万次/调用）→ 一次分桶 O(单位)
+    const popByRace = new Map<number, number>();
+    for (const u of eng.units) {
+      if (u.dead) continue;
+      popByRace.set(u.race, (popByRace.get(u.race) ?? 0) + 1);
+    }
     const dyn = [...eng.dynRaces.entries()].map(([id, info]) => {
       const def = RACES[id];
-      const n = eng.units.reduce((m, u) => m + (u.dead || u.race !== id ? 0 : 1), 0);
+      const n = popByRace.get(id) ?? 0;
       return `${def?.name ?? '?'}（源自${RACES[info.parent]?.name ?? '?'}，现存${n}头${def?.dynTint ? '，头顶异色标记' : ''}）`;
     });
     L.push(`【演化奇点】种化诞生的全新物种：${dyn.join('；')}`);
@@ -228,54 +234,6 @@ function ecoLabel(s: string): string {
     default:
       return '平衡态';
   }
-}
-
-/**
- * 紧凑世界快照（v6 神谕提速核心）：agent.ts 每回合自动注入的开场实况。
- * 目标 ≈ 800 字以内——列国名/种族构成/战争对手/军团/季节全部可点名引用，
- * 模型无需第一轮调用 get_world_digest/get_kingdoms/get_wars 即可着手写操作（省 1-2 轮模型往返）。
- */
-export function buildOracleBrief(eng: GameEngine): string {
-  const year = Math.floor(eng.yearF);
-  const alive = eng.civs.filter((c) => c.alive);
-  const L: string[] = [];
-  L.push(`第${year}年·${['春', '夏', '秋', '冬'][eng.nature.season] ?? '春'}季`);
-  // 种族构成（现存的文明种族点名——写操作可直接引用）
-  const byRace = new Map<string, number>();
-  let pop = 0;
-  let wild = 0;
-  for (const u of eng.units) {
-    if (u.dead) continue;
-    const def = RACES[u.race];
-    if (!def) continue;
-    if (def.isCiv) {
-      pop++;
-      byRace.set(def.name, (byRace.get(def.name) ?? 0) + 1);
-    } else wild++;
-  }
-  const raceLine = [...byRace.entries()].map(([n, c]) => `${n}${c}`).join('·');
-  L.push(`文明${alive.length}国·人口${pop}${raceLine ? `（${raceLine}）` : ''}·野生动物${wild}·军团${eng.armies.length}支·燃烧${eng.fireSet.size}格`);
-  // 列国（前 12 强，名字精确可引用）
-  if (alive.length > 0) {
-    L.push(
-      `列国：${alive
-        .slice()
-        .sort((a, b) => b.pop - a.pop)
-        .slice(0, 12)
-        .map((c) => `${c.name}（${RACES[c.race]?.name ?? '?'}·人口${c.pop}）`)
-        .join('、')}${alive.length > 12 ? `（另有${alive.length - 12}国从略）` : ''}`,
-    );
-  } else {
-    L.push('列国：无文明国家（蛮荒或俱灭）');
-  }
-  // 战争与联盟
-  const wars = [...eng.warData.values()].filter((w) => eng.civs[w.a]?.alive && eng.civs[w.b]?.alive);
-  L.push(wars.length ? `交战：${wars.slice(0, 8).map((w) => `${eng.civs[w.a]?.name}↔${eng.civs[w.b]?.name}`).join('、')}` : '交战：无');
-  if (eng.alliances.length > 0) L.push(`联盟：${eng.alliances.map((al) => `${al.name}（${al.members.map((m) => eng.civs[m]?.name).filter(Boolean).join('、')}）`).join('；')}`);
-  // 近期纪事（3 条——最新动态锚点）
-  const recent = eng.worldEvents.slice(-3).reverse();
-  if (recent.length) L.push(`近事：${recent.map((e) => `${e.year}年${e.text}`).join('；')}`);
-  return L.join('\n');
 }
 
 /** 神谕模式 → 用户侧展示名（气泡徽章 / 快捷按钮共用） */

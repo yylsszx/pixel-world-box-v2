@@ -1,5 +1,5 @@
 // ============ 神谕 Agent 工具目录（v2 · 开发者级 Harness） ============
-// 纯数据目录（不 import 引擎）：描述 Agent 可调用的 72 个世界工具，按 L0-L6 七层组织
+// 纯数据目录（不 import 引擎）：描述 Agent 可调用的 66 个世界工具，按 L0-L6 七层组织
 // （层层向上覆盖全游戏：世界内核 → 生命单位 → 文明王国 → 战争外交 → 神力天灾 → 机制热插拔 → 元控制）。
 // 执行器：bridge.ts（23 个基础工具）+ bridge-ext.ts（扩展工具，default 分支委托 runExt）。
 // 分层清单 TOOL_LAYERS 与下方注释分组必须一致（get_introspection 依赖它绘制能力地图）。
@@ -426,6 +426,11 @@ export const AGENT_TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'get_techs',
+    desc: '科技树查询：列出各国已研科技数/在研项与进度/当前可研究科技清单（civ_control complete_tech 的正向配套——先查后赐）',
+    args: {},
+  },
+  {
     name: 'civ_control',
     desc: '王国操控八式：create 建国（race+x/y，缺省落点=随机陆地；自带 6 名开国民众）/ rename 改国名（≤16字）/ newKing 换君主（newKing ≤12字）/ destroy 灭国 / setgov 政体革命（0 部落/1 君主/2 神权/3 共和/4 帝国）/ gold 赐财 / knowledge 赐知识（amount 累加，clamp 0..999999）/ complete_tech 秒研科技',
     args: {
@@ -497,11 +502,11 @@ export const AGENT_TOOLS: ToolDef[] = [
   // ————————————————— L4 神力天灾（25+ 神力/清场/宣告） —————————————————
   {
     name: 'divine_power',
-    desc: '全能神力（缺省坐标=相机中心；power 1-3 默认 2 控制强度；radius 2-16 默认 6 控制范围）：攻击系 meteor 陨石/meteor_shower 陨石雨/quake 地震/volcano 火山/lightning 天罚闪电/tornado 龙卷风/tsunami 海啸/blackhole 黑洞/wrath 神怒风暴/acid_rain 酸雨/nuke 核弹/boom 爆破/fire 天火；气候系 drought 干旱/flood 洪水/blizzard 暴风雪/sandstorm 沙暴/typhoon 台风/locust 蝗灾/famine 饥荒云/ice_age 冰川纪/rain_cloud 雨云/plague 瘟疫/river 开河/oasis 绿洲；祝福系 bless 神恩/curse 诅咒/love 爱之甘霖/heal 治疗/mutate 变异/teleport 传送（更多神力如时之凝滞/生命绽放/等离子炮请用 use_tool）',
+    desc: '全能神力（缺省坐标=相机中心；power 1-3 默认 2 控制强度；radius 2-16 默认 6 控制范围）：攻击系 meteor 陨石/meteor_shower 陨石雨/quake 地震/volcano 火山/lightning 天罚闪电/tornado 龙卷风/tsunami 海啸/blackhole 黑洞/wrath 神怒风暴/acid_rain 酸雨/nuke 核弹/boom 爆炸/plague 瘟疫/fire 天火；气候系 drought 干旱/flood 洪水/blizzard 暴风雪/sandstorm 沙暴/typhoon 台风/locust 蝗灾/famine 饥荒云/ice_age 冰川纪/rain_cloud 雨云/river 开凿河流/oasis 点化绿洲；祝福系 bless 神恩/curse 诅咒/love 爱之甘霖/heal 治疗/mutate 变异/teleport 传送。注意：风暴/云系神力有全球同时存在上限，达上限时工具会明确报错；bless/curse/heal 等区域神力在无目标区域也会报错',
     args: {
       kind: {
         type: 'string',
-        desc: '神力种类',
+        desc: '神力种类（共 32 种）',
         required: true,
         enum: [
           'meteor', 'meteor_shower', 'quake', 'volcano', 'lightning', 'tornado', 'tsunami', 'drought', 'flood',
@@ -510,28 +515,10 @@ export const AGENT_TOOLS: ToolDef[] = [
           'nuke', 'plague', 'fire', 'boom', 'river', 'oasis',
         ],
       },
-      x: { type: 'number', desc: '落点 x（省略则相机中心）' },
-      y: { type: 'number', desc: '落点 y（省略则相机中心）' },
+      x: { type: 'number', desc: '落点 x（省略则随机）' },
+      y: { type: 'number', desc: '落点 y（省略则随机）' },
       power: { type: 'number', desc: '威力 1-3，默认 2' },
       radius: { type: 'number', desc: '半径 2-16，默认 6（范围型神力用）' },
-    },
-  },
-  {
-    name: 'use_tool',
-    desc: '玩家全量工具直通车（170+ 种，与玩家工具栏完全同权）：任意生物放置（42 种：human/elf/dwarf/orc/demon/troll/dragon/angel/vampire/kraken… 用 get_tool_catalog 查全部）、地形笔刷（raise 抬升/water/sand/grass/forest/mountain/snow/ice/swamp/lava/smooth 平滑/rough 粗糙）、天灾神力（含 chrono 时之凝滞/haste 时之奔流/bloom 生命绽放/holystorm 圣光风暴/plasmacannon 等离子炮/annihilate 湮灭之光/finger 神之手指）、宝物（chest/chest2/chest3 + 102 件具体物品 item_种类名）、图鉴造物（cre:图鉴id）。回执自带实测前后变化（spawned/painted/dropped 真实计数）——绝无假成功',
-    args: {
-      tool: { type: 'string', desc: '工具 id 或中文名（如 "wolf" 或 "狼" 或 "plasmacannon"）', required: true },
-      x: { type: 'number', desc: '落点 x（省略则相机中心）' },
-      y: { type: 'number', desc: '落点 y（省略则相机中心）' },
-      params: { type: 'object', desc: '工具参数对象：count 数量/radius 半径/power 强度/duration 持续 tick（见 get_tool_catalog 各工具 params 定义，可省略用默认值）' },
-    },
-  },
-  {
-    name: 'get_tool_catalog',
-    desc: '玩家全量工具目录（use_tool 的字典）：分类 tab（智慧生物/动物/地形/天灾/神力/宝物）→ id、中文名、描述、可调参数（count/radius/power/duration 的范围与默认值）+ 图鉴造物工具清单。支持 filter 按关键词过滤',
-    args: {
-      filter: { type: 'string', desc: '按关键词过滤（如 "狼"、"时之"、"宝箱"；省略列全部）' },
-      tab: { type: 'string', desc: '按分类过滤', enum: ['creatures', 'animals', 'terrain', 'disasters', 'powers', 'items'] },
     },
   },
   {
@@ -550,34 +537,6 @@ export const AGENT_TOOLS: ToolDef[] = [
     args: {
       text: { type: 'string', desc: '宣告文本 ≤120 字', required: true },
       tone: { type: 'string', desc: '语气', enum: ['info', 'good', 'danger'] },
-    },
-  },
-  {
-    name: 'get_armies',
-    desc: '现役军团实况：番号/隶属/规模/士气/战果/位置/状态（陆军与海军军团分列）',
-    args: {},
-  },
-  {
-    name: 'army_control',
-    desc: '军团操控：form 为王国组建军团出征（可指定敌国）/ disband 解散 / morale 调节士气 0-100 / rout 强制溃败 / mobilize 全国总动员（年限默认 20）/ demobilize 解除动员 / total_war 对指定国发动灭国总体战',
-    args: {
-      action: { type: 'string', desc: '军团动作', required: true, enum: ['form', 'disband', 'morale', 'rout', 'mobilize', 'demobilize', 'total_war'] },
-      kingdom: { type: 'string', desc: '王国名（form/mobilize 等主体）', required: true },
-      id: { type: 'number', desc: '军团 id（disband/morale/rout 用，见 get_armies）' },
-      target: { type: 'string', desc: '目标敌国名（form/total_war 用，可省略=最近敌国）' },
-      value: { type: 'number', desc: 'morale 用：目标士气 0-100' },
-      years: { type: 'number', desc: 'mobilize 用：动员年限，默认 20' },
-    },
-  },
-  {
-    name: 'building_control',
-    desc: '建筑操控（跨过建造流程直接落成）：build 在坐标为指定王国落成建筑（house 住宅/tower 箭塔/farm 农田/barracks 兵营/castle 城堡/port 港口/library 图书馆/market 集市/temple 神殿/fishery 渔场/wall 城墙 + 奇观 pyramid/lighthouse/cathedral + mine 矿井/kelp 海带田/rig 石油平台）/ destroy 拆除坐标处建筑。回执带实测前后变化',
-    args: {
-      action: { type: 'string', desc: 'build/destroy', required: true, enum: ['build', 'destroy'] },
-      kind: { type: 'string', desc: 'build 用：建筑 key（house/tower/…见 desc）' },
-      kingdom: { type: 'string', desc: 'build 用：归属王国名' },
-      x: { type: 'number', desc: '坐标 x', required: true },
-      y: { type: 'number', desc: '坐标 y', required: true },
     },
   },
 
@@ -665,23 +624,6 @@ export const AGENT_TOOLS: ToolDef[] = [
     desc: '事件触发器清单（玩家布置的像素级条件触发器：条件/动作/位置/冷却/已触发次数）',
     args: {},
   },
-  {
-    name: 'trigger_control',
-    desc: '触发器操控（地雷式延迟神力，与 create_law 机制互补——像素级坐标触发）：add 布置新触发器（cond 条件 × action 动作=任意 use_tool 工具 id × 坐标）/ fire 手动引爆指定触发器 / remove 移除 / toggle 启停。条件 8 种：time 指定年份/every 每 N 年/pop 种群人口（race=-1 总人口）/kingdomPop 任一王国人口/kingdomTiles 任一王国领土/wars 战争数/fires 燃烧格/unitCount 总单位数/enter 有生物踏入区域（race=-1 任意）',
-    args: {
-      action: { type: 'string', desc: '触发器动作', required: true, enum: ['add', 'fire', 'remove', 'toggle'] },
-      name: { type: 'string', desc: 'add 用：触发器名' },
-      cond: { type: 'object', desc: 'add 用：条件对象，如 {kind:"time",year:50} / {kind:"enter",race:-1} / {kind:"pop",race:-1,count:200}' },
-      act: { type: 'string', desc: 'add 用：动作工具 id（use_tool 目录内任意工具，如 "nuke"、"wolf"、"chest3"）' },
-      x: { type: 'number', desc: 'add 用：动作中心 x' },
-      y: { type: 'number', desc: 'add 用：动作中心 y' },
-      radius: { type: 'number', desc: 'add 用：动作笔刷半径（brush 类工具生效；enter 条件检测半径）' },
-      id: { type: 'number', desc: 'fire/remove/toggle 用：触发器 id' },
-      once: { type: 'boolean', desc: 'add 用：触发一次后自毁（默认 true）' },
-      cd: { type: 'number', desc: 'add 用：触发后冷却年数（默认 0）' },
-      enabled: { type: 'boolean', desc: 'toggle 用：目标状态' },
-    },
-  },
 
   // ————————————————— L6 元控制（能力自省/存档/时间/镜头） —————————————————
   {
@@ -743,19 +685,18 @@ export const TOOL_LAYERS: { layer: string; tools: string[] }[] = [
     tools: [
       'get_kingdoms', 'get_kingdom', 'get_societal', 'get_families', 'get_history',
       'get_achievements', 'get_weapon', 'forge_divine_weapon', 'merge_kingdoms', 'civ_control', 'issue_directive',
-      'building_control',
     ],
   },
   {
     layer: 'L3 战争外交',
-    tools: ['get_wars', 'get_world_war', 'get_alliances', 'diplomacy_control', 'world_war_control', 'get_armies', 'army_control'],
+    tools: ['get_wars', 'get_world_war', 'get_alliances', 'diplomacy_control', 'world_war_control'],
   },
-  { layer: 'L4 神力天灾', tools: ['divine_power', 'use_tool', 'get_tool_catalog', 'clear_area', 'announce'] },
+  { layer: 'L4 神力天灾', tools: ['divine_power', 'clear_area', 'announce'] },
   {
     layer: 'L5 机制热插拔',
     tools: [
       'get_laws', 'set_law', 'get_params', 'get_param', 'set_param',
-      'create_law', 'manage_agent_laws', 'update_law', 'get_triggers', 'trigger_control',
+      'create_law', 'manage_agent_laws', 'update_law', 'get_triggers',
     ],
   },
   {

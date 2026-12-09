@@ -184,11 +184,19 @@ function getZAI(): Promise<Awaited<ReturnType<typeof ZAI.create>>> {
 
 async function streamBuiltin(body: AgentRequestBody): Promise<ReadableStream<Uint8Array>> {
   const zai = await getZAI();
-  const completion = await zai.chat.completions.create({
-    messages: body.messages,
-    stream: true,
-    thinking: { type: body.deep ? 'enabled' : 'disabled' },
-  });
+  // 【出错修复】builtin 通路此前无超时无中止——上游挂起时用户干等 120s 后才被客户端掐断。
+  // SDK 不接受 AbortSignal → 墙钟熔断（与 openai/anthropic 通道同 TIMEOUT_MS 口径）
+  let wallTimer: ReturnType<typeof setTimeout> | undefined;
+  const completion = await Promise.race([
+    zai.chat.completions.create({
+      messages: body.messages,
+      stream: true,
+      thinking: { type: body.deep ? 'enabled' : 'disabled' },
+    }),
+    new Promise<never>((_, rej) => {
+      wallTimer = setTimeout(() => rej(new Error(`内置神谕通道 ${Math.round(TIMEOUT_MS / 1000)}s 无响应——已熔断，请重试或改用自定义厂商`)), TIMEOUT_MS);
+    }),
+  ]).finally(() => { if (wallTimer !== undefined) clearTimeout(wallTimer); });
 
   // —— 流式：SDK stream:true 返回 OpenAI 兼容 SSE ReadableStream ——
   if (completion && typeof (completion as ReadableStream<Uint8Array>).getReader === 'function') {

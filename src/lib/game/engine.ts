@@ -3109,9 +3109,13 @@ export class GameEngine {
     this.tickCount++;
     // 渲染插值快照：记录本 tick 起始位置 → 渲染帧在 lx→x 间插值（WorldBox 式丝滑移动）
     const tS = t0;
+    // 【物理修复】parity 心跳锚点：本 tick 将被更新的单位（parity 匹配）先记下「动身前位置」
+    //  → 渲染插值跨 2 tick 恒速滑行（JS/内核双路径同口径：两侧移动都发生在 unitsTick 内）
+    const pNow = this.tickCount & 1;
     for (const u of this.units) {
       u.lx = u.x;
       u.ly = u.y;
+      if (u.parity === pNow) { u.pxl = u.x; u.pyl = u.y; u.put = this.tickCount; }
     }
     // 军旗插值快照（Task 48-B3）：行军发生在 civsTick（每 5 tick），帧间以 lax→x 插值补滑
     for (const a of this.armies) {
@@ -3125,6 +3129,8 @@ export class GameEngine {
     this.rebuildBuckets();
     const tC = performance.now();
     this.unitsTick();
+    // 【物理修复】战斗击退动量积分：内核/JS 双路径统一收口（写回之后 → 下一 tick pack2 携带入核）
+    if (this.kbSet.size > 0) this.knockbackTick();
     const tD = performance.now();
     // —— 涌现社会内核：恐慌雪崩监测（每 60 tick ≈ 1.5 年采样：峰值统计 + 雪崩事件） ——
     if (this.tickCount % 60 === 0) this.panicTick();
@@ -3363,11 +3369,31 @@ export class GameEngine {
     // 暂停时定格在终点（alpha=1），避免单位悬浮在半格位置
     this.tickAlpha = this.speed > 0 ? Math.min(1, this.acc / TICK_MS) : 1;
     const ia = this.tickAlpha;
+    const curTick = this.tickCount;
     for (const u of this.units) {
       const lx = u.lx ?? u.x;
       const ly = u.ly ?? u.y;
-      u.rx = lx + (u.x - lx) * ia;
-      u.ry = ly + (u.y - ly) * ia;
+      // 【物理修复】心跳插值：锚定「上一次心跳位置 pxl」而非上一 tick 位置 lx，插值相位
+      // 跨 2 个 tick 恒速推进 —— 半频心跳的走停锢齿（半周期静止）变为连续滑行。
+      // put=-1 哨兵（神之手抓取跟手）直读；传送级位移（>3 格）直接定格防滑行穿屏。
+      const put = u.put;
+      let a = ia;
+      if (put === -1) a = 1;
+      else if (put !== undefined) {
+        const ax = u.pxl ?? lx;
+        const ay = u.pyl ?? ly;
+        const mdx = u.x - ax;
+        const mdy = u.y - ay;
+        if (mdx * mdx + mdy * mdy > 9) a = 1;
+        else {
+          const since = (curTick - put) + ia; // 自上次心跳经过的 tick 数（含当前 tick 内进度）
+          a = since >= 2 ? 1 : since * 0.5;
+        }
+      }
+      const ax2 = u.pxl ?? lx;
+      const ay2 = u.pyl ?? ly;
+      u.rx = ax2 + (u.x - ax2) * a;
+      u.ry = ay2 + (u.y - ay2) * a;
       // —— 质感工程 v3（Task 49）：整数设备像素吸附 ——
       // Task 48-A1 的浮点亚像素绘制在低分辨率画布上触发 Canvas 抗锯齿，
       // 半透明边缘经最近邻放大后全部单位发虚（VLM 确诊「软边/重影」）。
@@ -3954,12 +3980,70 @@ export class GameEngine {
     if (WB.active() && !WBB.batchReady) WB.pack(this); // 批内核就绪后由 pack2 全量接管（Stage 1 扫描镜像停更）
   }
 
+  /** 【性能修复 v76】灾害/区域效果空间查询：4×4 网格桶圈选替代全表扫（O(E×N) → O(E×桶内)）。
+   *  桶重建于本 tick 首，unitsTick 中的移动合桶位最多滞后 1 tick（≤2 格 < 桶边 4）——
+   *  外扩 1 桶边距补差。共享草稿缓冲：禁止在消费循环内嵌套调用 unitsNear。 */
+  private _nearBuf: Unit[] = [];
+  unitsNear(x: number, y: number, r: number): readonly Unit[] {
+    const buf = this._nearBuf;
+    buf.length = 0;
+    const bw = this.bw;
+    const bh = this.bh;
+    const m = r + 4; // 1 桶边滞后余量（桶重建时刻到效果结算时刻的移动差上界）
+    const cx0 = Math.max(0, Math.floor((x - m) / 4));
+    const cx1 = Math.min(bw - 1, Math.floor((x + m) / 4));
+    const cy0 = Math.max(0, Math.floor((y - m) / 4));
+    const cy1 = Math.min(bh - 1, Math.floor((y + m) / 4));
+    for (let cy = cy0; cy <= cy1; cy++) {
+      const rowOff = cy * bw;
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const arr = this.buckets[rowOff + cx];
+        for (let k = 0; k < arr.length; k++) buf.push(arr[k]);
+      }
+    }
+    return buf;
+  }
+
   /** unitsTick 内层剖析（EMA ms）：pack2=JS→WASM 镜像打包 batch=Rust 批处理 replay=动作回放 wb=写回+收尸+bail接力 js=JS 路径（fallback） */
   uprof = { pack2: 0, batch: 0, replay: 0, wb: 0, js: 0 };
   /** 【性能 v75】≥12× 隔帧渲染标记：本帧建议跳过渲染（模拟独占帧）—— frame() 每 rAF 置位，GameCanvas 读取 */
   renderSkip = false;
   /** TEMP-48: bail 类型诊断直方图（1=船 2=涌现 3=建筑摧毁 4=商队 5=殖民建城） */
   bailKinds: Record<number, number> = {};
+  /** 【物理修复】活跃击退集合（仅被击退中的单位入集 —— O(活跃) 积分，零全表成本） */
+  private kbSet = new Set<Unit>();
+
+  /** 【物理修复】战斗击退动量积分：每 tick 衰减位移 + 通行/城墙门控（撞墙立止 —— 力学感而非穿墙）。
+   *  位置写点在 unitsTick 写回之后：JS 值存活到下一 tick 的 pack2 → 内核从被推后的位置继续模拟。
+   *  神之手/眩晕中的单位不动；飞行单位免地形门控（悬空被推）。 */
+  private knockbackTick() {
+    for (const u of this.kbSet) {
+      if (u.dead) { this.kbSet.delete(u); continue; }
+      if (u.boat || (u.grab ?? 0) > 0) { u.kvx = 0; u.kvy = 0; this.kbSet.delete(u); continue; }
+      const kvx = u.kvx ?? 0;
+      const kvy = u.kvy ?? 0;
+      const av2 = kvx * kvx + kvy * kvy;
+      if (av2 < 0.0004) { u.kvx = 0; u.kvy = 0; this.kbSet.delete(u); continue; }
+      const nx = Math.max(0.5, Math.min(W - 0.5, u.x + kvx));
+      const ny = Math.max(0.5, Math.min(H - 0.5, u.y + kvy));
+      const def = RACES[u.race];
+      if (!def) { u.kvx = 0; u.kvy = 0; this.kbSet.delete(u); continue; }
+      if (def.flying) { u.x = nx; u.y = ny; }
+      else {
+        const cur = this.terrain[idx(Math.floor(u.x), Math.floor(u.y))];
+        const swimming = cur === T.DEEP || cur === T.WATER;
+        const onMountain = cur === T.MOUNTAIN;
+        const passX = !this.wallBlocks(Math.floor(nx), Math.floor(u.y), u) && GameEngine.passTile(swimming, onMountain, this.terrain[idx(Math.floor(nx), Math.floor(u.y))]);
+        const passY = !this.wallBlocks(Math.floor(u.x), Math.floor(ny), u) && GameEngine.passTile(swimming, onMountain, this.terrain[idx(Math.floor(u.x), Math.floor(ny))]);
+        if (passX && passY) { u.x = nx; u.y = ny; }
+        else if (passX) u.x = nx;
+        else if (passY) u.y = ny;
+        else { u.kvx = 0; u.kvy = 0; this.kbSet.delete(u); continue; } // 撞墙截停：动量归零
+      }
+      u.kvx = kvx * 0.74;
+      u.kvy = kvy * 0.74;
+    }
+  }
   /** 本 tick 单位是否由 wasm 批内核接管（effectsTick 时域补偿的门控：内核接管时 JS 主循环不跑，
    *  热列直写是内核路径唯一的时间通道；batch 未就绪/回退 JS 时为 false —— 避免 JS 双心跳+热列双重叠加） */
   private _kernelTick = false;
@@ -4823,6 +4907,18 @@ export class GameEngine {
           if (gD && gD.armor > 0) dmg *= 1 - gD.armor / 100;
           enemy.hp -= dmg;
           enemy.hurt = 20;
+          // 【物理修复】击退动量：沿攻击方向把受击者推开（暴击×1.8、重击随伤害增益；
+          //  巨型滞重 ×0.3 / 侏儒轻飘 ×1.6 —— 质量感来自差异）。抓取/航海者免疫。
+          if (!enemy.boat && (enemy.grab ?? 0) <= 0 && enemy.speed !== undefined) {
+            const kdx = enemy.x - u.x;
+            const kdy = enemy.y - u.y;
+            const kd = Math.hypot(kdx, kdy) || 1;
+            const mass = enemy.trait === 'giant' ? 0.3 : enemy.trait === 'tiny' ? 1.6 : 1;
+            const kf = (crit ? 0.62 : 0.3) * Math.min(1.7, 0.45 + dmg / 24) * mass;
+            enemy.kvx = (enemy.kvx ?? 0) + (kdx / kd) * kf;
+            enemy.kvy = (enemy.kvy ?? 0) + (kdy / kd) * kf;
+            this.kbSet.add(enemy);
+          }
           this.fx('hit', (u.x + enemy.x) / 2, (u.y + enemy.y) / 2, 6);
           // 血溅：受击飞溅（原子级战斗反馈，可在画面设置中关闭）
           if (this.fxPrefs.blood && dmg >= 5 && this.rng() < 0.5) this.addBlood(enemy.x, enemy.y, false);
@@ -6808,12 +6904,42 @@ export class GameEngine {
 
   /** 单位经过地面物品时自动装备更强的（七槽位：武器/护甲/头盔/盾牌/靴/戒/符，同槽高阶替换）；
    *  肉：捕食者饥饿捡食恢复，文明单位/强盗拾取入国库（食物储备） */
+  /** 【性能修复 v76】地面物品格网索引：按格分桶（每 tick 至多重建一次 O(≤200)）——
+   *  tryPickup 从「每单位心跳全量扫 200 件」降为「查周边 3×3 格」；claimed 标记防同 tick 重复拾取 */
+  private itemGrid: Map<number, GroundItem[]> = new Map();
+  private itemGridTick = -2;
+  private buildItemGrid() {
+    this.itemGrid.clear();
+    for (const it of this.items) {
+      if (it.claimed) continue;
+      const key = (it.y | 0) * W + (it.x | 0);
+      let arr = this.itemGrid.get(key);
+      if (!arr) { arr = []; this.itemGrid.set(key, arr); }
+      arr.push(it);
+    }
+  }
+
   tryPickup(u: Unit) {
     const defR = RACES[u.race];
     const eater = defR.isCiv || u.race === R.BANDIT || (defR.predator && !defR.undead);
-    for (let i = this.items.length - 1; i >= 0; i--) {
-      const it = this.items[i];
+    if (this.itemGridTick !== this.tickCount) { this.buildItemGrid(); this.itemGridTick = this.tickCount; }
+    const pcx = u.x | 0;
+    const pcy = u.y | 0;
+    for (let oy = -1; oy <= 1; oy++) {
+      const yy = pcy + oy;
+      if (yy < 0 || yy >= H) continue;
+      for (let ox = -1; ox <= 1; ox++) {
+        const xx = pcx + ox;
+        if (xx < 0 || xx >= W) continue;
+        const cell = this.itemGrid.get(yy * W + xx);
+        if (!cell) continue;
+        for (let ci = cell.length - 1; ci >= 0; ci--) {
+      const it = cell[ci];
+      if (it.claimed) continue;
       if (Math.abs(it.x - u.x) > 0.9 || Math.abs(it.y - u.y) > 0.9) continue;
+      // 幽灵防护：物品可能已被其他路径（神谕清场/腐坏）移除而格网尚未重建 —— 拾取前验证在场
+      const ii = this.items.indexOf(it);
+      if (ii < 0) { it.claimed = true; continue; }
       // —— 肉：捕食链的地面食物（拾取即食；非捕食野生动物不捡） ——
       if (it.kind === 'meat') {
         if (!eater || (u.grab ?? 0) > 0) continue;
@@ -6825,7 +6951,8 @@ export class GameEngine {
           civ.gold = (civ.gold ?? 0) + 2; // 入国库：食物储备（集市经济口径）
           this.fx('coin', u.x, u.y - 1, 20);
         }
-        this.items.splice(i, 1);
+        it.claimed = true;
+        this.items.splice(ii, 1);
         this.fx('heart', u.x, u.y - 0.8, 18);
         continue;
       }
@@ -6851,7 +6978,8 @@ export class GameEngine {
       if (def.dmg) u.dmg += def.dmg;
       if (def.hp) { u.maxHp += def.hp; u.hp = Math.min(u.maxHp, u.hp + def.hp); }
       if (def.speedMul) u.speed *= def.speedMul;
-      this.items.splice(i, 1);
+      it.claimed = true;
+      this.items.splice(ii, 1);
       this.fx('spawn', u.x, u.y, 26);
       this.onSound?.('coin'); // 拾取叮当（42-e 接线）
       // 拾取播报：史诗/传说足够稀有时额外 toast + 纪事
@@ -6861,6 +6989,8 @@ export class GameEngine {
       }
       if (def.rarity === 4) {
         this.addEvent('loot', `${u.name}（${u.civ >= 0 ? this.civs[u.civ]?.name ?? '流浪' : RACES[u.race].name}）获得了传说之物「${def.name}」`, { x: u.x, y: u.y });
+      }
+        }
       }
     }
   }
@@ -6897,6 +7027,7 @@ export class GameEngine {
     u.y = Math.max(0.5, Math.min(H - 0.5, wy));
     u.tx = u.x; u.ty = u.y;
     u.lx = u.x; u.ly = u.y; // 插值锚点同步（指针跟手，不滑行）
+    u.pxl = u.x; u.pyl = u.y; u.put = -1; // 【物理修复】心跳插值哨兵：直读坐标（跟手不拖影）
     u.rx = u.x; u.ry = u.y;
     u.grab = 6; // 刷新抓取活性（AI 暂停窗口）
   }
@@ -7594,10 +7725,9 @@ export class GameEngine {
     }
     const swimming = cur === T.DEEP || cur === T.WATER;
     const onMountain = cur === T.MOUNTAIN;
-    // 通行判定（静态方法替代每步新建的闭包；语义与原 passable 完全一致）+ 城墙阻挡（敌方陆行单位不可逾越）
-    const wallChk = swimming ? (_x: number, _y: number) => false : (x: number, y: number) => this.wallBlocks(x, y, u);
-    const passX = !wallChk(Math.floor(nx), Math.floor(u.y)) && GameEngine.passTile(swimming, onMountain, this.terrain[idx(Math.floor(nx), Math.floor(u.y))]);
-    const passY = !wallChk(Math.floor(u.x), Math.floor(ny)) && GameEngine.passTile(swimming, onMountain, this.terrain[idx(Math.floor(u.x), Math.floor(ny))]);
+    // 通行判定（【性能修复】直接调用 wallBlocks 替代每步闭包分配 —— 语义与原 wallChk 完全一致）
+    const passX = (swimming || !this.wallBlocks(Math.floor(nx), Math.floor(u.y), u)) && GameEngine.passTile(swimming, onMountain, this.terrain[idx(Math.floor(nx), Math.floor(u.y))]);
+    const passY = (swimming || !this.wallBlocks(Math.floor(u.x), Math.floor(ny), u)) && GameEngine.passTile(swimming, onMountain, this.terrain[idx(Math.floor(u.x), Math.floor(ny))]);
     if (passX && passY) { u.x = nx; u.y = ny; }
     else if (passX) u.x = nx;
     else if (passY) u.y = ny;
@@ -12362,7 +12492,7 @@ export class GameEngine {
         e.dir += (this.rng() - 0.5) * 0.35;
         e.x = Math.max(2, Math.min(W - 3, e.x + Math.cos(e.dir) * 0.2));
         e.y = Math.max(2, Math.min(H - 3, e.y + Math.sin(e.dir) * 0.2));
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, 3.2)) {
           if (u.dead) continue;
           const d = Math.hypot(u.x - e.x, u.y - e.y);
           if (d < 3.2) {
@@ -12382,7 +12512,7 @@ export class GameEngine {
       } else if (e.kind === 'acid') {
         // 酸雨云：每 tick 腐蚀云内生物（飞行者也难幸免）+ 随机枯萎植被 + 蚀损建筑
         const ar2 = e.r * e.r; // 云盖半径平方（每 tick 常量，提出循环）
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const adx = u.x - e.x;
           const ady = u.y - e.y;
@@ -12424,7 +12554,7 @@ export class GameEngine {
           // 采样点始终在锥体（r<2.5）内 → 允许侵蚀山体形成熔岩流坡面
           if (j >= 0 && j < W * H && this.terrain[j] !== T.LAVA && !isWater(this.terrain[j])) this.setTerrain(j, T.LAVA);
         }
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, 2.5)) {
           if (u.dead) continue;
           const vdx = u.x - e.x;
           const vdy = u.y - e.y;
@@ -12458,7 +12588,7 @@ export class GameEngine {
           }
         }
         // 波前生物：溺水（非飞行/航海者）
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, waveR + 1)) {
           if (u.dead || u.boat) continue;
           const udx = u.x - e.x;
           const udy = u.y - e.y;
@@ -12474,7 +12604,7 @@ export class GameEngine {
         e.x = Math.max(2, Math.min(W - 3, e.x + Math.cos(e.dir) * 0.12));
         e.y = Math.max(2, Math.min(H - 3, e.y + Math.sin(e.dir) * 0.12));
         const br2 = e.r * e.r; // 云盖半径平方（每 tick 常量，提出循环）
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const bdx = u.x - e.x;
           const bdy = u.y - e.y;
@@ -12508,7 +12638,7 @@ export class GameEngine {
         e.x = Math.max(2, Math.min(W - 3, e.x + Math.cos(e.dir) * 0.15));
         e.y = Math.max(2, Math.min(H - 3, e.y + Math.sin(e.dir) * 0.15));
         const lr2 = e.r * e.r; // 云盖半径平方（每 tick 常量，提出循环）
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const ldx = u.x - e.x;
           const ldy = u.y - e.y;
@@ -12541,7 +12671,7 @@ export class GameEngine {
           }
         }
         const dr2 = e.r * e.r; // 穹顶半径平方（每 tick 常量，提出循环）
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const ddx2 = u.x - e.x;
           const ddy2 = u.y - e.y;
@@ -12569,7 +12699,7 @@ export class GameEngine {
         // 治疗雨中生物（微弱生命甘霖）
         if (this.rng() < 0.5) {
           const rr2 = e.r * e.r; // 云盖半径平方（提出循环）
-          for (const u of this.units) {
+          for (const u of this.unitsNear(e.x, e.y, e.r)) {
             if (u.dead) continue;
             const rdx = u.x - e.x;
             const rdy = u.y - e.y;
@@ -12600,7 +12730,7 @@ export class GameEngine {
           }
         }
         const hr2 = e.r * e.r;
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const hdx = u.x - e.x;
           const hdy = u.y - e.y;
@@ -12632,7 +12762,7 @@ export class GameEngine {
         e.y = Math.max(2, Math.min(H - 3, e.y + Math.sin(e.dir) * 0.04));
         const cr2 = e.r * e.r;
         let n = 0;
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const cdx = u.x - e.x;
           const cdy = u.y - e.y;
@@ -12696,7 +12826,7 @@ export class GameEngine {
         // —— 生灵沐春：愈伤 + 驱瘟 + 饱食（春域内无猎杀之必要 —— 丰饶本身即是和平）
         const br2 = e.r * e.r;
         let bn = 0;
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const bdx = u.x - e.x;
           const bdy = u.y - e.y;
@@ -12759,7 +12889,7 @@ export class GameEngine {
         const hr2 = e.r * e.r;
         const kernel = this._kernelTick; // 内核接管时 JS 主循环不跑 —— 热列直写是内核路径唯一的时间通道
         let hn = 0;
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const hdx = u.x - e.x;
           const hdy = u.y - e.y;
@@ -12826,7 +12956,7 @@ export class GameEngine {
             else if (t === T.FOREST && this.rng() < 0.2) this.setTerrain(j, T.GRASS);
           }
         }
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           if (Math.hypot(u.x - e.x, u.y - e.y) < e.r) {
             u.chill = 12; // 风沙迷眼：踉跄减速
@@ -12839,7 +12969,7 @@ export class GameEngine {
         e.dir += (this.rng() - 0.5) * 0.3;
         e.x = Math.max(2, Math.min(W - 3, e.x + Math.cos(e.dir) * 0.22));
         e.y = Math.max(2, Math.min(H - 3, e.y + Math.sin(e.dir) * 0.22));
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r + 1.5)) {
           if (u.dead) continue;
           const d = Math.hypot(u.x - e.x, u.y - e.y);
           if (d < e.r + 1.5) {
@@ -12884,7 +13014,7 @@ export class GameEngine {
         }
         if (e.age % 2 === 0) this.shake = Math.max(this.shake, 4);
         // 塌陷波前生物：坠落重伤
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, waveR + 0.5)) {
           if (u.dead || u.boat) continue;
           const d = Math.hypot(u.x - e.x, u.y - e.y);
           if (d >= prevR && d < waveR + 0.5 && !RACES[u.race].flying) {
@@ -12906,7 +13036,7 @@ export class GameEngine {
             if (this.fire[j] > 0) { this.fire[j] = 0; this.fireSet.delete(j); }
           }
         }
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           if (Math.hypot(u.x - e.x, u.y - e.y) < e.r) {
             const coldBorn = u.race === R.PENGUIN || u.race === R.SNOWWOLF || u.race === R.WHITEWALKER;
@@ -12918,7 +13048,7 @@ export class GameEngine {
         e.dir += (this.rng() - 0.5) * 0.22;
         e.x = Math.max(2, Math.min(W - 3, e.x + Math.cos(e.dir) * 0.12));
         e.y = Math.max(2, Math.min(H - 3, e.y + Math.sin(e.dir) * 0.12));
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           if (Math.hypot(u.x - e.x, u.y - e.y) < e.r) {
             const undead = RACES[u.race].undead;
@@ -12937,7 +13067,7 @@ export class GameEngine {
       } else if (e.kind === 'blackhole') {
         // 黑洞：时空陷阱 —— 吸引力随时间增长，末期奇点爆发湮灭
         const pullR = e.r * Math.min(1, e.age / 50 + 0.25);
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, e.r)) {
           if (u.dead) continue;
           const d = Math.hypot(u.x - e.x, u.y - e.y);
           if (d < pullR && d > 0.3) {
@@ -12950,7 +13080,7 @@ export class GameEngine {
         }
         if (e.age >= e.ttl - 1) {
           // 奇点爆发：内圈湮灭 + 焦土坑
-          for (const u of this.units) {
+          for (const u of this.unitsNear(e.x, e.y, 3.5)) {
             if (!u.dead && Math.hypot(u.x - e.x, u.y - e.y) < 3.5) u.dead = true;
           }
           for (let yy = Math.floor(e.y - 3); yy <= e.y + 3; yy++) {
@@ -12985,7 +13115,7 @@ export class GameEngine {
         if (!e.quiet) this.addEvent('meteor', '一颗燃烧的陨石轰然坠地', { x: e.x, y: e.y });
       } else if (e.kind === 'fireball' && e.age >= e.ttl) {
         // 法师火球命中：溅射伤害（法师自身免疫友军伤害规避）+ 点燃地面
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, 1.15)) {
           if (u.dead || u.race === R.MAGE) continue;
           const d = Math.hypot(u.x - e.x, u.y - e.y);
           if (d < 1.15) {
@@ -13077,7 +13207,7 @@ export class GameEngine {
         const luy = ldy / llen;
         const ldmg = e.dmg ?? 30;
         this.killCredit = e.wid ?? null;
-        for (const u of this.units) {
+        for (const u of this.unitsNear((lsx + e.x) / 2, (lsy + e.y) / 2, llen / 2 + 0.75)) {
           if (u.dead) continue;
           if (e.src !== undefined && u.civ === e.src) continue;
           const px = u.x - lsx;
@@ -13138,7 +13268,7 @@ export class GameEngine {
         const mx = (e.x0 ?? e.x) + (e.x - (e.x0 ?? e.x)) * mt;
         const my = (e.y0 ?? e.y) + (e.y - (e.y0 ?? e.y)) * mt;
         if (e.age > 6 && e.age % 12 === 0 && mt < 0.9) {
-          for (const u of this.units) {
+          for (const u of this.unitsNear(mx, my, 2.4)) {
             if (u.dead) continue;
             if (e.src !== undefined && u.civ === e.src) continue;
             if (Math.hypot(u.x - mx, u.y - my) < 2.4) {
@@ -13157,7 +13287,7 @@ export class GameEngine {
         // 等离子命中：大威力爆破 + 电磁脉冲（周遭敌军麻痹减速 + 敌军团士气崩落）
         this.killCredit = e.wid ?? null;
         this.shellBurst(e.x, e.y, e.r || 3.2, e.dmg ?? 80, true, e.src ?? -1);
-        for (const u of this.units) {
+        for (const u of this.unitsNear(e.x, e.y, (e.r || 3.2) + 2.5)) {
           if (u.dead) continue;
           if (e.src !== undefined && u.civ === e.src) continue;
           if (Math.hypot(u.x - e.x, u.y - e.y) < (e.r || 3.2) + 2.5) {
@@ -13253,7 +13383,8 @@ export class GameEngine {
       const lx = n > 1 ? x + (this.rng() - 0.5) * Math.max(2, n) : x;
       const ly = n > 1 ? y + (this.rng() - 0.5) * Math.max(2, n) : y;
       this.fx('bolt', lx, ly, 10);
-      for (const u of this.units) {
+      for (const u of this.unitsNear(lx, ly, 1.9)) {
+        if (u.dead) continue;
         const d = Math.hypot(u.x - lx, u.y - ly);
         if (d < 1.9) { u.hp -= 95 * pw; u.hurt = 30; if (u.hp <= 0) u.dead = true; }
       }
@@ -13286,7 +13417,7 @@ export class GameEngine {
   natureLightning(x: number, y: number) {
     this.onSound?.('distantThunder');
     this.fx('bolt', x, y, 10);
-    for (const u of this.units) {
+    for (const u of this.unitsNear(x, y, 1.6)) {
       if (u.dead) continue;
       const d = Math.hypot(u.x - x, u.y - y);
       if (d < 1.6) {
@@ -13462,24 +13593,28 @@ export class GameEngine {
     }
   }
 
-  spawnTornado(x: number, y: number, count = 1) {
+  spawnTornado(x: number, y: number, count = 1): number {
     const n = Math.max(1, Math.min(6, Math.floor(count)));
     const cur = this.effects.filter((e) => e.kind === 'tornado').length;
+    let spawned = 0;
     for (let k = 0; k < n; k++) {
       if (cur + k >= 6) break; // 全局上限防刷屏
       const ox = k === 0 ? 0 : (this.rng() - 0.5) * Math.max(4, n * 2);
       const oy = k === 0 ? 0 : (this.rng() - 0.5) * Math.max(4, n * 2);
       this.fx('tornado', x + ox, y + oy, 340);
+      spawned++;
     }
+    return spawned; // 【神谕真回执】真实生成数（0 = 达全世界上限 6）
   }
 
   /** 酸雨云：WorldBox 八大天灾之一 — 持续腐蚀范围内的生物/植被/建筑 */
-  acidRain(x: number, y: number, r: number, ttl = 150) {
+  acidRain(x: number, y: number, r: number, ttl = 150): boolean {
     const rr = Math.max(4, Math.min(16, r));
     const count = this.effects.filter((e) => e.kind === 'acid').length;
-    if (count >= 6) return; // 云数上限防刷屏
+    if (count >= 6) return false; // 云数上限防刷屏
     this.fx('acid', x, y, ttl, { r: rr });
     this.addEvent('acidrain', '一片酸雨云在天空凝聚，腐蚀着大地与生灵', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 6 片
   }
 
   /** 火山喷发：大地隆起火山锥 → 岩浆弹轮番轰击 + 岩浆外溢 + 火海（烈度可调） */
@@ -13525,13 +13660,14 @@ export class GameEngine {
   }
 
   /** 暴风雪：游荡的冰暴冻结大地、寒伤减速生物 */
-  blizzard(x: number, y: number, r: number, ttl = 190) {
+  blizzard(x: number, y: number, r: number, ttl = 190): boolean {
     const rr = Math.max(5, Math.min(15, r));
     const count = this.effects.filter((e) => e.kind === 'blizzard').length;
-    if (count >= 4) return;
+    if (count >= 4) return false;
     this.fx('blizzard', x, y, ttl, { r: rr });
     this.onSound?.('blizzard');
     this.addEvent('blizzard', '极寒的暴风雪降临，大地在冰霜下沉睡', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 4 场
   }
 
   /** 陨石雨：一连串陨石轮番轰击区域（陨石数可调） */
@@ -13552,33 +13688,36 @@ export class GameEngine {
   }
 
   /** 蝗灾：游荡虫群吞噬植被与农田 */
-  locust(x: number, y: number, r = 5, ttl = 240) {
+  locust(x: number, y: number, r = 5, ttl = 240): boolean {
     const count = this.effects.filter((e) => e.kind === 'locust').length;
-    if (count >= 3) return;
+    if (count >= 3) return false;
     this.fx('locust', x, y, ttl, { r: Math.max(3, Math.min(10, r)) });
     this.addEvent('locust', '黑压压的蝗群遮天蔽日，吞噬着沿途的植被', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 3 群
   }
 
   /** 干旱：灼热穹顶使大地龟裂、浅水蒸发 */
-  drought(x: number, y: number, r: number, ttl = 200) {
+  drought(x: number, y: number, r: number, ttl = 200): boolean {
     const rr = Math.max(5, Math.min(16, r));
     const count = this.effects.filter((e) => e.kind === 'drought').length;
-    if (count >= 4) return;
+    if (count >= 4) return false;
     this.fx('drought', x, y, ttl, { r: rr });
     this.addEvent('drought', '灼热的旱魃笼罩大地，河流枯竭、草木焦黄', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 4 座
   }
 
   // ---------------- 神力扩充（唤雨/祝福/诅咒/爱/突变/传送/天罚） ----------------
 
   /** 唤雨术：甘霖云浇灭火焰、洗净辐射、复苏焦土（游荡云系，与天灾对称的善意力量） */
-  rainCloud(x: number, y: number, r: number, ttl = 200) {
+  rainCloud(x: number, y: number, r: number, ttl = 200): boolean {
     WBB.touchMeta(); // Stage 3：雨云 bless/curse 列收口
     const rr = Math.max(4, Math.min(14, r));
     const count = this.effects.filter((e) => e.kind === 'rainstorm').length;
-    if (count >= 6) return; // 上限防刷屏
+    if (count >= 6) return false; // 上限防刷屏
     this.fx('rainstorm', x, y, ttl, { r: rr });
     this.addEvent('rain', '造物主唤来了甘霖，焦土将在雨水中重生', { x, y });
     this.onSound?.('heal');
+    return true; // 【神谕真回执】false = 达全世界上限 6 朵
   }
 
   /** 神恩祝福：范围内单位治疗 + 增益（伤害×1.3、缓回血、净化疫病） */
@@ -13663,12 +13802,13 @@ export class GameEngine {
   }
 
   /** 天罚风暴：怒云持续降下雷电（雷暴域，半径可调） */
-  wrathStorm(x: number, y: number, r: number, ttl = 180) {
+  wrathStorm(x: number, y: number, r: number, ttl = 180): boolean {
     const rr = Math.max(4, Math.min(14, r));
     const count = this.effects.filter((e) => e.kind === 'wrath').length;
-    if (count >= 3) return;
+    if (count >= 3) return false;
     this.fx('wrath', x, y, ttl, { r: rr });
     this.addEvent('wrath', '神怒之云聚拢，雷霆将轮番轰击大地', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 3 场
   }
 
   /** 圣光风暴：首个光明阵营神力 —— 金色圣云游荡：审判亡灵/恶魔/巨龙（圣炎灼烧），
@@ -13748,57 +13888,63 @@ export class GameEngine {
   // ---------------- 天灾扩充（沙尘暴/台风/天坑/冰河寒潮/饥荒/黑洞） ----------------
 
   /** 沙尘暴：游荡沙暴 —— 草被沙埋、生物迷失风中（沙尘减速+轻伤） */
-  sandstorm(x: number, y: number, r = 5.5, ttl = 280) {
+  sandstorm(x: number, y: number, r = 5.5, ttl = 280): boolean {
     const count = this.effects.filter((e) => e.kind === 'sandstorm').length;
-    if (count >= 3) return;
+    if (count >= 3) return false;
     this.fx('sandstorm', x, y, ttl, { r: Math.max(3, Math.min(12, r)) });
     this.addEvent('sandstorm', '遮天蔽日的沙暴席卷而来，绿意将被黄沙掩埋', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 3 场
   }
 
   /** 台风：海上气旋 —— 狂风推拽一切 + 间歇雷电（水龙卷） */
-  typhoon(x: number, y: number, r = 6, ttl = 240) {
+  typhoon(x: number, y: number, r = 6, ttl = 240): boolean {
     const count = this.effects.filter((e) => e.kind === 'typhoon').length;
-    if (count >= 3) return;
+    if (count >= 3) return false;
     this.fx('typhoon', x, y, ttl, { r: Math.max(4, Math.min(14, r)) });
     this.addEvent('typhoon', '海上升起了狂暴的台风气旋，狂风暴雨将至', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 3 场
   }
 
   /** 深渊天坑：大地环状塌陷入水（渐进式塌落 + 建筑倾覆 + 生物坠落） */
-  sinkhole(x: number, y: number, r: number) {
+  sinkhole(x: number, y: number, r: number): boolean {
     const rr = Math.max(3, Math.min(12, r));
     const count = this.effects.filter((e) => e.kind === 'sinkhole').length;
-    if (count >= 3) return;
+    if (count >= 3) return false;
     this.fx('sinkhole', x, y, 80, { r: rr });
     this.addEvent('sinkhole', '大地震颤着塌陷下去，深渊的黑暗吞噬了一切', { x, y });
     this.shake = Math.max(this.shake, 7);
     this.onSound?.('boom');
+    return true; // 【神谕真回执】false = 达全世界上限 3 处
   }
 
   /** 冰河寒潮：极寒穹顶 —— 大地冻结为雪原冰盖（静态大范围，比暴风雪更沉重） */
-  iceAge(x: number, y: number, r: number, ttl = 420) {
+  iceAge(x: number, y: number, r: number, ttl = 420): boolean {
     const rr = Math.max(6, Math.min(22, r));
     const count = this.effects.filter((e) => e.kind === 'iceage').length;
-    if (count >= 2) return;
+    if (count >= 2) return false;
     this.fx('iceage', x, y, ttl, { r: rr });
     this.addEvent('iceage', '极寒的冰河寒潮降临，冻上的一切将沉眠于冰封之下', { x, y });
     this.shake = Math.max(this.shake, 4);
+    return true; // 【神谕真回执】false = 达全世界上限 2 波
   }
 
   /** 饥荒：贫瘠之云 —— 生灵饿殍、田园荒芜（持续失血 + 农田摧残） */
-  famineCloud(x: number, y: number, r = 6, ttl = 260) {
+  famineCloud(x: number, y: number, r = 6, ttl = 260): boolean {
     const count = this.effects.filter((e) => e.kind === 'famine').length;
-    if (count >= 3) return;
+    if (count >= 3) return false;
     this.fx('famine', x, y, ttl, { r: Math.max(3, Math.min(12, r)) });
     this.addEvent('famine', '灰色的饥荒之云漂来，饿殍遍野的时世开始了', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 3 朵
   }
 
   /** 黑洞：时空陷阱 —— 吸入万物后奇点爆发湮灭（终极神罚） */
-  blackhole(x: number, y: number, r = 8, ttl = 130) {
-    this.statBlackholes++; // 成就计数：事件视界
+  blackhole(x: number, y: number, r = 8, ttl = 130): boolean {
     const count = this.effects.filter((e) => e.kind === 'blackhole').length;
-    if (count >= 2) return;
+    if (count >= 2) return false;
+    this.statBlackholes++; // 成就计数：事件视界（仅真实生成时计入）
     this.fx('blackhole', x, y, ttl, { r: Math.max(4, Math.min(16, r)) });
     this.addEvent('blackhole', '时空被撕开了一个黑洞，万物正被拉向湮灭', { x, y });
+    return true; // 【神谕真回执】false = 达全世界上限 2 个
   }
 
   /** 随机找一块可站立的陆地（传送/物种扩散用；40 次尝试） */
@@ -14018,6 +14164,9 @@ export class GameEngine {
         converted++;
       }
     }
+    // 【贴图回退修复】race 列 JS 写点收口（与 hybridizeCore 同惯例）：批内核 meta 段不重灌就会
+    // 在下一 tick writeback 把旧种族整行回写 —— 新物种外观 1-2 tick 内全部回退且永不自愈
+    WBB.touchMeta();
     // —— 独立基因池（新物种基线 = 母种漂移均值，代数清零重新棘轮） ——
     this.speciesBase.set(id, { gene: { ...avg }, gen: 0 });
     this.lastEcoPop.set(id, converted);
@@ -15360,6 +15509,7 @@ export class GameEngine {
     this.toast(barren ? '荒漠中涌出一泓清泉，绿意环绕' : '清泉在草木间闪烁', 'good');
     this.addEvent('oasis', barren ? `荒漠中诞生了一片绿洲${palms > 0 ? `，${palms} 株棕榈亭亭而立` : ''}` : '一处泉眼被点化，波光潋滟', { x: cx + 0.5, y: cy + 0.5 });
     this.onSound?.('heal');
+    return { greened, palms }; // 【神谕真回执】真实绿化/棕榈计数
   }
 
   /** 平滑笔刷：把笔刷内每格替换为 3x3 邻域出现最多的地形（众数滤波 → 海岸变圆润） */
@@ -15468,18 +15618,24 @@ export class GameEngine {
     }
   }
 
-  plagueArea(x: number, y: number, r: number) {
+  plagueArea(x: number, y: number, r: number): number {
+    let n = 0; // 【神谕真回执】真实染疫单位数
     for (const u of this.units) {
-      if (Math.hypot(u.x - x, u.y - y) < r && !RACES[u.race].undead && !(u.trait ? TRAITS[u.trait]?.immune : false)) u.infected = true;
+      if (u.dead) continue;
+      if (Math.hypot(u.x - x, u.y - y) < r && !RACES[u.race].undead && !(u.trait ? TRAITS[u.trait]?.immune : false)) { u.infected = true; n++; }
     }
+    return n;
   }
 
-  healArea(x: number, y: number, r: number) {
+  healArea(x: number, y: number, r: number): number {
+    let healed = 0; // 【神谕真回执】区域内真实受治单位数
     for (const u of this.units) {
+      if (u.dead) continue;
       if (Math.hypot(u.x - x, u.y - y) <= r) {
         u.hp = u.maxHp;
         u.infected = false;
         u.hurt = 0;
+        healed++;
       }
     }
     for (let yy = Math.floor(y - r); yy <= y + r; yy++) {
@@ -15495,6 +15651,7 @@ export class GameEngine {
     }
     this.fx('heart', x, y - 1, 36);
     this.onSound?.('heal'); // 治疗音效上报
+    return healed;
   }
 
   killArea(x: number, y: number, r: number) {
@@ -15562,7 +15719,10 @@ export class GameEngine {
             }
             if (!tgt) {
               const cands: { q: Unit; d2: number }[] = [];
-              for (const q of this.units) {
+              // 【性能修复 v76】先 40 格桶圈选（与粘性阈值同口径）—— 替代全表扫 + 全量排序；
+              // 近场无鱼时才回退全表（保持「导向远海鱼群」的旧语义，稀疏海洋不变 behavior）
+              const near = this.unitsNear(u.x, u.y, 40);
+              for (const q of near) {
                 if (q.dead || q.race === u.race) continue;
                 if (RACES[q.race].isCiv || !this.isHerbivoreRace(q.race)) continue;
                 const qx = Math.floor(q.x), qy = Math.floor(q.y);
@@ -15579,6 +15739,18 @@ export class GameEngine {
                 if (wn < 6) continue;
                 const dx = q.x - u.x, dy = q.y - u.y;
                 cands.push({ q, d2: dx * dx + dy * dy });
+              }
+              if (cands.length === 0 && near.length < this.units.length) {
+                // 近场空 → 全表回退（远海导向语义保留）
+                for (const q of this.units) {
+                  if (q.dead || q.race === u.race) continue;
+                  if (RACES[q.race].isCiv || !this.isHerbivoreRace(q.race)) continue;
+                  const qx = Math.floor(q.x), qy = Math.floor(q.y);
+                  const qj = qy * W + qx;
+                  if (!isWater(this.terrain[qj])) continue;
+                  const dx = q.x - u.x, dy = q.y - u.y;
+                  cands.push({ q, d2: dx * dx + dy * dy });
+                }
               }
               if (cands.length > 0) {
                 cands.sort((a, b) => a.d2 - b.d2);
@@ -18906,6 +19078,17 @@ export class GameEngine {
         TRAITS[t.key] = t;
       }
       this.traitSeq = Math.max(1, dynSave.traitSeq ?? 1, ...[...this.dynTraits.keys()].map((k) => parseInt(k.slice(2), 10) + 1 || 1));
+    }
+    // 【渲染冻结修复】读档双段过滤第二段：动态物种重注册可能丢弃父链断裂的物种（损坏行）——
+    // 但其单位已在头部第一段过滤时通过（旧世界同 id 种仍在 RACES）。此处再拦一次，否则
+    // RACES[u.race] 为 undefined 的单位会让 drawUnitSprite 每帧 TypeError → 整帧画面冻结/频闪。
+    if (this.units.some((u) => !RACES[u.race])) {
+      const dropped = this.units.filter((u) => !RACES[u.race]);
+      console.warn(`[applySave] 动态物种重注册后再拦 ${dropped.length} 个孤儿种族单位（race: ${[...new Set(dropped.map((u) => u.race))].join(',')}）`);
+      this.units = this.units.filter((u) => !!RACES[u.race]);
+      this.unitById.clear();
+      for (const u of this.units) this.unitById.set(u.id, u);
+      this.kbSet.clear();
     }
     // 【性能修复 v76】批内核特质表调和（旧档兼容）：历史上限 24 会让 TRAITS 总键数 36 > wasm
     // 32 槽 → 批内核永久回退 JS 慢路径（units 段 ×4.4 耗时）。保留最新 WB_MAX_DYN_TRAITS 个

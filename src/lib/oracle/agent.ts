@@ -12,12 +12,11 @@
 // 每一轮模型调用都经由 direct-client.ts 的 v6 路由（中继后端 → 本站后端 → corsDirect
 // 浏览器直连），对协议端点而言是一次无状态 SSE 请求（会话历史由客户端持有）。
 import type { AgentChatMessage, AgentToolCall, AgentToolResult, OracleProviderConfig } from './types';
-import { executeOracleTool, oracleBriefFacts } from './bridge';
+import { executeOracleTool } from './bridge';
 import { AGENT_TOOLS, type ToolArgDef } from './tools';
 import { getEngine } from '@/store/gameStore';
 import { callLocalModel } from './local-provider';
 import { routeCallModel } from './direct-client';
-import { buildOracleBrief } from '@/lib/game/oracle';
 
 /** 单条消息里携带的工具事件（面板气泡渲染用） */
 export interface OracleToolEvent {
@@ -365,7 +364,7 @@ export function suggestTools(name: string): string[] {
 
 // ============ 四 · 写操作台账与幻觉检测 ============
 
-/** 写操作工具清单（回执台账用；与 prompt 的写操作铁律同源；v5 补图鉴四写；v6 补大开放四写） */
+/** 写操作工具清单（回执台账用；与 prompt 的写操作铁律同源；v5 补图鉴四写） */
 const WRITE_TOOLS = new Set([
   'terrain_paint', 'era_control', 'spawn_creatures', 'spawn_species', 'hybridize_species', 'set_unit_attr', 'teleport_unit', 'kill_units',
   'heal_area', 'gene_control', 'spawn_item', 'cast_fx', 'civ_control', 'issue_directive',
@@ -374,17 +373,18 @@ const WRITE_TOOLS = new Set([
   'forge_divine_weapon', 'merge_kingdoms',
   'save_creation', 'edit_creation', 'delete_creation', 'edit_race',
   'save_world', 'time_control', 'camera_control',
-  'use_tool', 'army_control', 'building_control', 'trigger_control',
 ]);
 
-/** 结果压成工具回传消息体的紧凑 JSON（截断保护：单结果 6000 字符） */
-function resultJson(r: AgentToolResult): string {
+/** 【效率修复】结果分级压缩：查询类 2400 字符（大目录类 6000）—— 长任务后期每轮载荷可减半 */
+const BIG_RESULT_TOOLS = new Set(['get_params', 'get_kingdoms', 'get_introspection', 'get_laws', 'get_stats']);
+function resultJson(r: AgentToolResult, name = ''): string {
+  const cap = BIG_RESULT_TOOLS.has(name) ? 6000 : 2400;
   const s = JSON.stringify({ id: r.id, ok: r.ok, data: r.data, error: r.error });
-  if (s.length > 6000)
+  if (s.length > cap)
     return JSON.stringify({
       id: r.id,
       ok: r.ok,
-      data: String(JSON.stringify(r.data)).slice(0, 5600) + '…(截断)',
+      data: String(JSON.stringify(r.data)).slice(0, cap - 400) + '…(截断)',
       error: r.error,
     });
   return s;
@@ -439,37 +439,13 @@ async function callModel(
   return routeCallModel(provider, messages, deep, { onDelta, signal });
 }
 
-/** 会话防失控裁剪：保留首条系统提示 + 最近 59 条（中间整段丢弃）
- *  v6 效率升级：历史中较早的 tool_results 回执压成一行摘要（旧回执动辄 4-6KB，长会话时拖慢每一轮模型调用） */
+/** 会话防失控裁剪：保留首条系统提示 + 最近 59 条（中间整段丢弃） */
 function trimMessages(messages: AgentChatMessage[]): AgentChatMessage[] {
   const CAP = 60;
   if (messages.length <= CAP) return messages;
   const sys = messages[0];
   const tail = messages.slice(-(CAP - 1));
-  // 最近 6 条保留原样（模型需要完整最新回执自我纠错）；更早的 tool_results 压缩
-  const KEEP_FULL = 6;
-  const compactFrom = tail.length - KEEP_FULL;
-  const out: AgentChatMessage[] = [sys];
-  for (let i = 0; i < tail.length; i++) {
-    const m = tail[i];
-    if (i < compactFrom && m.role === 'user' && m.content.startsWith('{"tool_results"')) {
-      // 压缩：只留每个回执的 id/ok/error 与 data 首 160 字
-      try {
-        const parsed = JSON.parse(m.content) as { tool_results?: AgentToolResult[] };
-        if (Array.isArray(parsed.tool_results)) {
-          const brief = parsed.tool_results
-            .map((r) => `${r.id}:${r.ok ? '✓' : `✗${(r.error ?? '').slice(0, 60)}`}${r.ok && r.data != null ? ' ' + JSON.stringify(r.data).slice(0, 160) : ''}`)
-            .join(' | ');
-          out.push({ role: 'user', content: `{"tool_results_compact": "${brief.replace(/"/g, "'")}"}` });
-          continue;
-        }
-      } catch {
-        /* 解析失败原样保留 */
-      }
-    }
-    out.push(m);
-  }
-  return out;
+  return [sys, ...tail];
 }
 
 /** 执行一轮完整的 Agent 会话（含多轮工具循环）；永不 throw——错误进 result.error
@@ -483,7 +459,10 @@ export async function runOracleAgentTurn(
   cb: AgentTurnCallbacks = {},
   maxTurns = 400,
   deep = false,
+  /** 【效率修复】墙钟预算（ms，默认 180s）：maxTurns=400 是「事实上无限」——无预算时模型空转可挂数分钟 */
+  deadlineMs = 180_000,
 ): Promise<AgentTurnResult> {
+  const tWall = Date.now();
   const toolEvents: OracleToolEvent[] = [];
   const writeLedger: string[] = [];
   let failedWrites = 0;
@@ -510,20 +489,20 @@ export async function runOracleAgentTurn(
   const failStreak = new Map<string, number>();
   let lastProgressTurn = 0;
   let rerouteNotified = false;
-  // v6 写操作尝试计数（含失败——幻觉守卫判据从「零工具调用」收紧为「零写操作尝试」）
-  let writeAttempts = 0;
-
-  // —— v6 实时世界快照自动注入（效率核心：模型免首轮 get_world_digest/get_kingdoms 查询）——
-  const eng0 = getEngine();
-  if (eng0) {
-    messages.push({
-      role: 'user',
-      content: `【世界实况·系统自动注入】（每回合自动附加，直接引用以下数据，无需再调 get_world_digest/get_kingdoms/get_wars 等基础查询；列国名/种族名/战争对手可直接用于写操作参数）\n${buildOracleBrief(eng0)}`,
-    });
-  }
 
   for (let turn = 1; turn <= maxTurns; turn++) {
     if (cb.signal?.aborted) return { content: '', toolEvents, turns: turn - 1, error: '已中止' };
+
+    // —— 【效率修复】墙钟预算守卫：超过 deadline 强制收束（防「事实上无限」循环空转挂死） ——
+    if (Date.now() - tWall > deadlineMs) {
+      messages.push({
+        role: 'user',
+        content: `【系统】本次神谕会话已达时间预算（约 ${Math.round(deadlineMs / 1000)} 秒）。请立即基于已有工具回执给出最终回答，不要再调用任何工具：已完成了什么、还有什么没做完、建议造物主如何分步继续。`,
+      });
+      const wrap = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
+      if (wrap.content) return { content: stripLedgerEcho(stripToolBlocks(wrap.content)), toolEvents, turns: turn, reasoning: wrap.reasoning };
+      return { content: '', toolEvents, turns: turn, error: `已达时间预算（${Math.round(deadlineMs / 1000)}s）——任务较大，请分步下达`, reasoning: wrap.reasoning };
+    }
 
     // —— 无进展守卫：连续 8 轮无任何成功调用 → 注入收束指令 ——
     if (turn - lastProgressTurn > 8) {
@@ -539,7 +518,13 @@ export async function runOracleAgentTurn(
     // —— 一次模型调用（SSE 流式；空响应重试一次） ——
     let model = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
     if (!model.content && !model.err) {
+      // 【出错修复】思考型模型常只吐 reasoning 不吐正文 → 回灌「直接输出正文」指令再试（两次）
+      messages.push({ role: 'user', content: '【系统】上一条回复没有正文（可能只有思考过程）。请直接输出正文：按工具调用格式发出调用，或给出最终回答。' });
       model = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
+      if (!model.content && !model.err) {
+        messages.push({ role: 'user', content: '【系统】仍无正文。请立即输出正文回答（不要再只输出思考）。' });
+        model = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
+      }
     }
     const { content, err } = model;
     if (!content && err) return { content: '', toolEvents, turns: turn, error: err, reasoning: model.reasoning };
@@ -549,12 +534,12 @@ export async function runOracleAgentTurn(
 
     if (calls.length === 0) {
       // —— 格式纠错：疑似工具块但 JSON 坏 → 回传错误与规范模板同轮重试 ——
-      if (malformed.length > 0 && formatRetries < 2) {
+      if (malformed.length > 0 && formatRetries < 4) {
         formatRetries++;
         messages.push({ role: 'assistant', content });
         messages.push({
           role: 'user',
-          content: `【系统校验】检测到 ${malformed.length} 个疑似工具调用块，但 JSON 解析失败（尾逗号/单引号/注释/缺引号等）。首个坏块开头：${malformed[0]}。请严格按以下格式重新发出工具调用——整条回复只含一个 json 代码块，块内是合法 JSON（双引号、无尾逗号、无注释、无 JavaScript 表达式）：\n${TOOL_CALL_TEMPLATE}`,
+          content: `【系统校验】检测到 ${malformed.length} 个疑似工具调用块，但 JSON 解析失败（尾逗号/单引号/注释/缺引号等）。首个坏块开头：${malformed[0]}。请严格按以下格式重新发出工具调用——整条回复只含一个 json 代码块，块内是合法 JSON（双引号、无尾逗号、无注释、无 JavaScript 表达式）。若刚才的调用参数过长，请拆成多个小调用分步完成：\n${TOOL_CALL_TEMPLATE}`,
         });
         continue;
       }
@@ -579,17 +564,13 @@ export async function runOracleAgentTurn(
           reasoning: model.reasoning,
         };
       }
-      // v6 守卫收紧：只查不写也算未执行（旧判据 toolEvents.length===0 被「发过一个查询就声称完成写操作」绕过）
       const allWritesFailed = writeLedger.length === 0 && failedWrites > 0;
-      const zeroWriteAttempts = userAsksWrite && writeAttempts === 0 && answerClaimsDone(finalContent);
       const warnSuffix =
         userAsksWrite && toolEvents.length === 0
           ? '\n\n> ⚠ 造物主请注意：本轮没有任何工具调用回执，上述表述可能未经真实执行——请以机制管理视图/查询工具的实况为准。'
-          : zeroWriteAttempts
-            ? '\n\n> ⚠ 造物主请注意：本轮只有查询、没有任何写操作工具回执，上述「已完成」的改动未经真实执行——请让神谕真实调用写工具（可用工具目录见 get_introspection）。'
-            : allWritesFailed && answerClaimsDone(finalContent)
-              ? '\n\n> ⚠ 造物主请注意：本轮全部写操作均告失败，上述「已完成」的表述与工具回执不符——请让神谕重试或换一种方式下达指令。'
-              : '';
+          : allWritesFailed && answerClaimsDone(finalContent)
+            ? '\n\n> ⚠ 造物主请注意：本轮全部写操作均告失败，上述「已完成」的表述与工具回执不符——请让神谕重试或换一种方式下达指令。'
+            : '';
       return { content: finalContent + warnSuffix, toolEvents, turns: turn, reasoning: model.reasoning };
     }
 
@@ -598,6 +579,8 @@ export async function runOracleAgentTurn(
     const eng = getEngine();
     const results: AgentToolResult[] = [];
     for (const raw of calls) {
+      // 【出错修复】god_power 别名归一：dsh 通道用 god_power 作分发名，主循环此前认不出 → 统一映射
+      if (raw.name === 'god_power') raw.name = 'divine_power';
       const known = TOOL_DEFS.has(raw.name);
       const args = known ? repairCallArgs(raw.name, raw.args ?? {}) : (raw.args ?? {});
       let r: AgentToolResult;
@@ -623,16 +606,8 @@ export async function runOracleAgentTurn(
       results.push(withIdRes);
       toolEvents.push({ name: raw.name, args, ok: r.ok, summary: summarizeResult(withIdRes) });
       if (WRITE_TOOLS.has(raw.name)) {
-        writeAttempts++;
-        if (r.ok) {
-          writeLedger.push(ledgerLine(raw.name, withIdRes));
-          // v6 写后自动附验（效率核心：回执自带 after 实况，免去模型的复查轮——每条写指令省 1 轮模型往返）
-          // use_tool 自带 measuredChanges 实测验证，不重复附加
-          if (raw.name !== 'use_tool' && eng && typeof r.data === 'object' && r.data !== null) {
-            const post = oracleBriefFacts(eng);
-            (withIdRes as { data: Record<string, unknown> }).data = { ...(r.data as Record<string, unknown>), post };
-          }
-        } else failedWrites++;
+        if (r.ok) writeLedger.push(ledgerLine(raw.name, withIdRes));
+        else failedWrites++;
       }
       // v4 守卫记账：同签名连续失败计数 / 成功则清零并标记进展
       const sig = `${raw.name}::${JSON.stringify(args)}`;
@@ -671,7 +646,7 @@ export async function runOracleAgentTurn(
 
     // —— 结果回传：assistant 原文 + user tool_results ——
     messages.push({ role: 'assistant', content });
-    messages.push({ role: 'user', content: `{"tool_results": [${results.map(resultJson).join(',')}]}` });
+    messages.push({ role: 'user', content: `{"tool_results": [${results.map((r2, i2) => resultJson(r2, calls[i2]?.name ?? '')).join(',')}]}` });
   }
 
   // —— 事实无限的循环也不会空手而归：收束指令强制产出最终总结 ——

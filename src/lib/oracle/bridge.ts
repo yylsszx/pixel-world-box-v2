@@ -294,15 +294,19 @@ function run(eng: GameEngine, name: string, a: Record<string, unknown>): unknown
       const r = Math.max(1, Math.min(12, Math.round(num(a.radius, 3))));
       if (x < 0 || y < 0 || x >= W || y >= H) throw new Error(`坐标越界（世界为 ${W}×${H}）`);
       let n = 0;
+      let total = 0;
       const r2 = r * r;
       for (let yy = Math.max(0, y - r); yy <= Math.min(H - 1, y + r); yy++) {
         for (let xx = Math.max(0, x - r); xx <= Math.min(W - 1, x + r); xx++) {
           if ((xx - x) ** 2 + (yy - y) ** 2 > r2) continue;
+          total++;
+          if (eng.terrain[yy * W + xx] === t) continue; // 【假成功修复】同地形 no-op 不计入（setTerrain 静默跳过）
           eng.setTerrain(yy * W + xx, t);
           n++;
         }
       }
-      return { painted: n, terrain: TERRAIN_LABEL[t], at: [x, y], radius: r };
+      if (n === 0) throw new Error(`该区域 ${total} 格已全部是${TERRAIN_LABEL[t]}——没有发生任何地形改变。换一种地形或换个位置。`);
+      return { painted: n, terrain: TERRAIN_LABEL[t], at: [x, y], radius: r, unchanged: total - n };
     }
 
     case 'create_law': {
@@ -356,35 +360,6 @@ function run(eng: GameEngine, name: string, a: Record<string, unknown>): unknown
 /** 给结果补 id（agent 循环侧调用后回填） */
 export function withId(r: AgentToolResult, id: string): AgentToolResult {
   return { ...r, id };
-}
-
-/** 写操作回执自动附验用：当前世界核心事实（agent.ts 在写工具成功后并入 data.post——
- *  模型看到 after 实况即免复查轮，每条写指令省 1 轮模型往返） */
-export function oracleBriefFacts(eng: GameEngine): Record<string, unknown> {
-  const alive = eng.civs.filter((c) => c.alive);
-  const wars = [...eng.warData.values()].slice(0, 8).map((w) => {
-    const ca = eng.civs[w.a];
-    const cb = eng.civs[w.b];
-    return ca?.alive && cb?.alive ? `${ca.name}↔${cb.name}` : null;
-  }).filter(Boolean);
-  let pop = 0;
-  let wild = 0;
-  for (const u of eng.units) {
-    if (u.dead) continue;
-    if (RACES[u.race]?.isCiv) pop++;
-    else wild++;
-  }
-  return {
-    year: Math.floor(eng.yearF),
-    kingdoms: alive.length,
-    kingdomNames: alive.slice(0, 12).map((c) => c.name),
-    pop,
-    wildlife: wild,
-    armies: eng.armies.length,
-    wars: wars as unknown[],
-    alliances: eng.alliances.map((al) => al.name),
-    fires: eng.fireSet.size,
-  };
 }
 
 /** 导出给 prompt 构建/前端展示的粗网格说明（保持与 nature.ts 一致） */

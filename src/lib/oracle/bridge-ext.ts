@@ -5,13 +5,13 @@
 // 铁律：不修改引擎文件；对 41-a 并行开发的机制 v2（update_law/counters）只走防御式 unknown cast。
 import type { GameEngine } from '@/lib/game/engine';
 import { resolveRace } from '@/lib/game/agentLaws';
-import { RACES, RACE_REL_BASE, JOBS, describeCond, BUILDING_DEFS, BUILD_KINDS } from '@/lib/game/types';
-import type { Unit, Civ, Effect, CasusKind, DirectiveKind, TriggerDef, TriggerCond } from '@/lib/game/types';
-import { W, H, TOOLS, TOOL_BY_ID, RACE_TOOL, TAB_META } from '@/lib/game/constants';
+import { RACES, RACE_REL_BASE, JOBS, describeCond } from '@/lib/game/types';
+import type { Unit, Civ, Effect, CasusKind, DirectiveKind } from '@/lib/game/types';
+import { W, H } from '@/lib/game/constants';
 import { ITEM_DEFS, RARITY_META, SLOT_NAMES } from '@/lib/game/items';
 import { useGameStore } from '@/store/gameStore';
 import { ACHIEVEMENTS } from '@/lib/game/achievements';
-import { addCreation, patchCreation, removeCreation, listCreations, getCreation, describeCreation, hydrateOneItem, creationTools } from '@/lib/game/creations';
+import { addCreation, patchCreation, removeCreation, listCreations, getCreation, describeCreation, hydrateOneItem } from '@/lib/game/creations';
 import type { ItemCreation, SpeciesCreation, WeaponCreation } from '@/lib/game/creations';
 import { AGENT_TOOLS, TOOL_LAYERS } from './tools';
 
@@ -96,125 +96,6 @@ function mustUnit(eng: GameEngine, id: number): Unit {
   const u = eng.units.find((v) => v.id === id && !v.dead);
   if (!u) throw new Error(`没有 id=${id} 的在世单位（用 find_units/get_units 检索）`);
   return u;
-}
-
-// ============ use_tool 支撑层（玩家工具直通车 × 实测验证——假成功根除装置） ============
-
-/** 工具名解析：精确 id → 中文名 → 编辑距离模糊；返回 null = 完全未知 */
-function resolvePlayerTool(q: string): { id: string; label: string } | null {
-  const t = q.trim();
-  if (!t) return null;
-  // 图鉴造物工具（cre:<uid>）透传
-  if (t.startsWith('cre:')) return { id: t, label: '图鉴造物' };
-  // 精确 id
-  if (TOOL_BY_ID[t]) return { id: t, label: TOOL_BY_ID[t].label };
-  // 中文 label 精确
-  const byLabel = TOOLS.find((x) => x.label === t);
-  if (byLabel) return { id: byLabel.id, label: byLabel.label };
-  // 大小写/空格归一的 id 匹配
-  const norm = t.toLowerCase().replace(/[-\s_]/g, '');
-  const byNorm = TOOLS.find((x) => x.id.toLowerCase().replace(/[-\s_]/g, '') === norm);
-  if (byNorm) return { id: byNorm.id, label: byNorm.label };
-  // 中文名包含匹配（「狼」→「雪狼」反向不成立：取包含且最短的）
-  const byInc = TOOLS.filter((x) => x.label.includes(t)).sort((p, q2) => p.label.length - q2.label.length)[0];
-  if (byInc) return { id: byInc.id, label: byInc.label };
-  return null;
-}
-
-/** 工具名模糊建议（use_tool 打错字时的近似清单，前 5 个） */
-function suggestPlayerTools(q: string): string[] {
-  const norm = q.toLowerCase().replace(/[-\s_]/g, '');
-  if (!norm) return [];
-  const scored = TOOLS.map((x) => {
-    const idN = x.id.toLowerCase().replace(/[-\s_]/g, '');
-    const lbN = x.label;
-    let s: number;
-    if (idN === norm || lbN === q) s = 0;
-    else if (idN.includes(norm) || norm.includes(idN) || lbN.includes(q)) s = 1;
-    else {
-      // 简易编辑距离（截断至 12 字符提速）
-      const a = norm.slice(0, 12);
-      const b = idN.slice(0, 12);
-      const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
-      for (let j = 0; j <= b.length; j++) dp[0][j] = j;
-      for (let i = 1; i <= a.length; i++)
-        for (let j = 1; j <= b.length; j++)
-          dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      s = dp[a.length][b.length];
-    }
-    return { id: x.id, label: x.label, s };
-  })
-    .filter((x) => x.s <= 3)
-    .sort((p, q2) => p.s - q2.s)
-    .slice(0, 5);
-  return scored.map((x) => `${x.id}(${x.label})`);
-}
-
-interface CircleFingerprint {
-  units: number;
-  items: number;
-  fires: number;
-  buildings: number;
-  terrain: Record<number, number>;
-}
-
-/** 圆形区域实测指纹：单位/物品/火情/建筑/地形直方图（前后各拍一次 → 真实 delta） */
-function circleFingerprint(eng: GameEngine, x: number, y: number, r: number): CircleFingerprint {
-  const r2 = r * r;
-  let units = 0;
-  let items = 0;
-  const terrain: Record<number, number> = {};
-  let buildings = 0;
-  let fires = 0;
-  for (const u of eng.units) {
-    if (u.dead) continue;
-    if ((u.x - x) ** 2 + (u.y - y) ** 2 <= r2) units++;
-  }
-  for (const it of eng.items) {
-    if ((it.x - x) ** 2 + (it.y - y) ** 2 <= r2) items++;
-  }
-  for (let yy = Math.max(0, Math.floor(y - r)); yy <= Math.min(H - 1, Math.ceil(y + r)); yy++) {
-    for (let xx = Math.max(0, Math.floor(x - r)); xx <= Math.min(W - 1, Math.ceil(x + r)); xx++) {
-      if ((xx - x) ** 2 + (yy - y) ** 2 > r2) continue;
-      const i = yy * W + xx;
-      const t = eng.terrain[i];
-      terrain[t] = (terrain[t] ?? 0) + 1;
-      if (eng.building[i] > 0) buildings++;
-      if (eng.fireSet.has(i)) fires++;
-    }
-  }
-  return { units, items, fires, buildings, terrain };
-}
-
-/** 地形 id → 中文名（验证回执用；与 bridge.ts TERRAIN_LABEL 同源但独立定义避免循环依赖） */
-const TERRAIN_CN: Record<number, string> = {
-  0: '深海', 1: '浅海', 2: '沙漠', 3: '草原', 4: '森林', 5: '丘陵', 6: '山脉', 7: '雪原', 8: '岩浆', 9: '焦土', 10: '冰面', 11: '沼泽',
-};
-
-/** 前后指纹 → 人类可读的实测变化（use_tool 回执核心——「落空」绝不谎报成功） */
-function diffFingerprint(before: CircleFingerprint, after: CircleFingerprint): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  const dUnits = after.units - before.units;
-  const dItems = after.items - before.items;
-  const dFires = after.fires - before.fires;
-  const dBuilds = after.buildings - before.buildings;
-  if (dUnits !== 0) out.units = dUnits > 0 ? `+${dUnits}` : `${dUnits}`;
-  if (dItems !== 0) out.items = dItems > 0 ? `+${dItems}` : `${dItems}`;
-  if (dFires !== 0) out.fires = dFires > 0 ? `+${dFires} 格燃起` : `${dFires} 格熄灭`;
-  if (dBuilds !== 0) out.buildings = dBuilds > 0 ? `+${dBuilds}` : `${dBuilds}`;
-  const keys = new Set([...Object.keys(before.terrain), ...Object.keys(after.terrain)].map(Number));
-  const changed: string[] = [];
-  let terrainChanged = 0;
-  for (const k of keys) {
-    const d = (after.terrain[k] ?? 0) - (before.terrain[k] ?? 0);
-    if (d !== 0) {
-      terrainChanged += Math.abs(d);
-      changed.push(`${TERRAIN_CN[k] ?? `地形#${k}`}${d > 0 ? '+' + d : d}`);
-    }
-  }
-  if (changed.length > 0) out.terrain = changed.slice(0, 6).join('、') + (changed.length > 6 ? '…' : '');
-  out.terrainTilesChanged = terrainChanged;
-  return out;
 }
 function unitBrief(eng: GameEngine, u: Unit) {
   return {
@@ -590,8 +471,9 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
       const x = Math.round(clamp(num(a.x, -1), 0, W - 1));
       const y = Math.round(clamp(num(a.y, -1), 0, H - 1));
       const radius = Math.round(clamp(num(a.radius, 5), 1, 20));
-      eng.healArea(x, y, radius);
-      return { healed: true, at: [x, y], radius };
+      const n = eng.healArea(x, y, radius);
+      if (n <= 0) throw new Error('该范围内没有可治疗的单位（火焰扑灭/焦土复苏/融冰/去辐射仍会生效）');
+      return { healed: n, at: [x, y], radius };
     }
 
     case 'gene_control': {
@@ -613,8 +495,9 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
         const x = Math.round(clamp(num(a.x, rndX()), 0, W - 1));
         const y = Math.round(clamp(num(a.y, rndY()), 0, H - 1));
         const radius = Math.round(clamp(num(a.radius, 5), 1, 12));
-        eng.mutateArea(x, y, radius);
-        return { mutated: true, at: [x, y], radius };
+        const n = eng.mutateArea(x, y, radius);
+        if (n <= 0) throw new Error('该范围内没有可变异的单位');
+        return { mutated: n, at: [x, y], radius };
       }
       throw new Error('action 只支持 jump/reroll_trait/mutate_area');
     }
@@ -1034,6 +917,17 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
       };
     }
 
+    // 【开放度修复】新能力面：科技树正向查询（complete_tech 此前只能从报错里猜可研清单）
+    case 'get_techs': {
+      const civs2 = eng.civs.filter((c) => c && c.alive).slice(0, 12);
+      const out = civs2.map((c) => {
+        const avail = eng.availableTechs(c).map((t) => t.key);
+        return { kingdom: c.name, researched: (c.techs ?? []).length, researching: c.research ?? null, progress: r2(c.researchP ?? 0), available: avail.slice(0, 24) };
+      });
+      if (out.length === 0) throw new Error('当前没有存活的王国——先建一座王国（civ_control create）或放生文明生物');
+      return { civs: out };
+    }
+
     case 'civ_control': {
       const action = str(a.action).trim();
       if (action === 'create') {
@@ -1199,6 +1093,9 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
         const b = str(a.b).trim();
         if (!b) throw new Error('make_peace 需要参数 b（敌国名）');
         const cb = mustCiv(eng, b);
+        // 【假成功修复】两国本无战争时 makePeace 什么都没结束——先查战争档案再执行
+        const wk = `${Math.min(ca.id, cb.id)}-${Math.max(ca.id, cb.id)}`;
+        if (!eng.warData.has(wk)) throw new Error(`「${ca.name}」与「${cb.name}」并未处于战争状态——无需停战（可用 get_wars 查看正在进行的战争）`);
         eng.makePeace(ca.id, cb.id, str(a.text).trim().slice(0, 120) || '神谕敕令：止戈');
         return { peace: [ca.name, cb.name] };
       }
@@ -1264,36 +1161,44 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
       const power = Math.round(clamp(num(a.power, 2), 1, 3));
       const radius = Math.round(clamp(num(a.radius, 6), 2, 16));
       const at = [x, y];
+      // 【假成功修复】每种神力都带真实回执：静默上限→报错并说明上限；区域生效→真实计数（0=无目标报错）；
+      // 延迟特效→note 标注生效延迟（世界暂停时 fx 不推进——模型复查时读不到变化的原因）。
+      const DELAY_NOTE = '撞击/生效有数秒延迟（暂停时世界不推进，需恢复时间流动后复查）';
       switch (kind) {
-        case 'meteor': eng.meteor(x, y); return { cast: kind, at };
-        case 'meteor_shower': { const count = 3 + power * 3; eng.meteorShower(x, y, radius, count); return { cast: kind, at, radius, count }; }
-        case 'quake': { const m = 4.5 + power * 1.4; eng.natureQuake(x, y, m); return { cast: kind, at, magnitude: r2(m) }; }
-        case 'volcano': eng.volcano(x, y, power); return { cast: kind, at, power };
+        case 'meteor': eng.meteor(x, y); return { cast: kind, at, note: DELAY_NOTE };
+        case 'meteor_shower': { const count = 3 + power * 3; eng.meteorShower(x, y, radius, count); return { cast: kind, at, radius, count, note: DELAY_NOTE }; }
+        case 'quake': { const m = 4.5 + power * 1.4; eng.natureQuake(x, y, m); return { cast: kind, at, magnitude: r2(m), note: '震波将持续数秒（塌毁/伤亡随震级渐进）' }; }
+        case 'volcano': eng.volcano(x, y, power); return { cast: kind, at, power, note: '火山锥已隆起，岩浆弹将间歇轰击周边' };
         case 'lightning': { const n = 2 + power * 2; eng.lightning(x, y, n); return { cast: kind, at, bolts: n }; }
-        case 'tornado': { const n = 1 + (power > 2 ? 1 : 0); eng.spawnTornado(x, y, n); return { cast: kind, at, count: n }; }
-        case 'tsunami': { const lv = 4 + power * 2; eng.tsunami(x, y, lv); return { cast: kind, at, level: lv }; }
-        case 'drought': { const r = 5 + power * 2; eng.drought(x, y, r); return { cast: kind, at, radius: r }; }
-        case 'flood': eng.natureFlood(x, y); return { cast: kind, at };
-        case 'blizzard': { const r = 5 + power * 2; eng.blizzard(x, y, r); return { cast: kind, at, radius: r }; }
-        case 'sandstorm': eng.sandstorm(x, y, radius); return { cast: kind, at, radius };
-        case 'typhoon': eng.typhoon(x, y, radius); return { cast: kind, at, radius };
-        case 'acid_rain': eng.acidRain(x, y, radius); return { cast: kind, at, radius };
-        case 'locust': eng.locust(x, y, radius); return { cast: kind, at, radius };
-        case 'famine': eng.famineCloud(x, y, radius); return { cast: kind, at, radius };
-        case 'ice_age': eng.iceAge(x, y, radius); return { cast: kind, at, radius };
-        case 'sinkhole': eng.sinkhole(x, y, radius); return { cast: kind, at, radius };
-        case 'blackhole': eng.blackhole(x, y, radius); return { cast: kind, at, radius };
-        case 'wrath': eng.wrathStorm(x, y, radius); return { cast: kind, at, radius };
-        case 'curse': eng.curseArea(x, y, radius); return { cast: kind, at, radius };
-        case 'bless': eng.blessArea(x, y, radius); return { cast: kind, at, radius };
-        case 'love': eng.loveArea(x, y, radius); return { cast: kind, at, radius };
-        case 'heal': eng.healArea(x, y, radius); return { cast: kind, at, radius };
-        case 'mutate': eng.mutateArea(x, y, radius); return { cast: kind, at, radius };
-        case 'teleport': eng.teleportArea(x, y, radius); return { cast: kind, at, radius };
-        case 'rain_cloud': eng.rainCloud(x, y, radius); return { cast: kind, at, radius };
+        case 'tornado': {
+          const n = 1 + (power > 2 ? 1 : 0);
+          const spawned = eng.spawnTornado(x, y, n);
+          if (spawned <= 0) throw new Error('龙卷风已达全世界上限（6 个）——先用 get_nature 查看现存风暴，等旧风暴消散后再放');
+          return { cast: kind, at, requested: n, spawned };
+        }
+        case 'tsunami': { const lv = 4 + power * 2; eng.tsunami(x, y, lv); return { cast: kind, at, level: lv, note: '巨浪正在扩张（约 42 tick 淹没低地）' }; }
+        case 'drought': { const r = 5 + power * 2; if (!eng.drought(x, y, r)) throw new Error('干旱穹顶已达全世界上限（4 座）——稍后再放'); return { cast: kind, at, radius: r }; }
+        case 'flood': { eng.natureFlood(x, y); return { cast: kind, at, note: '洪水即刻漫延，数秒后自动退去' }; }
+        case 'blizzard': { const r = 5 + power * 2; if (!eng.blizzard(x, y, r)) throw new Error('暴风雪已达全世界上限（4 场）——稍后再放'); return { cast: kind, at, radius: r }; }
+        case 'sandstorm': { if (!eng.sandstorm(x, y, radius)) throw new Error('沙尘暴已达全世界上限（3 场）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'typhoon': { if (!eng.typhoon(x, y, radius)) throw new Error('台风已达全世界上限（3 场）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'acid_rain': { if (!eng.acidRain(x, y, radius)) throw new Error('酸雨云已达全世界上限（6 片）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'locust': { if (!eng.locust(x, y, radius)) throw new Error('蝗群已达全世界上限（3 群）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'famine': { if (!eng.famineCloud(x, y, radius)) throw new Error('饥荒之云已达全世界上限（3 朵）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'ice_age': { if (!eng.iceAge(x, y, radius)) throw new Error('冰河寒潮已达全世界上限（2 波）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'sinkhole': { if (!eng.sinkhole(x, y, radius)) throw new Error('天坑已达全世界上限（3 处）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'blackhole': { if (!eng.blackhole(x, y, radius)) throw new Error('黑洞已达全世界上限（2 个）——先观察现有黑洞走完生命周期'); return { cast: kind, at, radius }; }
+        case 'wrath': { if (!eng.wrathStorm(x, y, radius)) throw new Error('神怒风暴已达全世界上限（3 场）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'curse': { const n = eng.curseArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可被诅咒的单位——把坐标移到有生灵的地方'); return { cast: kind, at, radius, afflicted: n }; }
+        case 'bless': { const n = eng.blessArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可受祝福的单位——把坐标移到有生灵的地方'); return { cast: kind, at, radius, blessed: n }; }
+        case 'love': { const n = eng.loveArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可繁衍的生物——把坐标移到有生灵的地方'); return { cast: kind, at, radius, touched: n }; }
+        case 'heal': { const n = eng.healArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可治疗的单位（火焰扑灭/焦土复苏仍会生效）'); return { cast: kind, at, radius, healed: n }; }
+        case 'mutate': { const n = eng.mutateArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可变异的单位'); return { cast: kind, at, radius, mutated: n }; }
+        case 'teleport': { const n = eng.teleportArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可传送的单位'); return { cast: kind, at, radius, teleported: n }; }
+        case 'rain_cloud': { if (!eng.rainCloud(x, y, radius)) throw new Error('甘霖云已达全世界上限（6 朵）——稍后再放'); return { cast: kind, at, radius }; }
         // —— v5 新增六神力（引擎早已有、神谕此前不可达的权柄）——
         case 'nuke': { eng.nuke(x, y, power); return { cast: kind, at, power, note: '蘑菇云/辐射污染/大坑——核打击已落地' }; }
-        case 'plague': { const r = Math.max(3, radius); eng.plagueArea(x, y, r); return { cast: kind, at, radius: r }; }
+        case 'plague': { const r = Math.max(3, radius); const n = eng.plagueArea(x, y, r); if (n <= 0) throw new Error('该范围内没有可染疫的单位（亡灵/免疫体质不受影响）'); return { cast: kind, at, radius: r, infected: n }; }
         case 'fire': {
           const r = Math.max(2, Math.min(12, radius));
           let ignited = 0;
@@ -1301,15 +1206,27 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
           for (let yy = Math.max(0, y - r); yy <= Math.min(H - 1, y + r); yy++) {
             for (let xx = Math.max(0, x - r); xx <= Math.min(W - 1, x + r); xx++) {
               if ((xx - x) ** 2 + (yy - y) ** 2 > rr2) continue;
-              eng.ignite(yy * W + xx);
-              ignited++;
+              const i = yy * W + xx;
+              if (eng.fireSet.has(i)) continue;
+              eng.ignite(i);
+              if (eng.fireSet.has(i)) ignited++; // 【假成功修复】只计真实着火格（可燃物才烧得起来）
             }
           }
+          if (ignited === 0) throw new Error('该区域没有可燃物（水/岩石/沙地/雪原点不着）——把火种移到草原/森林/焦土');
           return { cast: kind, at, radius: r, ignited };
         }
-        case 'boom': { eng.boom(x, y, Math.max(2, radius)); return { cast: kind, at, radius }; }
-        case 'river': { eng.carveRiver(x, y); return { cast: kind, at }; }
-        case 'oasis': { eng.createOasis(x, y); return { cast: kind, at }; }
+        case 'boom': {
+          const rr = Math.max(2, radius);
+          const killR = rr + 0.5;
+          let before = 0;
+          for (const u of eng.units) { if (!u.dead && (u.x - x) ** 2 + (u.y - y) ** 2 <= killR * killR) before++; }
+          eng.boom(x, y, rr);
+          let after = 0;
+          for (const u of eng.units) { if (!u.dead && (u.x - x) ** 2 + (u.y - y) ** 2 <= killR * killR) after++; }
+          return { cast: kind, at, radius: rr, killed: Math.max(0, before - after) };
+        }
+        case 'river': { if (!eng.carveRiver(x, y)) throw new Error('落点已在水上——无需开凿（换个内陆坐标）'); return { cast: kind, at, note: '河流已开始蜿蜒入海' }; }
+        case 'oasis': { const g = eng.createOasis(x, y); return { cast: kind, at, greened: g?.greened ?? 0, palms: g?.palms ?? 0 }; }
         default: throw new Error(`未知神力 ${kind}（可用 32 种：meteor/meteor_shower/quake/volcano/lightning/tornado/tsunami/drought/flood/blizzard/sandstorm/typhoon/acid_rain/locust/famine/ice_age/sinkhole/blackhole/wrath/curse/bless/love/heal/mutate/teleport/rain_cloud/nuke/plague/fire/boom/river/oasis）`);
       }
     }
@@ -1363,275 +1280,6 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
       eng.toast(text, tone);
       eng.addEvent('oracle', text, {});
       return { announced: text, tone };
-    }
-
-    // ================= L4 玩家工具直通车（v6 大开放：170+ 工具 × 实测验证） =================
-    case 'use_tool': {
-      const q = str(a.tool).trim();
-      if (!q) throw new Error('缺少参数 tool（get_tool_catalog 查全量目录：id 或中文名均可）');
-      const resolved = resolvePlayerTool(q);
-      if (!resolved) {
-        const sugg = suggestPlayerTools(q).join('、');
-        throw new Error(`未知工具「${q}」${sugg ? `——你是想用：${sugg}？（get_tool_catalog 可查全部 ${TOOLS.length} 种）` : `（get_tool_catalog 可查全部 ${TOOLS.length} 种工具）`}`);
-      }
-      const toolDef = TOOL_BY_ID[resolved.id];
-      // 参数收集：顶层 count/radius/power/duration + params 对象（两者兼容）
-      const p = (typeof a.params === 'object' && a.params !== null && !Array.isArray(a.params) ? a.params : {}) as Record<string, unknown>;
-      const numParams: Record<string, number> = {};
-      for (const [k, v] of Object.entries(p)) {
-        if (typeof v === 'number' && Number.isFinite(v)) numParams[k] = v;
-        else if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) numParams[k] = Number(v);
-      }
-      for (const k of ['count', 'radius', 'power', 'duration'] as const) {
-        const top = optNum(a[k]);
-        if (top !== undefined && numParams[k] === undefined) numParams[k] = top;
-      }
-      // 数值合法性：按工具定义 clamp（超范围报错而不是静默——出错率根除）
-      if (toolDef?.params) {
-        for (const pd of toolDef.params) {
-          if (numParams[pd.key] !== undefined) {
-            numParams[pd.key] = clamp(numParams[pd.key], pd.min, pd.max);
-          }
-        }
-      }
-      const x = Math.round(clamp(num(a.x, camX(eng)), 0, W - 1));
-      const y = Math.round(clamp(num(a.y, camY(eng)), 0, H - 1));
-      const r = Math.round(clamp(numParams.radius ?? 3, 1, 24));
-      // —— 实测验证：执行前后各拍一次圆形区域指纹 ——
-      const before = circleFingerprint(eng, x, y, r);
-      eng.applyTool(resolved.id, x, y, numParams);
-      const after = circleFingerprint(eng, x, y, r);
-      const delta = diffFingerprint(before, after);
-      const measurable = (delta.terrainTilesChanged as number ?? 0) > 0
-        || delta.units !== undefined || delta.items !== undefined
-        || delta.fires !== undefined || delta.buildings !== undefined;
-      // 种族工具落空专门诊断（最常见的「点了没反应」：水面/山岩放不了生物）
-      const raceId = RACE_TOOL[resolved.id];
-      let hint: string | undefined;
-      if (!measurable) {
-        if (raceId !== undefined) {
-          const i = y * W + x;
-          const terr = eng.terrain[i];
-          hint = `落点实测为「${TERRAIN_CN[terr] ?? '地形#' + terr}」——生物无法在此存活。请换陆地坐标，或增大 radius 让散布圈够到陆地`;
-        } else if (resolved.id === 'forest' || resolved.id === 'grass') {
-          hint = '林木/草地无法生于水域与山岩——请在陆地施放';
-        } else if (resolved.id === 'chest' || resolved.id === 'chest2' || resolved.id === 'chest3' || resolved.id.startsWith('item_')) {
-          hint = '物品可能落在不可拾取的位置';
-        } else {
-          hint = '该工具在此处未产生可实测的世界变化（纯视觉/延迟生效效果除外）';
-        }
-      }
-      return {
-        tool: resolved.id,
-        name: resolved.label,
-        at: [x, y],
-        params: numParams,
-        verified: measurable,
-        measuredChanges: delta,
-        effect: measurable ? 'real' : 'no-op',
-        ...(hint ? { why: hint } : {}),
-      };
-    }
-
-    case 'get_tool_catalog': {
-      const filter = str(a.filter).trim();
-      const tab = str(a.tab).trim();
-      let list = TOOLS;
-      if (tab) {
-        list = list.filter((t) => t.tab === tab);
-        if (list.length === 0) throw new Error(`未知分类 ${tab}（可用：${TAB_META.map((m) => m.id).join('/')}）`);
-      }
-      if (filter) {
-        list = list.filter((t) => t.id.includes(filter) || t.label.includes(filter) || t.desc.includes(filter));
-      }
-      const creTools = creationTools();
-      const brief = (t: { id: string; label: string; desc: string; params?: { key: string; min: number; max: number; def: number }[] }) => ({
-        id: t.id,
-        name: t.label,
-        ...(t.params ? { params: t.params.map((p) => `${p.key}:${p.min}-${p.max}(默认${p.def})`) } : {}),
-      });
-      const groups = TAB_META.map((m) => {
-        const items = list.filter((t) => t.tab === m.id);
-        return { tab: m.id, label: m.label, count: items.length, tools: items.map(brief) };
-      }).filter((g) => g.count > 0);
-      return {
-        totalTools: TOOLS.length,
-        creations: creTools.map((t) => ({ id: t.id, name: t.label })),
-        matched: list.length,
-        groups,
-        usage: 'use_tool 的 tool 参数填 id 或中文名；params 传 {count/radius/power/duration}（范围见各工具 params）',
-      };
-    }
-
-    // ================= L3 军团操控（v6 大开放：devFormArmy 等此前神谕不可达的权柄） =================
-    case 'get_armies': {
-      const armies = eng.devArmiesInfo();
-      return {
-        count: armies.length,
-        armies,
-        hint: armies.length === 0 ? '世上没有成建制军团——army_control form 可为王国组建' : undefined,
-      };
-    }
-
-    case 'army_control': {
-      const action = str(a.action).trim();
-      const needKingdom = ['form', 'mobilize', 'demobilize', 'total_war'];
-      if (needKingdom.includes(action)) {
-        const c = mustCiv(eng, str(a.kingdom));
-        let targetId: number | undefined;
-        const tq = str(a.target).trim();
-        if (tq) targetId = mustCiv(eng, tq).id;
-        if (action === 'form') {
-          const army = eng.devFormArmy(c.id, targetId);
-          if (!army) throw new Error(`组建军团失败：「${c.name}」可能无足够可战人口/单位，或正在出征途中`);
-          return { formed: army.name, kingdom: c.name, size: army.members.length, target: targetId != null ? eng.civs[targetId]?.name ?? '?' : '最近敌国' };
-        }
-        if (action === 'mobilize') {
-          const years = Math.round(clamp(num(a.years, 20), 1, 100));
-          if (!eng.devMobilize(c.id, years)) throw new Error(`总动员失败：「${c.name}」不在世或无国民`);
-          return { mobilized: c.name, years, note: '国民放下锄头拿起长剑（战士职业化）' };
-        }
-        if (action === 'demobilize') {
-          if (!eng.devDemobilize(c.id)) throw new Error(`解除动员失败：「${c.name}」不在世`);
-          return { demobilized: c.name, note: '约四成战士解甲归田' };
-        }
-        if (action === 'total_war') {
-          if (targetId == null) throw new Error('total_war 需要参数 target（敌国名）');
-          if (!eng.devTotalWar(c.id, targetId)) throw new Error(`总体战发动失败：「${c.name}」与目标国可能不在世或已在交战`);
-          return { totalWar: [c.name, eng.civs[targetId]?.name ?? '?'], note: '灭国理由的死战——直到一方覆灭' };
-        }
-      }
-      const id = Math.round(num(a.id, -1));
-      const army = eng.armies.find((ar) => ar.id === id);
-      if (!army) throw new Error(`没有 id=${id} 的军团（用 get_armies 查现役军团）`);
-      const civName = eng.civs[army.civ]?.name ?? '?';
-      if (action === 'disband') {
-        if (!eng.devDisbandArmy(id)) throw new Error(`解散失败：「${army.name}」可能已在溃散/回营流程中`);
-        return { disbanded: army.name, kingdom: civName, released: army.members.length };
-      }
-      if (action === 'morale') {
-        const v = Math.round(clamp(num(a.value, 50), 0, 100));
-        if (!eng.devSetMorale(id, v)) throw new Error(`士气调节失败：「${army.name}」不在出征状态`);
-        return { army: army.name, morale: { before: Math.round(army.morale), after: v } };
-      }
-      if (action === 'rout') {
-        if (!eng.devForceRout(id)) throw new Error(`强制溃败失败：「${army.name}」不在作战状态`);
-        return { routed: army.name, kingdom: civName, note: '军团溃散——部队四散奔逃' };
-      }
-      throw new Error('action 只支持 form/disband/morale/rout/mobilize/demobilize/total_war');
-    }
-
-    // ================= L2 建筑操控（v6 大开放：跨过建造流程直接落成） =================
-    case 'building_control': {
-      const action = str(a.action).trim();
-      const x = Math.round(clamp(num(a.x, -1), 0, W - 1));
-      const y = Math.round(clamp(num(a.y, -1), 0, H - 1));
-      const i = y * W + x;
-      if (action === 'destroy') {
-        if (eng.building[i] <= 0) throw new Error(`(${x},${y}) 没有建筑（building_control build 先建一个）`);
-        const kindBefore = eng.building[i];
-        const civOf = eng.buildings.find((b) => b.i === i)?.civ;
-        eng.destroyBuilding(i);
-        const still = eng.building[i] > 0;
-        return {
-          at: [x, y],
-          building: BUILDING_DEFS[kindBefore]?.name ?? `#${kindBefore}`,
-          kingdom: civOf != null ? eng.civs[civOf]?.name ?? '?' : null,
-          destroyed: !still,
-          after: still ? '仍在（有耐久残余——再执行一次直到 cleared）' : '已清空',
-        };
-      }
-      if (action !== 'build') throw new Error('action 只支持 build/destroy');
-      const kindKey = str(a.kind).trim();
-      const def = BUILDING_DEFS.find((d) => d.key === kindKey);
-      if (!def) {
-        const avail = BUILDING_DEFS.filter((d) => d.key !== 'none').map((d) => d.key).join('、');
-        throw new Error(`未知建筑「${kindKey}」（可用：${avail}）`);
-      }
-      const kindNum = (BUILD_KINDS as Record<string, number>)[kindKey.toUpperCase()] ?? -1;
-      if (kindNum < 0) throw new Error(`建筑「${kindKey}」不可直建（仅可由王国建造流程产出）`);
-      if (eng.building[i] > 0) throw new Error(`(${x},${y}) 已有建筑（${BUILDING_DEFS[eng.building[i]]?.name ?? '?'}）——先 destroy`);
-      const c = mustCiv(eng, str(a.kingdom));
-      eng.buildBuilding(i, kindNum, c.id);
-      const ok = eng.building[i] === kindNum;
-      return {
-        at: [x, y],
-        building: def.name,
-        kingdom: c.name,
-        built: ok,
-        hp: eng.bHp.get(i) ?? def.hp,
-        note: ok ? '落成即连路入网（城墙/海上建筑除外）' : '落成失败',
-      };
-    }
-
-    // ================= L5 触发器操控（v6 大开放：地雷式延迟神力，像素级坐标触发） =================
-    case 'trigger_control': {
-      const action = str(a.action).trim();
-      const st = useGameStore.getState();
-      if (action === 'add') {
-        if (eng.triggers.length >= 32) throw new Error('触发器已达上限（32 个）——remove 一些再试');
-        const name = str(a.name).trim().slice(0, 24) || '神谕触发器';
-        // 动作工具校验（use_tool 同源解析——错误当场暴露，不留到触发那天）
-        const act = str(a.act).trim();
-        const resolved = resolvePlayerTool(act);
-        if (!resolved) {
-          const sugg = suggestPlayerTools(act).slice(0, 3).join('、');
-          throw new Error(`act 动作「${act}」不是有效工具${sugg ? `——你是想用：${sugg}？` : ''}（可用 use_tool 的任意工具 id，如 nuke/wolf/chest3）`);
-        }
-        // 条件解析（8 种 + hand；宽松补全缺省字段）
-        const cObj = (typeof a.cond === 'object' && a.cond !== null ? a.cond : {}) as Record<string, unknown>;
-        const ck = str(cObj.kind, 'time').trim();
-        let cond: TriggerCond;
-        switch (ck) {
-          case 'time': cond = { kind: 'time', year: Math.round(clamp(num(cObj.year, Math.floor(eng.yearF) + 10), 0, 99999)) }; break;
-          case 'every': cond = { kind: 'every', years: Math.round(clamp(num(cObj.years, 10), 1, 999)) }; break;
-          case 'pop': cond = { kind: 'pop', race: Math.round(clamp(num(cObj.race, -1), -1, 99)), count: Math.round(clamp(num(cObj.count, 100), 0, 99999)) }; break;
-          case 'kingdomPop': cond = { kind: 'kingdomPop', count: Math.round(clamp(num(cObj.count, 50), 0, 99999)) }; break;
-          case 'kingdomTiles': cond = { kind: 'kingdomTiles', count: Math.round(clamp(num(cObj.count, 30), 0, 99999)) }; break;
-          case 'wars': cond = { kind: 'wars', count: Math.round(clamp(num(cObj.count, 1), 0, 999)) }; break;
-          case 'fires': cond = { kind: 'fires', count: Math.round(clamp(num(cObj.count, 20), 0, 99999)) }; break;
-          case 'unitCount': cond = { kind: 'unitCount', count: Math.round(clamp(num(cObj.count, 200), 0, 99999)) }; break;
-          case 'enter': cond = { kind: 'enter', race: Math.round(clamp(num(cObj.race, -1), -1, 99)) }; break;
-          case 'hand': cond = { kind: 'hand' }; break;
-          default: throw new Error(`未知条件 kind「${ck}」（可用：time/every/pop/kingdomPop/kingdomTiles/wars/fires/unitCount/enter/hand）`);
-        }
-        const x = Math.round(clamp(num(a.x, camX(eng)), 0, W - 1));
-        const y = Math.round(clamp(num(a.y, camY(eng)), 0, H - 1));
-        const radius = Math.round(clamp(num(a.radius, 4), 1, 20));
-        const t = eng.addTrigger({
-          name,
-          cond,
-          action: resolved.id,
-          brush: radius,
-          x,
-          y,
-          r: cond.kind === 'enter' ? Math.max(radius, 3) : radius,
-          enabled: true,
-          once: bool(a.once, true),
-          cd: Math.round(clamp(num(a.cd, 0), 0, 999)),
-        });
-        st.syncTriggers();
-        return { created: true, id: t.id, name, cond: describeCond(t.cond), action: `${resolved.id}(${resolved.label})`, at: [x, y], radius, once: t.once, cd: t.cd };
-      }
-      const id = Math.round(num(a.id, -1));
-      const t = eng.triggers.find((x) => x.id === id);
-      if (!t) throw new Error(`没有 id=${id} 的触发器（get_triggers 查清单）`);
-      if (action === 'fire') {
-        eng.manualTrigger(id);
-        st.syncTriggers();
-        return { fired: id, name: t.name, firedTimes: t.fired };
-      }
-      if (action === 'remove') {
-        eng.removeTrigger(id);
-        st.syncTriggers();
-        return { removed: id, name: t.name };
-      }
-      if (action === 'toggle') {
-        eng.updateTrigger(id, { enabled: !t.enabled });
-        st.syncTriggers();
-        return { id, name: t.name, enabled: !t.enabled };
-      }
-      throw new Error('action 只支持 add/fire/remove/toggle');
     }
 
     // ================= L5 机制热插拔 =================

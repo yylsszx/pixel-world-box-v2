@@ -1,5 +1,5 @@
 // ============ WorldBox Replica — Rendering pipeline ============
-import type { Army, Effect, Unit } from './types';
+import type { Army, Building, Civ, Effect, Unit } from './types';
 import { T, R, RACES } from './types';
 import { drawBuilding, drawDragon, drawFire, drawPerson, drawSheep, drawTornado, drawWolf, drawBear, drawDeer, drawPenguin, drawCamel, drawScorpion, drawSnake, drawSnowWolf, drawBoat, drawSkeleton, drawDemon, drawAngel, drawPhoenix, drawEnt, drawLich, drawHydra, drawMage, drawItem, drawTroll, drawOgre, drawWhiteWalker, drawVampire, drawKraken, drawSandworm, drawBasilisk, drawCaravan, drawEmergentCreature, drawEmergentMonster, drawPersonFine, drawQuadFine, drawChicken, drawPig, drawRabbit, drawFox, drawFish, drawCrab, drawTurtle, drawShark, drawHorse, drawEagle, drawPlane } from './sprites';
 import { visCacheFor } from './emergence';
@@ -1344,10 +1344,17 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
 
   // buildings（超细粒度：4px/格 ×4 坐标）
   const nightNow = engine.dayPhase() > 0.545 && engine.dayPhase() < 0.865; // 与睡眠系统同一夜窗（归家灯火/卧床联动）
+  // 【图层重叠/闪烁修复】建筑不再整层先画：收集可见建筑 → 与单位统一按 y 排序合并绘制
+  //  （画家算法：单位站到建筑后方时被建筑遮挡，站到门口时盖住门 —— 不再穿墙穿顶）
+  _visBuilds.length = 0;
   for (const b of engine.buildings) {
     if (b.x < x0 - 2 || b.x > x1 + 2 || b.y < y0 - 3 || b.y > y1 + 3) continue;
     const civ = engine.civs[b.civ];
     if (!civ || !civ.alive) continue;
+    _visBuilds.push({ b, civ });
+  }
+  /** 建筑全量绘制（×4 坐标原样 —— 调用方负责 transform 适配） */
+  const drawBuildingFull = (b: Building, civ: Civ) => {
     // —— 建筑投影：太阳方位驱动（晨昏长影/正午短影 —— 村落有了体积感） ——
     if (sun) {
       const sox = Math.round(sun.sx * sun.len * 3);
@@ -1385,7 +1392,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
         if (heavy) wc.fillRect(b.x * 4 + 6, b.y * 4 - 2, 2, 2);
       }
     }
-  }
+  };
 
   // —— 动态层 B（×2 精灵坐标系）：单位/特效/天气/光影 ——
   wc.save();
@@ -1494,14 +1501,33 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
     }
   }
 
-  // units
+  // units + buildings 统一 y 桶排（【闪烁/重叠修复】画家算法）
+  // 旧版按数组序绘制：swap-pop 收尸 + 尾部出生不断重排数组 → 重叠单位「谁压谁」逐帧抖动（闪烁）；
+  // 且建筑整层先画 → 站在建筑后方的单位永远浮在屋顶上（穿透）。现按 (ry, id) 稳定全序排序：
+  // 同位置帧间顺序恒定（闪烁根除）；建筑按基线 y 并入同一队列（重叠根除）。
+  lodTick(zoom); // 【大小抖动修复】LOD 档位迟滞刷新（帧级一次）
+  _visUnits.length = 0;
   for (const u of engine.units) {
     if (u.x < x0 || u.x > x1 || u.y < y0 || u.y > y1) continue;
+    _visUnits.push(u);
+  }
+  _visUnits.sort((a, b) => (a.ry ?? a.y) - (b.ry ?? b.y) || a.id - b.id);
+  _visBuilds.sort((p, q) => p.b.y - q.b.y || p.b.i - q.b.i);
+  let bIdx2 = 0;
+  const drawOneBuilding = (vb: { b: Building; civ: Civ }) => {
+    wc.save();
+    wc.scale(0.5, 0.5); // 建筑是 ×4 坐标 → 层 B（×2）内等效适配
+    drawBuildingFull(vb.b, vb.civ);
+    wc.restore();
+  };
+  for (const u of _visUnits) {
+    const uy = u.ry ?? u.y;
+    // 建筑基线（b.y + 0.5）不晚于单位脚下 → 先画（被前方单位遮挡）；否则单位先画（站在建筑背后）
+    while (bIdx2 < _visBuilds.length && _visBuilds[bIdx2].b.y + 0.5 <= uy) drawOneBuilding(_visBuilds[bIdx2++]);
     drawUnitSprite(engine, u, wc);
     // —— 原子级：受损单位头顶血条（受损时才显示；可关闭）——
-    // 质感工程 v3：血条/恐慌标记门限 zoom≥4 → zoom≥6（746 单位规模下逐单位标记
-    // 是最重的屏幕元素；低倍率时 ~9px 宽的小标记信息密度过低，不值得其成本）
-    if (engine.fxPrefs.hpBars && zoom >= 6 && u.hp < u.maxHp && !u.boat) {
+    // 质感工程 v3：血条/恐慌标记门限 zoom≥6（_lodMark 迟滞版 —— 推拉镜头时不再阈值抖动）
+    if (engine.fxPrefs.hpBars && _lodMark && u.hp < u.maxHp && !u.boat) {
       const px = u.dpx ?? (u.rx ?? u.x) * 2;
       const py = u.dpy ?? (u.ry ?? u.y) * 2;
       const w = 4;
@@ -1512,9 +1538,9 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
       wc.fillRect(px - 1, py - 6, Math.max(1, Math.round(w * ratio)), 1);
     }
     // —— 涌现社会内核：恐慌头顶标记（≥0.55 示警；≥0.72 溃逃红「!」高频闪烁）——
-    // 缩放阈值跟随血条（zoom ≥ 4 才画，小标记不喧宾夺主）；与血条同列时自动上移一行避让
+    // 缩放阈值跟随血条（_lodMark）；与血条同列时自动上移一行避让
     const pk = u.panic ?? 0;
-    if (pk >= 0.55 && zoom >= 6 && !u.boat) {
+    if (pk >= 0.55 && _lodMark && !u.boat) {
       const px = u.dpx ?? (u.rx ?? u.x) * 2;
       const py = u.dpy ?? (u.ry ?? u.y) * 2;
       const by = (engine.fxPrefs.hpBars && u.hp < u.maxHp) ? py - 7 : py - 5; // 标记基准底行
@@ -1543,6 +1569,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
       }
     }
   }
+  while (bIdx2 < _visBuilds.length) drawOneBuilding(_visBuilds[bIdx2++]);
 
   // 战争前线红闪：活跃战斗 tile 画红色脉冲描边（可在画面设置中关闭）
   if (engine.fxPrefs.battleFlash && engine.activeBattles.size > 0) {
@@ -2049,6 +2076,78 @@ function drawArmyBanner(engine: GameEngine, a: Army, wc: CanvasRenderingContext2
   }
 }
 
+// ============ 【闪烁/重叠/大小抖动/只剩阴影 修复组】模块级状态与助手 ============
+
+/** 合并绘制草稿数组（模块级复用 —— 免每帧 GC 压力） */
+const _visUnits: Unit[] = [];
+const _visBuilds: { b: Building; civ: Civ }[] = [];
+
+/** 【大小抖动修复】LOD 档位迟滞状态（帧级一次刷新；阈值附近加回差防高频翻转）：
+ *  精绘 ≥8.0 开 / <7.55 关；色点 <2.5 开 / ≥2.75 关；迷你 <5.6 开 / ≥5.85 关；
+ *  标记（血条/恐慌）≥6.0 开 / <5.55 关 —— 推拉镜头不再触发档位抖动性「忽大忽小」。 */
+let _lodFine = false;
+let _lodMini = false;
+let _lodDot = false;
+let _lodMark = false;
+function lodTick(zoom: number) {
+  if (zoom >= 8) _lodFine = true; else if (zoom < 7.55) _lodFine = false;
+  if (zoom < 2.5) _lodDot = true; else if (zoom >= 2.75) _lodDot = false;
+  if (zoom < 5.6) _lodMini = true; else if (zoom >= 5.85) _lodMini = false;
+  if (zoom >= 6) _lodMark = true; else if (zoom < 5.55) _lodMark = false;
+}
+
+/** 【只剩阴影修复】水生搁浅扑腾姿态：侧躺 + 正弦扑动 + 挣扎气泡（离水可见可救，
+ *  与引擎 beachT 窒息系统视觉联动 —— 不再「凭空消失只剩阴影/彻底隐形」） */
+function drawBeachedFlop(engine: GameEngine, u: Unit, def: NonNullable<typeof RACES[number]>, wc: CanvasRenderingContext2D, px: number, py: number) {
+  const fc = engine.frameCount;
+  const wig = Math.sin(fc * 0.32 + u.id) * 0.4; // 扑腾摆角
+  const body = ANIMAL_LOD[def.sprite]?.[0] ?? def.dynTint ?? '#9fd4d8';
+  wc.save();
+  wc.translate(px, py + 1);
+  wc.rotate(wig);
+  // 侧躺鱼身（三段：身/高光/尾）
+  wc.fillStyle = u.hurt > 0 ? '#ff6b5e' : body;
+  wc.fillRect(-2, -1, 4, 2);
+  wc.fillStyle = 'rgba(255,255,255,0.3)';
+  wc.fillRect(-1, -1, 1, 1);
+  wc.fillStyle = u.hurt > 0 ? '#ff6b5e' : body;
+  wc.fillRect(-3, -1, 1, 1);
+  // 眼点（窒息的直勾）
+  wc.fillStyle = '#1a1512';
+  wc.fillRect(1, 0, 1, 1);
+  wc.restore();
+  // 挣扎气泡（间歇上浮）
+  if (((fc >> 3) + u.id) % 3 === 0) {
+    wc.fillStyle = 'rgba(200,230,240,0.5)';
+    wc.fillRect(px + 2, py - 3, 1, 1);
+  }
+}
+
+/** 【物理修复】转身渐变：u.flip 瞬间掉头 → tFlip 每帧 ±0.25 步进的卡牌式翻转。
+ *  转身中身体水平缩至 |tFlip|（下限 0.28），跨零瞬间换面 —— 漫游掉头不再「啪」地镜像。 */
+function drawBodyWithTurn(engine: GameEngine, u: Unit, def: NonNullable<typeof RACES[number]>, wc: CanvasRenderingContext2D) {
+  const target = u.flip ? -1 : 1;
+  let tf = u.tFlip;
+  if (tf === undefined || tf === 0) tf = target; // 首帧直接对齐
+  else if (tf !== target) {
+    const d = target - tf;
+    tf = Math.abs(d) <= 0.25 ? target : tf + (d > 0 ? 0.25 : -0.25);
+  }
+  u.tFlip = tf;
+  if (tf === target) { drawUnitBody(engine, u, def, wc); return; }
+  const px = u.dpx ?? (u.rx ?? u.x) * 2;
+  const py = u.dpy ?? (u.ry ?? u.y) * 2;
+  const keepFlip = u.flip;
+  u.flip = tf < 0; // 视觉面随 tFlip 跨零切换
+  wc.save();
+  wc.translate(px, py + 3);
+  wc.scale(Math.max(0.28, Math.abs(tf)), 1);
+  wc.translate(-px, -(py + 3));
+  drawUnitBody(engine, u, def, wc);
+  wc.restore();
+  u.flip = keepFlip;
+}
+
 function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2D) {
   // 殖民船优先：航海中的单位画船而非本体
   if (u.boat) {
@@ -2057,6 +2156,14 @@ function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
     return;
   }
   const def = RACES[u.race];
+  // 【渲染冻结修复】未知种族兜底：画占位色块而非 TypeError 炸掉整帧（读档物种重注册窗口期等）
+  if (!def) {
+    const px = u.dpx ?? (u.rx ?? u.x) * 2;
+    const py = u.dpy ?? (u.ry ?? u.y) * 2;
+    wc.fillStyle = '#8a6a4a';
+    wc.fillRect(px - 1, py - 2, 2, 3);
+    return;
+  }
   // 深度打磨：贸易商队 — 满载行商画驮马货车（王国尖旗 + 货物堆）
   if ((u.caravan ?? 0) > 0) {
     const civ = u.civ >= 0 ? engine.civs[u.civ] : null;
@@ -2065,7 +2172,8 @@ function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
   }
   // —— 深度打磨：统一脚下软阴影（陆行单位半透明椭圆，水生/飞行除外） ——
   // 昼夜开启时升级为方向阴影：随太阳方位偏移拉伸（晨昏长影/正午短影/夜晚月影淡）
-  if (!def.aquatic && !def.flying && u.trait !== 'giant') {
+  // 【只剩阴影修复】giant 只有「人形」才自画阴影（drawPerson 巨躯内置）——巨型动物保留软阴影
+  if (!def.aquatic && !def.flying && !(u.trait === 'giant' && def.sprite === 'person')) {
     const px = u.dpx ?? (u.rx ?? u.x) * 2;
     const py = u.dpy ?? (u.ry ?? u.y) * 2;
     if (engine.fxPrefs.dayNight) {
@@ -2098,7 +2206,7 @@ function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
       wc.translate(px, py + 3);
       wc.scale(jk, jk);
       wc.translate(-px, -(py + 3));
-      drawUnitBody(engine, u, def, wc);
+      drawBodyWithTurn(engine, u, def, wc);
       wc.restore();
       return;
     }
@@ -2111,7 +2219,7 @@ function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
     wc.translate(px, py + 3);
     wc.scale(0.72, 0.72);
     wc.translate(-px, -(py + 3));
-    drawUnitBody(engine, u, def, wc);
+    drawBodyWithTurn(engine, u, def, wc);
     wc.restore();
     return;
   }
@@ -2125,11 +2233,11 @@ function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
     wc.translate(px, py + 3); // 锚定脚底
     wc.scale(1 + 0.22 * k, 1 - 0.26 * k);
     wc.translate(-px, -(py + 3));
-    drawUnitBody(engine, u, def, wc);
+    drawBodyWithTurn(engine, u, def, wc);
     wc.restore();
     return;
   }
-  drawUnitBody(engine, u, def, wc);
+  drawBodyWithTurn(engine, u, def, wc);
 }
 
 /** 质感工程 v3（Task 49）：动物远距 LOD 色表 —— zoom < 5.6 时简绘
@@ -2228,18 +2336,20 @@ function drawUnitBody(engine: GameEngine, u: Unit, def: (typeof RACES)[number], 
   const py = u.dpy ?? (u.ry ?? u.y) * 2;
   const king = !!u.king;
 
-  // —— P2：水生精灵水面门控（离水不画 —— 防御性：正常情况下引擎保证栖息地） ——
+  // —— P2：水生精灵水面门控 —— 【只剩阴影修复】离水不再静默消失：画搁浅扑腾姿态。
+  //  引擎本就有搁浅生态（beachT 窒息计数/神之手抛掷上岸/海啸退潮），搁浅期主体必须可见可救。
   if (def.sprite === 'fish' || def.sprite === 'turtle' || def.sprite === 'shark') {
-    if (!onWaterTile(engine, u, false)) return;
+    if (!onWaterTile(engine, u, false)) { drawBeachedFlop(engine, u, def, wc, px, py); return; }
   } else if (def.sprite === 'crab' && !onWaterTile(engine, u, true)) {
-    return;
+    drawBeachedFlop(engine, u, def, wc, px, py); return;
   }
 
-  // —— P0-A 精绘档（zoom≥8）：×4 精细像素精灵 ——
-  if (zoom >= 8 && tryDrawFine(engine, u, def, wc, px, py, king)) return;
+  // —— P0-A 精绘档（zoom≥8 → _lodFine 迟滞）：×4 精细像素精灵 ——
+  // 【大小抖动修复】zoom 缓动经过阈值时不再高频档位翻转（迟滞回差 0.45）
+  if (_lodFine && tryDrawFine(engine, u, def, wc, px, py, king)) return;
 
-  // —— P0-A 色点档（zoom<2.5）：单 rect 国色/族色（超大视野性能保底） ——
-  if (zoom < 2.5) {
+  // —— P0-A 色点档（zoom<2.5 → _lodDot 迟滞）：单 rect 国色/族色（超大视野性能保底） ——
+  if (_lodDot) {
     if (def.sprite === 'person') {
       const civ = u.civ >= 0 ? engine.civs[u.civ] : null;
       wc.fillStyle = civ && civ.alive ? civ.colorHex : u.hurt > 0 ? '#ff6b5e' : '#9a8460';
@@ -2256,7 +2366,7 @@ function drawUnitBody(engine: GameEngine, u: Unit, def: (typeof RACES)[number], 
       }
     }
     // 无表条目（涌现物种等）→ 落入下方全绘（数量稀少，成本可接受）
-  } else if (zoom < 5.6) {
+  } else if (_lodMini) {
     // —— P0-A 中档 LOD（2.5–5.6）：可读迷你形态 ——
     if (def.sprite === 'person') {
       const f = u.flip ? -1 : 1;
