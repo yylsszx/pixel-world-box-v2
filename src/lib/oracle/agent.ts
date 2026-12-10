@@ -375,16 +375,14 @@ const WRITE_TOOLS = new Set([
   'save_world', 'time_control', 'camera_control',
 ]);
 
-/** 【效率修复】结果分级压缩：查询类 2400 字符（大目录类 6000）—— 长任务后期每轮载荷可减半 */
-const BIG_RESULT_TOOLS = new Set(['get_params', 'get_kingdoms', 'get_introspection', 'get_laws', 'get_stats']);
-function resultJson(r: AgentToolResult, name = ''): string {
-  const cap = BIG_RESULT_TOOLS.has(name) ? 6000 : 2400;
+/** 结果压成工具回传消息体的紧凑 JSON（截断保护：单结果 6000 字符） */
+function resultJson(r: AgentToolResult): string {
   const s = JSON.stringify({ id: r.id, ok: r.ok, data: r.data, error: r.error });
-  if (s.length > cap)
+  if (s.length > 6000)
     return JSON.stringify({
       id: r.id,
       ok: r.ok,
-      data: String(JSON.stringify(r.data)).slice(0, cap - 400) + '…(截断)',
+      data: String(JSON.stringify(r.data)).slice(0, 5600) + '…(截断)',
       error: r.error,
     });
   return s;
@@ -459,10 +457,7 @@ export async function runOracleAgentTurn(
   cb: AgentTurnCallbacks = {},
   maxTurns = 400,
   deep = false,
-  /** 【效率修复】墙钟预算（ms，默认 180s）：maxTurns=400 是「事实上无限」——无预算时模型空转可挂数分钟 */
-  deadlineMs = 180_000,
 ): Promise<AgentTurnResult> {
-  const tWall = Date.now();
   const toolEvents: OracleToolEvent[] = [];
   const writeLedger: string[] = [];
   let failedWrites = 0;
@@ -493,17 +488,6 @@ export async function runOracleAgentTurn(
   for (let turn = 1; turn <= maxTurns; turn++) {
     if (cb.signal?.aborted) return { content: '', toolEvents, turns: turn - 1, error: '已中止' };
 
-    // —— 【效率修复】墙钟预算守卫：超过 deadline 强制收束（防「事实上无限」循环空转挂死） ——
-    if (Date.now() - tWall > deadlineMs) {
-      messages.push({
-        role: 'user',
-        content: `【系统】本次神谕会话已达时间预算（约 ${Math.round(deadlineMs / 1000)} 秒）。请立即基于已有工具回执给出最终回答，不要再调用任何工具：已完成了什么、还有什么没做完、建议造物主如何分步继续。`,
-      });
-      const wrap = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
-      if (wrap.content) return { content: stripLedgerEcho(stripToolBlocks(wrap.content)), toolEvents, turns: turn, reasoning: wrap.reasoning };
-      return { content: '', toolEvents, turns: turn, error: `已达时间预算（${Math.round(deadlineMs / 1000)}s）——任务较大，请分步下达`, reasoning: wrap.reasoning };
-    }
-
     // —— 无进展守卫：连续 8 轮无任何成功调用 → 注入收束指令 ——
     if (turn - lastProgressTurn > 8) {
       messages.push({
@@ -518,13 +502,7 @@ export async function runOracleAgentTurn(
     // —— 一次模型调用（SSE 流式；空响应重试一次） ——
     let model = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
     if (!model.content && !model.err) {
-      // 【出错修复】思考型模型常只吐 reasoning 不吐正文 → 回灌「直接输出正文」指令再试（两次）
-      messages.push({ role: 'user', content: '【系统】上一条回复没有正文（可能只有思考过程）。请直接输出正文：按工具调用格式发出调用，或给出最终回答。' });
       model = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
-      if (!model.content && !model.err) {
-        messages.push({ role: 'user', content: '【系统】仍无正文。请立即输出正文回答（不要再只输出思考）。' });
-        model = await callModel(provider, trimMessages(messages), deep, cb.signal, cb.onDelta);
-      }
     }
     const { content, err } = model;
     if (!content && err) return { content: '', toolEvents, turns: turn, error: err, reasoning: model.reasoning };
@@ -534,12 +512,12 @@ export async function runOracleAgentTurn(
 
     if (calls.length === 0) {
       // —— 格式纠错：疑似工具块但 JSON 坏 → 回传错误与规范模板同轮重试 ——
-      if (malformed.length > 0 && formatRetries < 4) {
+      if (malformed.length > 0 && formatRetries < 2) {
         formatRetries++;
         messages.push({ role: 'assistant', content });
         messages.push({
           role: 'user',
-          content: `【系统校验】检测到 ${malformed.length} 个疑似工具调用块，但 JSON 解析失败（尾逗号/单引号/注释/缺引号等）。首个坏块开头：${malformed[0]}。请严格按以下格式重新发出工具调用——整条回复只含一个 json 代码块，块内是合法 JSON（双引号、无尾逗号、无注释、无 JavaScript 表达式）。若刚才的调用参数过长，请拆成多个小调用分步完成：\n${TOOL_CALL_TEMPLATE}`,
+          content: `【系统校验】检测到 ${malformed.length} 个疑似工具调用块，但 JSON 解析失败（尾逗号/单引号/注释/缺引号等）。首个坏块开头：${malformed[0]}。请严格按以下格式重新发出工具调用——整条回复只含一个 json 代码块，块内是合法 JSON（双引号、无尾逗号、无注释、无 JavaScript 表达式）：\n${TOOL_CALL_TEMPLATE}`,
         });
         continue;
       }
@@ -579,8 +557,6 @@ export async function runOracleAgentTurn(
     const eng = getEngine();
     const results: AgentToolResult[] = [];
     for (const raw of calls) {
-      // 【出错修复】god_power 别名归一：dsh 通道用 god_power 作分发名，主循环此前认不出 → 统一映射
-      if (raw.name === 'god_power') raw.name = 'divine_power';
       const known = TOOL_DEFS.has(raw.name);
       const args = known ? repairCallArgs(raw.name, raw.args ?? {}) : (raw.args ?? {});
       let r: AgentToolResult;
@@ -646,7 +622,7 @@ export async function runOracleAgentTurn(
 
     // —— 结果回传：assistant 原文 + user tool_results ——
     messages.push({ role: 'assistant', content });
-    messages.push({ role: 'user', content: `{"tool_results": [${results.map((r2, i2) => resultJson(r2, calls[i2]?.name ?? '')).join(',')}]}` });
+    messages.push({ role: 'user', content: `{"tool_results": [${results.map(resultJson).join(',')}]}` });
   }
 
   // —— 事实无限的循环也不会空手而归：收束指令强制产出最终总结 ——

@@ -6034,39 +6034,3 @@ Stage Summary:
 **推送**: 代码 + worklog 本条 → push-web.sh（结果见下轮复核）。
 **版本节奏**: 升位 v0.79-preview（CHANGELOG 四条：动态参战/力竭退出/联盟阵营体系/大战账本）。
 **评估：D7 战争系统的质变——世界大战从「一次性快照名单的死战」变为「会呼吸的活物」：战火蔓延吞噬中立、新生国在炮火中诞生又旋即卷入、阵营共进退、力竭者割地求存、狂热终局不死不休；联盟从外交装饰品升格为大战的组织单元（阵营对撞/扩员压力/退战代价）；双向防抖+广域停战继承+三账本互斥的自检设计兑现了「机制合理无隐性 bug」的要求（12 段 61 断言全绿，含 3 个自捕设计坑）。**
-
-## 2026-12-09 #89 极致修复轮：渲染五连根除 + 物理三件套 + 神谕真回执革命 + 模拟空间化（v0.80）
-
-**背景与诊断**：用户报告十项症状（观感假/物理假/图层闪烁/图层重叠/贴图回退/大小抖动/消失只剩阴影/开放度低/神谕假成功/效率低下）。三路并行勘察（渲染管线 / 神谕系统 / 物理性能）定位根因，逐一根除。
-
-**渲染五连（闪烁/重叠/贴图回退/大小抖动/只剩阴影）**：
-- 闪烁根因：无任何 y 排序，绘制按数组序 + swap-pop 收尸 + 尾部出生持续扰动数组序 → 重叠单位「谁压谁」逐帧对调。修复：可见单位按 (ry, id) 稳定全序排序（帧间确定性）。
-- 重叠根因：建筑整层先画 → 站建筑后方的单位永远浮在屋顶。修复：可见建筑与单位并入同一 y 队列（画家算法，建筑基线 b.y+0.5），合并派发于层 B（建筑 save/scale(0.5) 适配 ×4 坐标）。
-- 贴图回退根因：speciate() 改 u.race 却漏调 WBB.touchMeta() → 批内核 writeback 把旧种族整行回写（1-2 tick 内全部回退且永不自愈）；visCacheFor 命中即返不校验 vis/sprite（任何漏失效写点 → 永久旧外观）。修复：speciate 补 touchMeta（与 hybridizeCore 同惯例）+ visCache 条目附记 vis/sprite 引用命中校验。
-- 大小抖动根因：LOD 四档阈值（8/5.6/2.5/6）硬切换无迟滞 → zoom 缓动经过阈值时高频档位翻转（两套尺寸互切）。修复：lodTick 帧级迟滞（进入 ≥8.0 退出 <7.55 等）+ 血条/恐慌门同步迟滞。
-- 只剩阴影根因：水生精灵水面门控静默 return（搁浅期间主体隐形）+ 阴影与主体两段门控字段不同源。修复：drawBeachedFlop 搁浅扑腾姿态（正弦扑动+气泡）+ giant 仅人形跳软阴影 + RACES[u.race] 空表兜底色块 + applySave 读档双段过滤（防渲染中途 TypeError 冻结整帧）。
-
-**物理三件套（假/走停/穿模）**：
-- 击退动量：kvx/kvy 速度场 + kbSet 活跃集 O(活跃) 积分（0.74 衰减，通行/城墙门控撞墙立止，巨型×0.3/侏儒×1.6/暴击×2），JS/内核双路径统一收口（写点在 writeback 之后 → 下一 tick pack2 携带入核）。
-- 7.6Hz 走停根除：parity 半频心跳下 lx→x 插值只覆盖半周期。修复：pxl/pyl/put 心跳锚点（快照循环在 parity 匹配 tick 记「动身前位置」），插值相位跨 2 tick 恒速推进；put=-1 哨兵（神之手抓取跟手）+ 传送级位移（>3 格）直接定格。
-- 转身渐变：tFlip 每帧 ±0.25 步进卡牌式翻转（跨零换面，水平缩放下限 0.28）——掉头不再瞬间镜像。
-- moveUnit 闭包分配根除（wallChk 内联）。
-
-**神谕真回执革命（假成功/开放度/出错/效率）**：
-- 32 神力全真回执：静默上限簇（黑洞 2/龙卷风 6/暴雪 4/酸雨 6/冰河 2…11 处）→ 引擎方法返回 boolean/count + 桥层校验报错；区域神力（bless/curse/love/heal/mutate/teleport/plague）真实计数 0 目标即报错；fire 只计真实着火格；boom 前后差分击杀数；carveRiver 透传布尔；make_peace 先查 warData（无战争不再假停战）；terrain_paint 同地形 no-op 报错并报 unchanged；延迟特效（meteor 34-tick/tsunami/quake）回执标注生效延迟。
-- 目录机器同步：divine_power enum 补 nuke/plague/fire/boom/river/oasis 六神力（Task 53 教训①复发修复——模型此前学不会放核弹），desc 改「缺省坐标=相机中心」。
-- 出错修复：builtin 通道墙钟熔断（此前无超时无中止挂 120s）；思考型模型空正文自动回灌「请直接输出正文」重试 ×2；formatRetries 2→4；god_power 别名归一；dsh 动作行 400→4000 字符 + 前端三处静默丢弃改显式 ✗ 工具卡。
-- 效率修复：会话墙钟预算 180s（maxTurns=400 事实无限循环的收束闸）；工具回执分级压缩（查询类 2400/大目录 6000——长任务后期载荷减半）；get_world_digest dynRaces 计数 O(种×单位)→一次分桶 O(单位)。
-- 开放度 +1 维度：get_techs 新工具（各国已研/在研/可研清单——complete_tech 的正向配套，67 工具）。
-
-**模拟空间化（效率低下）**：
-- effectsTick 20+ 灾害全表扫 → unitsNear(x,y,r) 4×4 桶圈选（外扩 1 桶边滞后余量；tornado/acid/volcano/tsunami/blizzard/locust/drought/rainstorm/holystorm/chrono/bloom/haste/sandstorm/typhoon/sinkhole/iceage/famine/blackhole×2/fireball/laser/mech/plasma/lightning×2 全量改造）。
-- tryPickup O(N×M) → itemGrid 每 tick 至多重建一次（claimed 幽灵防护 + indexOf 在场校验）。
-- 鲨群猎游候选 O(鲨×全表) → 先 40 格近场圈选（空则回退全表保远海导向语义）。
-
-**改动文件**: render.ts（统一 y 桶排/RACES 兜底/搁浅姿态/LOD 迟滞/转身渐变）、engine.ts（心跳插值锚点/击退动量/灾害空间化/拾取格网/11 神力方法真回执/wrathStorm·createOasis 返回值/speciate touchMeta/applySave 双段过滤/moveUnit 闭包内联）、emergence.ts（visCache 命中校验）、types.ts（kvx/kvy/pxl/pyl/put/tFlip/claimed 六新字段）、bridge.ts（terrain_paint 真实计数）、bridge-ext.ts（divine_power 32 真回执 + get_techs + make_peace 战争校验）、tools.ts（目录同步 + get_techs）、agent.ts（墙钟预算/回灌重试/formatRetries 4/god_power 别名/回执分级压缩）、providers.ts（builtin 熔断）、OraclePanel.tsx（dsh 反静默丢弃）、oracle.ts（digest O(n)）、server.mjs（dsh 截断 4000）、version.ts（v0.80-preview + CHANGELOG 六条）、scripts/extreme-fix-test.mjs（新，29 断言）。
-
-**验证**: tsc 0 错；polish87 33/33 + ww-dynamic 61/61 + worker-assets 7/7 + extreme-fix 29/29（神谕真回执/击退/插值/搁浅/种化/长跑全绿）。
-**推送**: Git Data API 直推（github.com 443 被沙盒封锁 → blobs/tree/commit/ref 四段式，16 改 10 增 + 噪音清理 1 提交）→ pixel-world-box-v2 main；Actions 双链全绿（Pages 15:01:37Z + Worker 15:04:31Z，CI 探活 healthz {"ok":true,"ai":true,"kv":true}）；线上引擎包已验证包含真回执/墙钟预算标记。CLOUDFLARE_API_TOKEN secret 已换新（sealed box pynacl）。
-**版本节奏**: 升位 v0.80-preview（CHANGELOG 六条：图层根除三连/物理真实感/神秘消失根除/神谕真回执/可靠提速/性能空间化）。
-**评估：十项症状一轮收口——「太假」的三层根因（无动量/走停锢齿/瞬间镜像）全部落在既有的 lx 插值与 buckets 基建上低成本补齐；「闪烁/重叠」共享同一结构性根因（无画家算法）一次性根除；「假成功」的本质是执行语义缺陷（ok=「没抛异常」），32 神力逐一建立「真实计数/读回/明示延迟」的最小回执契约；「效率」的真凶是 effectsTick/拾取/猎游三处没吃桶红利的全表扫 × 串行 rAF 预算制。神谕与渲染自此有了可回归的断言防线（29 断言入 scripts/extreme-fix-test.mjs）。**

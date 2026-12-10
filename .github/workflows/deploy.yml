@@ -33,8 +33,8 @@ jobs:
 
       # export-static.sh：暂移 api 路由 → STATIC_EXPORT=1 构建 → 校验产物。
       # 注意：不能用 `bun run build`（那是沙箱部署链脚本，仓库内不存在）。
-      - name: Static export (basePath=/pixel-world-box-v2)
-        run: bash .zscripts/export-static.sh /pixel-world-box-v2
+      - name: Static export (basePath=/pixel-world-box)
+        run: bash .zscripts/export-static.sh /pixel-world-box
 
       - name: Push to gh-pages
         env:
@@ -49,7 +49,7 @@ jobs:
 
       - name: Probe live site
         run: |
-          URL="https://yylsszx.github.io/pixel-world-box-v2/"
+          URL="https://yylsszx.github.io/pixel-world-box/"
           for i in $(seq 1 12); do
             code=$(curl -s -o /dev/null -m 10 -w "%{http_code}" "$URL" || echo 000)
             if [ "$code" = "200" ]; then echo "Site live: $URL"; exit 0; fi

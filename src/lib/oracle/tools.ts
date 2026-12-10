@@ -426,11 +426,6 @@ export const AGENT_TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'get_techs',
-    desc: '科技树查询：列出各国已研科技数/在研项与进度/当前可研究科技清单（civ_control complete_tech 的正向配套——先查后赐）',
-    args: {},
-  },
-  {
     name: 'civ_control',
     desc: '王国操控八式：create 建国（race+x/y，缺省落点=随机陆地；自带 6 名开国民众）/ rename 改国名（≤16字）/ newKing 换君主（newKing ≤12字）/ destroy 灭国 / setgov 政体革命（0 部落/1 君主/2 神权/3 共和/4 帝国）/ gold 赐财 / knowledge 赐知识（amount 累加，clamp 0..999999）/ complete_tech 秒研科技',
     args: {
@@ -502,17 +497,16 @@ export const AGENT_TOOLS: ToolDef[] = [
   // ————————————————— L4 神力天灾（25+ 神力/清场/宣告） —————————————————
   {
     name: 'divine_power',
-    desc: '全能神力（缺省坐标=相机中心；power 1-3 默认 2 控制强度；radius 2-16 默认 6 控制范围）：攻击系 meteor 陨石/meteor_shower 陨石雨/quake 地震/volcano 火山/lightning 天罚闪电/tornado 龙卷风/tsunami 海啸/blackhole 黑洞/wrath 神怒风暴/acid_rain 酸雨/nuke 核弹/boom 爆炸/plague 瘟疫/fire 天火；气候系 drought 干旱/flood 洪水/blizzard 暴风雪/sandstorm 沙暴/typhoon 台风/locust 蝗灾/famine 饥荒云/ice_age 冰川纪/rain_cloud 雨云/river 开凿河流/oasis 点化绿洲；祝福系 bless 神恩/curse 诅咒/love 爱之甘霖/heal 治疗/mutate 变异/teleport 传送。注意：风暴/云系神力有全球同时存在上限，达上限时工具会明确报错；bless/curse/heal 等区域神力在无目标区域也会报错',
+    desc: '全能神力（缺省坐标=随机落点；power 1-3 默认 2 控制强度；radius 2-16 默认 6 控制范围）：攻击系 meteor 陨石/meteor_shower 陨石雨/quake 地震/volcano 火山/lightning 天罚闪电/tornado 龙卷风/tsunami 海啸/blackhole 黑洞/wrath 神怒风暴/acid_rain 酸雨；气候系 drought 干旱/flood 洪水/blizzard 暴风雪/sandstorm 沙暴/typhoon 台风/locust 蝗灾/famine 饥荒云/ice_age 冰川纪/rain_cloud 雨云；祝福系 bless 神恩/curse 诅咒/love 爱之甘霖/heal 治疗/mutate 变异/teleport 传送',
     args: {
       kind: {
         type: 'string',
-        desc: '神力种类（共 32 种）',
+        desc: '神力种类',
         required: true,
         enum: [
           'meteor', 'meteor_shower', 'quake', 'volcano', 'lightning', 'tornado', 'tsunami', 'drought', 'flood',
           'blizzard', 'sandstorm', 'typhoon', 'acid_rain', 'locust', 'famine', 'ice_age', 'sinkhole', 'blackhole',
           'wrath', 'curse', 'bless', 'love', 'heal', 'mutate', 'teleport', 'rain_cloud',
-          'nuke', 'plague', 'fire', 'boom', 'river', 'oasis',
         ],
       },
       x: { type: 'number', desc: '落点 x（省略则随机）' },

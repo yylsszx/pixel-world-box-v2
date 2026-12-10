@@ -471,9 +471,8 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
       const x = Math.round(clamp(num(a.x, -1), 0, W - 1));
       const y = Math.round(clamp(num(a.y, -1), 0, H - 1));
       const radius = Math.round(clamp(num(a.radius, 5), 1, 20));
-      const n = eng.healArea(x, y, radius);
-      if (n <= 0) throw new Error('该范围内没有可治疗的单位（火焰扑灭/焦土复苏/融冰/去辐射仍会生效）');
-      return { healed: n, at: [x, y], radius };
+      eng.healArea(x, y, radius);
+      return { healed: true, at: [x, y], radius };
     }
 
     case 'gene_control': {
@@ -495,9 +494,8 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
         const x = Math.round(clamp(num(a.x, rndX()), 0, W - 1));
         const y = Math.round(clamp(num(a.y, rndY()), 0, H - 1));
         const radius = Math.round(clamp(num(a.radius, 5), 1, 12));
-        const n = eng.mutateArea(x, y, radius);
-        if (n <= 0) throw new Error('该范围内没有可变异的单位');
-        return { mutated: n, at: [x, y], radius };
+        eng.mutateArea(x, y, radius);
+        return { mutated: true, at: [x, y], radius };
       }
       throw new Error('action 只支持 jump/reroll_trait/mutate_area');
     }
@@ -917,17 +915,6 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
       };
     }
 
-    // 【开放度修复】新能力面：科技树正向查询（complete_tech 此前只能从报错里猜可研清单）
-    case 'get_techs': {
-      const civs2 = eng.civs.filter((c) => c && c.alive).slice(0, 12);
-      const out = civs2.map((c) => {
-        const avail = eng.availableTechs(c).map((t) => t.key);
-        return { kingdom: c.name, researched: (c.techs ?? []).length, researching: c.research ?? null, progress: r2(c.researchP ?? 0), available: avail.slice(0, 24) };
-      });
-      if (out.length === 0) throw new Error('当前没有存活的王国——先建一座王国（civ_control create）或放生文明生物');
-      return { civs: out };
-    }
-
     case 'civ_control': {
       const action = str(a.action).trim();
       if (action === 'create') {
@@ -1093,9 +1080,6 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
         const b = str(a.b).trim();
         if (!b) throw new Error('make_peace 需要参数 b（敌国名）');
         const cb = mustCiv(eng, b);
-        // 【假成功修复】两国本无战争时 makePeace 什么都没结束——先查战争档案再执行
-        const wk = `${Math.min(ca.id, cb.id)}-${Math.max(ca.id, cb.id)}`;
-        if (!eng.warData.has(wk)) throw new Error(`「${ca.name}」与「${cb.name}」并未处于战争状态——无需停战（可用 get_wars 查看正在进行的战争）`);
         eng.makePeace(ca.id, cb.id, str(a.text).trim().slice(0, 120) || '神谕敕令：止戈');
         return { peace: [ca.name, cb.name] };
       }
@@ -1161,44 +1145,36 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
       const power = Math.round(clamp(num(a.power, 2), 1, 3));
       const radius = Math.round(clamp(num(a.radius, 6), 2, 16));
       const at = [x, y];
-      // 【假成功修复】每种神力都带真实回执：静默上限→报错并说明上限；区域生效→真实计数（0=无目标报错）；
-      // 延迟特效→note 标注生效延迟（世界暂停时 fx 不推进——模型复查时读不到变化的原因）。
-      const DELAY_NOTE = '撞击/生效有数秒延迟（暂停时世界不推进，需恢复时间流动后复查）';
       switch (kind) {
-        case 'meteor': eng.meteor(x, y); return { cast: kind, at, note: DELAY_NOTE };
-        case 'meteor_shower': { const count = 3 + power * 3; eng.meteorShower(x, y, radius, count); return { cast: kind, at, radius, count, note: DELAY_NOTE }; }
-        case 'quake': { const m = 4.5 + power * 1.4; eng.natureQuake(x, y, m); return { cast: kind, at, magnitude: r2(m), note: '震波将持续数秒（塌毁/伤亡随震级渐进）' }; }
-        case 'volcano': eng.volcano(x, y, power); return { cast: kind, at, power, note: '火山锥已隆起，岩浆弹将间歇轰击周边' };
+        case 'meteor': eng.meteor(x, y); return { cast: kind, at };
+        case 'meteor_shower': { const count = 3 + power * 3; eng.meteorShower(x, y, radius, count); return { cast: kind, at, radius, count }; }
+        case 'quake': { const m = 4.5 + power * 1.4; eng.natureQuake(x, y, m); return { cast: kind, at, magnitude: r2(m) }; }
+        case 'volcano': eng.volcano(x, y, power); return { cast: kind, at, power };
         case 'lightning': { const n = 2 + power * 2; eng.lightning(x, y, n); return { cast: kind, at, bolts: n }; }
-        case 'tornado': {
-          const n = 1 + (power > 2 ? 1 : 0);
-          const spawned = eng.spawnTornado(x, y, n);
-          if (spawned <= 0) throw new Error('龙卷风已达全世界上限（6 个）——先用 get_nature 查看现存风暴，等旧风暴消散后再放');
-          return { cast: kind, at, requested: n, spawned };
-        }
-        case 'tsunami': { const lv = 4 + power * 2; eng.tsunami(x, y, lv); return { cast: kind, at, level: lv, note: '巨浪正在扩张（约 42 tick 淹没低地）' }; }
-        case 'drought': { const r = 5 + power * 2; if (!eng.drought(x, y, r)) throw new Error('干旱穹顶已达全世界上限（4 座）——稍后再放'); return { cast: kind, at, radius: r }; }
-        case 'flood': { eng.natureFlood(x, y); return { cast: kind, at, note: '洪水即刻漫延，数秒后自动退去' }; }
-        case 'blizzard': { const r = 5 + power * 2; if (!eng.blizzard(x, y, r)) throw new Error('暴风雪已达全世界上限（4 场）——稍后再放'); return { cast: kind, at, radius: r }; }
-        case 'sandstorm': { if (!eng.sandstorm(x, y, radius)) throw new Error('沙尘暴已达全世界上限（3 场）——稍后再放'); return { cast: kind, at, radius }; }
-        case 'typhoon': { if (!eng.typhoon(x, y, radius)) throw new Error('台风已达全世界上限（3 场）——稍后再放'); return { cast: kind, at, radius }; }
-        case 'acid_rain': { if (!eng.acidRain(x, y, radius)) throw new Error('酸雨云已达全世界上限（6 片）——稍后再放'); return { cast: kind, at, radius }; }
-        case 'locust': { if (!eng.locust(x, y, radius)) throw new Error('蝗群已达全世界上限（3 群）——稍后再放'); return { cast: kind, at, radius }; }
-        case 'famine': { if (!eng.famineCloud(x, y, radius)) throw new Error('饥荒之云已达全世界上限（3 朵）——稍后再放'); return { cast: kind, at, radius }; }
-        case 'ice_age': { if (!eng.iceAge(x, y, radius)) throw new Error('冰河寒潮已达全世界上限（2 波）——稍后再放'); return { cast: kind, at, radius }; }
-        case 'sinkhole': { if (!eng.sinkhole(x, y, radius)) throw new Error('天坑已达全世界上限（3 处）——稍后再放'); return { cast: kind, at, radius }; }
-        case 'blackhole': { if (!eng.blackhole(x, y, radius)) throw new Error('黑洞已达全世界上限（2 个）——先观察现有黑洞走完生命周期'); return { cast: kind, at, radius }; }
-        case 'wrath': { if (!eng.wrathStorm(x, y, radius)) throw new Error('神怒风暴已达全世界上限（3 场）——稍后再放'); return { cast: kind, at, radius }; }
-        case 'curse': { const n = eng.curseArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可被诅咒的单位——把坐标移到有生灵的地方'); return { cast: kind, at, radius, afflicted: n }; }
-        case 'bless': { const n = eng.blessArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可受祝福的单位——把坐标移到有生灵的地方'); return { cast: kind, at, radius, blessed: n }; }
-        case 'love': { const n = eng.loveArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可繁衍的生物——把坐标移到有生灵的地方'); return { cast: kind, at, radius, touched: n }; }
-        case 'heal': { const n = eng.healArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可治疗的单位（火焰扑灭/焦土复苏仍会生效）'); return { cast: kind, at, radius, healed: n }; }
-        case 'mutate': { const n = eng.mutateArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可变异的单位'); return { cast: kind, at, radius, mutated: n }; }
-        case 'teleport': { const n = eng.teleportArea(x, y, radius); if (n <= 0) throw new Error('该范围内没有可传送的单位'); return { cast: kind, at, radius, teleported: n }; }
-        case 'rain_cloud': { if (!eng.rainCloud(x, y, radius)) throw new Error('甘霖云已达全世界上限（6 朵）——稍后再放'); return { cast: kind, at, radius }; }
+        case 'tornado': { const n = 1 + (power > 2 ? 1 : 0); eng.spawnTornado(x, y, n); return { cast: kind, at, count: n }; }
+        case 'tsunami': { const lv = 4 + power * 2; eng.tsunami(x, y, lv); return { cast: kind, at, level: lv }; }
+        case 'drought': { const r = 5 + power * 2; eng.drought(x, y, r); return { cast: kind, at, radius: r }; }
+        case 'flood': eng.natureFlood(x, y); return { cast: kind, at };
+        case 'blizzard': { const r = 5 + power * 2; eng.blizzard(x, y, r); return { cast: kind, at, radius: r }; }
+        case 'sandstorm': eng.sandstorm(x, y, radius); return { cast: kind, at, radius };
+        case 'typhoon': eng.typhoon(x, y, radius); return { cast: kind, at, radius };
+        case 'acid_rain': eng.acidRain(x, y, radius); return { cast: kind, at, radius };
+        case 'locust': eng.locust(x, y, radius); return { cast: kind, at, radius };
+        case 'famine': eng.famineCloud(x, y, radius); return { cast: kind, at, radius };
+        case 'ice_age': eng.iceAge(x, y, radius); return { cast: kind, at, radius };
+        case 'sinkhole': eng.sinkhole(x, y, radius); return { cast: kind, at, radius };
+        case 'blackhole': eng.blackhole(x, y, radius); return { cast: kind, at, radius };
+        case 'wrath': eng.wrathStorm(x, y, radius); return { cast: kind, at, radius };
+        case 'curse': eng.curseArea(x, y, radius); return { cast: kind, at, radius };
+        case 'bless': eng.blessArea(x, y, radius); return { cast: kind, at, radius };
+        case 'love': eng.loveArea(x, y, radius); return { cast: kind, at, radius };
+        case 'heal': eng.healArea(x, y, radius); return { cast: kind, at, radius };
+        case 'mutate': eng.mutateArea(x, y, radius); return { cast: kind, at, radius };
+        case 'teleport': eng.teleportArea(x, y, radius); return { cast: kind, at, radius };
+        case 'rain_cloud': eng.rainCloud(x, y, radius); return { cast: kind, at, radius };
         // —— v5 新增六神力（引擎早已有、神谕此前不可达的权柄）——
         case 'nuke': { eng.nuke(x, y, power); return { cast: kind, at, power, note: '蘑菇云/辐射污染/大坑——核打击已落地' }; }
-        case 'plague': { const r = Math.max(3, radius); const n = eng.plagueArea(x, y, r); if (n <= 0) throw new Error('该范围内没有可染疫的单位（亡灵/免疫体质不受影响）'); return { cast: kind, at, radius: r, infected: n }; }
+        case 'plague': { const r = Math.max(3, radius); eng.plagueArea(x, y, r); return { cast: kind, at, radius: r }; }
         case 'fire': {
           const r = Math.max(2, Math.min(12, radius));
           let ignited = 0;
@@ -1206,27 +1182,15 @@ export function runExt(eng: GameEngine, name: string, a: Record<string, unknown>
           for (let yy = Math.max(0, y - r); yy <= Math.min(H - 1, y + r); yy++) {
             for (let xx = Math.max(0, x - r); xx <= Math.min(W - 1, x + r); xx++) {
               if ((xx - x) ** 2 + (yy - y) ** 2 > rr2) continue;
-              const i = yy * W + xx;
-              if (eng.fireSet.has(i)) continue;
-              eng.ignite(i);
-              if (eng.fireSet.has(i)) ignited++; // 【假成功修复】只计真实着火格（可燃物才烧得起来）
+              eng.ignite(yy * W + xx);
+              ignited++;
             }
           }
-          if (ignited === 0) throw new Error('该区域没有可燃物（水/岩石/沙地/雪原点不着）——把火种移到草原/森林/焦土');
           return { cast: kind, at, radius: r, ignited };
         }
-        case 'boom': {
-          const rr = Math.max(2, radius);
-          const killR = rr + 0.5;
-          let before = 0;
-          for (const u of eng.units) { if (!u.dead && (u.x - x) ** 2 + (u.y - y) ** 2 <= killR * killR) before++; }
-          eng.boom(x, y, rr);
-          let after = 0;
-          for (const u of eng.units) { if (!u.dead && (u.x - x) ** 2 + (u.y - y) ** 2 <= killR * killR) after++; }
-          return { cast: kind, at, radius: rr, killed: Math.max(0, before - after) };
-        }
-        case 'river': { if (!eng.carveRiver(x, y)) throw new Error('落点已在水上——无需开凿（换个内陆坐标）'); return { cast: kind, at, note: '河流已开始蜿蜒入海' }; }
-        case 'oasis': { const g = eng.createOasis(x, y); return { cast: kind, at, greened: g?.greened ?? 0, palms: g?.palms ?? 0 }; }
+        case 'boom': { eng.boom(x, y, Math.max(2, radius)); return { cast: kind, at, radius }; }
+        case 'river': { eng.carveRiver(x, y); return { cast: kind, at }; }
+        case 'oasis': { eng.createOasis(x, y); return { cast: kind, at }; }
         default: throw new Error(`未知神力 ${kind}（可用 32 种：meteor/meteor_shower/quake/volcano/lightning/tornado/tsunami/drought/flood/blizzard/sandstorm/typhoon/acid_rain/locust/famine/ice_age/sinkhole/blackhole/wrath/curse/bless/love/heal/mutate/teleport/rain_cloud/nuke/plague/fire/boom/river/oasis）`);
       }
     }

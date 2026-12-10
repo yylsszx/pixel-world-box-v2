@@ -294,19 +294,15 @@ function run(eng: GameEngine, name: string, a: Record<string, unknown>): unknown
       const r = Math.max(1, Math.min(12, Math.round(num(a.radius, 3))));
       if (x < 0 || y < 0 || x >= W || y >= H) throw new Error(`坐标越界（世界为 ${W}×${H}）`);
       let n = 0;
-      let total = 0;
       const r2 = r * r;
       for (let yy = Math.max(0, y - r); yy <= Math.min(H - 1, y + r); yy++) {
         for (let xx = Math.max(0, x - r); xx <= Math.min(W - 1, x + r); xx++) {
           if ((xx - x) ** 2 + (yy - y) ** 2 > r2) continue;
-          total++;
-          if (eng.terrain[yy * W + xx] === t) continue; // 【假成功修复】同地形 no-op 不计入（setTerrain 静默跳过）
           eng.setTerrain(yy * W + xx, t);
           n++;
         }
       }
-      if (n === 0) throw new Error(`该区域 ${total} 格已全部是${TERRAIN_LABEL[t]}——没有发生任何地形改变。换一种地形或换个位置。`);
-      return { painted: n, terrain: TERRAIN_LABEL[t], at: [x, y], radius: r, unchanged: total - n };
+      return { painted: n, terrain: TERRAIN_LABEL[t], at: [x, y], radius: r };
     }
 
     case 'create_law': {

@@ -410,16 +410,6 @@ export interface Unit {
   /** 渲染插值：本帧插值后的渲染坐标（frame() 每帧计算，sprites 绘制用） */
   rx?: number;
   ry?: number;
-  /** 【物理修复】心跳插值锚点：pxl/pyl = 上一次 parity 心跳前的位置，put = 那一 tick 的序号
-   *  （parity 半频心跳下插值跨 2 tick 恒速滑行，根治 7.6Hz 走停锯齿；put=-1 哨兵 = 直读不插值） */
-  pxl?: number;
-  pyl?: number;
-  put?: number;
-  /** 【物理修复】战斗击退动量（JS 侧 post-pass 积分：0.74/tick 衰减，通行/城墙门控） */
-  kvx?: number;
-  kvy?: number;
-  /** 【物理修复】视觉转身渐变（-1 左 / +1 右；每帧向 u.flip 目标步进 0.2 —— 卡牌式翻转） */
-  tFlip?: number;
   /** 亚像素绘制坐标（Task 48-A1）：rx*2 的全精度世界画布坐标 —— 取整会造成 zoom≥4 时
    *  2-6 屏幕像素的阶梯跳动，改为浮点让 fillRect 自带亚像素光栅（最近邻放大后即平滑像素滚动） */
   dpx?: number;
@@ -1698,8 +1688,6 @@ export interface GroundItem {
   y: number;
   /** 腐坏龄（瞬态不入档）：肉块扫掠每 20 tick 一龄，八龄即朽归土——荒野无主之肉的归宿 */
   age?: number;
-  /** 【性能修复】本 tick 已被拾取标记（格网索引瞬时失效防护——重建时自然清除，不入档） */
-  claimed?: boolean;
 }
 
 /** 血迹残留（地面 decal：受击/死亡血溅 — 瞬态不入档，随时间淡出） */

@@ -1055,23 +1055,15 @@ function OracleBody() {
         // {r} 动作行真执行：wb_spawn/wb_weather 受理的动作经桥下达，逐行解析后在活引擎上执行，
         // 结果以工具卡入流（失败以 ✗ 摘要呈现——与默认面工具卡同形状，非静默）
         const runDshAction = (line: string) => {
-          // 【假成功修复】三处静默丢弃改为显式 ✗ 工具卡入流 —— 服务端已回「已受理」而前端蒸发是最恶劣的假成功
-          const pushFail = (name: string, why: string) =>
-            setLive((prev) =>
-              prev
-                ? { ...prev, phase: 'invoke' as const, invoking: name, tools: [...prev.tools, { name, args: {}, ok: false, summary: `✗ ${why}` }] }
-                : prev,
-            );
-          if (!eng) { pushFail('bridge', '世界引擎未就绪——动作未执行'); return; }
+          if (!eng) return;
           const rest = line.slice(DSH_ACTION_MARK.length);
           const sp = rest.indexOf(' ');
-          if (sp <= 0) { pushFail('bridge', '动作行格式损坏（无工具名段）'); return; }
+          if (sp <= 0) return;
           const name = rest.slice(0, sp).trim();
           let args: Record<string, unknown> = {};
           try {
             args = JSON.parse(rest.slice(sp + 1)) as Record<string, unknown>;
           } catch {
-            pushFail(name || 'bridge', '动作参数 JSON 解析失败（可能被服务端截断）——动作未执行');
             return;
           }
           const r = executeOracleTool(eng, name, args);

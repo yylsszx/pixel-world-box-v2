@@ -201,19 +201,15 @@ export interface VisCache {
   crest: boolean;
 }
 
-/** 【贴图回退修复】缓存条目附记建缓存时的 vis/sprite 引用（命中校验用） */
-type VisCacheEntry = VisCache & { vis: VisGenome; sprite: string };
-const visCacheMap = new Map<number, VisCacheEntry>();
+const visCacheMap = new Map<number, VisCache>();
 
-/** 取/建某动态物种的渲染缓存（base = 根族系色板）。
- *  【贴图回退修复】缓存命中必须校验 vis/sprite 仍是建缓存时的那套 —— 旧版「命中即返」
- *  在任何漏调 invalidateVisCache 的 vis 写点下会让全物种永久渲染旧外观（回退成旧贴图）。 */
+/** 取/建某动态物种的渲染缓存（base = 根族系色板） */
 export function visCacheFor(race: number, vis: VisGenome | undefined | null, sprite: string): VisCache | null {
   if (!vis) return null;
   const hit = visCacheMap.get(race);
-  if (hit && hit.vis === vis && hit.sprite === sprite) return hit;
+  if (hit) return hit;
   const base = SPRITE_BASE[sprite] ?? SPRITE_BASE.wolf;
-  const vc: VisCacheEntry = {
+  const vc: VisCache = {
     body: shiftColor(base.body, vis),
     dark: shiftColor(base.dark, vis, -0.04),
     light: shiftColor(base.light, vis, 0.05),
@@ -228,8 +224,6 @@ export function visCacheFor(race: number, vis: VisGenome | undefined | null, spr
     glow: !!vis.glow,
     pattern: vis.pattern,
     crest: !!vis.crest,
-    vis,
-    sprite,
   };
   if (vis.glow) vc.accent = '#7df9ff';
   visCacheMap.set(race, vc);

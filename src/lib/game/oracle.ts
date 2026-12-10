@@ -135,15 +135,9 @@ export function buildOracleContext(eng: GameEngine): string {
 
   // —— 涌现层：动态种化新物种 + 涌现武器谱系（不可预测发展的证据链） ——
   if (eng.dynRaces.size > 0) {
-    // 【性能修复】旧版每动态物种全表扫 units（O(种×单位)≈ 64×3400=21 万次/调用）→ 一次分桶 O(单位)
-    const popByRace = new Map<number, number>();
-    for (const u of eng.units) {
-      if (u.dead) continue;
-      popByRace.set(u.race, (popByRace.get(u.race) ?? 0) + 1);
-    }
     const dyn = [...eng.dynRaces.entries()].map(([id, info]) => {
       const def = RACES[id];
-      const n = popByRace.get(id) ?? 0;
+      const n = eng.units.reduce((m, u) => m + (u.dead || u.race !== id ? 0 : 1), 0);
       return `${def?.name ?? '?'}（源自${RACES[info.parent]?.name ?? '?'}，现存${n}头${def?.dynTint ? '，头顶异色标记' : ''}）`;
     });
     L.push(`【演化奇点】种化诞生的全新物种：${dyn.join('；')}`);
