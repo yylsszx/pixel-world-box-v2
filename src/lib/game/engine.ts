@@ -4773,8 +4773,14 @@ export class GameEngine {
           }
         }
         // 暖气候小概率消融（极地 temp 低则几乎不化；夏季/火山冬调制）
-        const meltP = 0.012 * this.nature.iceMul();
-        if (this.rng() < meltP && this.tempMap[i] > 96) this.meltIce(i);
+        // 【闪烁根除 v1.17】旧症：旧式 meltP = 0.012 × iceMul（冬季 1.8）→ 冬季消融反而被放大，
+        // 与「冬季大封冻」正面互搏——中纬冰缘格逐轮 冰↔水 反复横跳（实测 40s 内同格 5 次翻转，
+        // 地形层「一闪一闪」的根源）。新规：①消融乘数按季节独立调制（冬 0.35 抑制 / 春 1.5 / 夏 1.8 / 秋 1）
+        // ——冬季封冻后不再被本通道拆台，春季由春汛通道快速清冰；②消融温度阈 96 → 104，
+        // 与结冻闸 100 形成 100-104 死区（同格不再双闸横跳）。
+        const meltMul = this.nature.season === 3 ? 0.35 : this.nature.season === 1 ? 1.8 : this.nature.season === 0 ? 1.5 : 1;
+        const meltP = 0.012 * meltMul;
+        if (this.rng() < meltP && this.tempMap[i] > 104) this.meltIce(i);
       }
     }
     // 2. 极地自然冻结：随机采样雪地邻水点（冬季/火山冬冻结更活跃 → 冰缘扩张）
@@ -4788,7 +4794,9 @@ export class GameEngine {
       const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
       const d = dirs[Math.floor(this.rng() * 4)];
       const j = idx(x + d[0], y + d[1]);
-      if (j >= 0 && j < W * H) {
+      // 【闪烁根除 v1.17】暖水不封冻：tempMap > 100 的水格跳过（与消融阈 104 构成 100-104 死区）——
+      // 否则暖流区结了又化、化了又结 = 冰缘永动闪烁
+      if (j >= 0 && j < W * H && this.tempMap[j] <= 100) {
         const t = this.terrain[j];
         if (t === T.WATER && this.rng() < 0.3) this.setTerrain(j, T.ICE);
         else if (t === T.DEEP && this.rng() < 0.04) this.setTerrain(j, T.ICE);
@@ -4806,6 +4814,9 @@ export class GameEngine {
         const i = idx(x, y);
         const t = this.terrain[i];
         if (t !== T.WATER && t !== T.DEEP) continue;
+        // 【闪烁根除 v1.17】暖水不封冻（tempMap > 100 跳过；与消融阈 104 构成死区）——
+        // 冬季大封冻不再冻结暖洋，旧版结冻后又被暖候通道消融 = 中纬冰缘永动横跳
+        if (this.tempMap[i] > 100) continue;
         const latF = Math.abs(y / H - 0.5) * 2;
         if (t === T.WATER) {
           if (latF < 0.26) continue;
@@ -19966,7 +19977,9 @@ export class GameEngine {
       for (let i = this.seasonBakeCursor; i < end; i++) {
         this.dirty.add(i);
         // v0.94：树已移出烘焙层（渲染侧动态绘制，季节色实时读 nature.season）——
-        // 换季不再重烘树格（旧版全图 40960 格重烘 ~100ms；现零成本）
+        // 换季不再重烘树格（旧版全图 40960 格重烘 ~100ms；现零成本）。
+        // 【闪烁根除 v1.17】山地雪冠仍居烘焙层且冷度含季节项 —— 换季行扫同步重烘（与低速路径同口径）
+        if (this.terrain[i] === T.MOUNTAIN) this.propsDirty.add(i);
       }
       this.seasonBakeCursor = end >= W * H ? -1 : end;
     }

@@ -234,7 +234,10 @@ export class NatureSystem {
       } else {
         for (let i = 0; i < W * H; i++) {
           this.eng.dirty.add(i);
-          if (this.eng.terrain[i] === T.FOREST) this.eng.propsDirty.add(i);
+          // 【闪烁根除 v1.17】山地雪冠随季重烘：flushProps 的 drawMountainProp 冷度含季节项（冬 +0.25 / 夏 -0.1），
+          // 旧版换季只重烘森林 → 冬雪冠滞留到盛夏、夏峰雪山直到入冬才补雪 —— 雪山观感与季节脱钩。
+          const ti = this.eng.terrain[i];
+          if (ti === T.FOREST || ti === T.MOUNTAIN) this.eng.propsDirty.add(i);
         }
       }
       if (first) return; // 开局/读档基线：不宣告（HUD 已示当前季节）

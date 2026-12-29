@@ -497,16 +497,25 @@ export class WorldSim {
       if (tv < accTh) {
         const before = g;
         this.glacier[i] = Math.min(255, g + 2 + ((this.rng() * 3) | 0)); // +2~4
-        if (before <= 80 && this.glacier[i] > 80) {
+        const after = this.glacier[i];
+        if (before <= 80 && after > 80) {
           eng.dirty.add(i); // 视觉冰盖阈值跨越 → 重绘
           this.glacierTiles++;
+        } else if (after > 80) {
+          // 【闪烁根除 v1.17】冰川白度渐变重烘：tint 亮度随冰量 80→255 连续变化，旧版只在跨 80 一瞬重绘、
+          // 之后冰量再涨也不重烘 → 冰盖白度卡死在初跨值（格子间花白不均）。改为每 +44 冰量档重烘一帧。
+          if ((((before - 81) / 44) | 0) !== (((after - 81) / 44) | 0)) eng.dirty.add(i);
         }
       } else if (tv > 0.1 && g > 0) {
         // 消融（火山灰期全球降温由 tempF 的 ash 项自动反馈为扩张）
         this.glacier[i] = Math.max(0, g - 3);
-        if (g > 80 && this.glacier[i] <= 80) {
+        const after = this.glacier[i];
+        if (g > 80 && after <= 80) {
           eng.dirty.add(i);
           this.glacierTiles--;
+        } else if (g > 80) {
+          // 同上：消融中的白度档位变化同步重烘（消融中格子白度不再卡死）
+          if ((((g - 81) / 44) | 0) !== (((after - 81) / 44) | 0) && after > 80) eng.dirty.add(i);
         }
       }
     }
@@ -544,8 +553,9 @@ export class WorldSim {
         }
       }
       // 退：消融殆尽 → 清零（retreat，露出原地形；雪线进退交给群系漂移）
+      // 【闪烁根除 v1.17】删死代码：旧版此处 if (glacier[i] > 80) 在 <30 分支内永假 ——
+      // glacierTiles 账目本就由消融分支在跨 80 时减记；<30 清零无视觉变化，不需重绘。
       if (this.glacier[i] > 0 && this.glacier[i] < 30) {
-        if (this.glacier[i] > 80) this.glacierTiles--;
         this.glacier[i] = 0;
       }
     }

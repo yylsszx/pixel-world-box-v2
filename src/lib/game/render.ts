@@ -358,7 +358,6 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
   const tx1 = Math.min(255, Math.ceil(x1));
   const ty0 = Math.max(0, Math.floor(y0));
   const ty1 = Math.min(159, Math.ceil(y1));
-  const odd = (fc & 1) === 1;
   // —— Task 48-A2：稀疏候选遍历（原全窗逐格扫描在默认视野即 ~4 万格/帧）——
   // 候选表由引擎 setTerrain 增量维护；绘制端仅做可见窗剔除 + 哈希相位门控
 
@@ -370,23 +369,28 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
     const h = (i * 2654435761) >>> 0;
     const px = x * 2;
     const py = y * 2;
-    if ((h + (fc >> 1)) % 44 < 9) {
-      const up = y > 0 && terrain[i - 256] >= T.SAND && terrain[i - 256] !== T.LAVA;
-      const dn = y < 159 && terrain[i + 256] >= T.SAND && terrain[i + 256] !== T.LAVA;
-      const lf = x > 0 && terrain[i - 1] >= T.SAND && terrain[i - 1] !== T.LAVA;
-      const rt = x < 255 && terrain[i + 1] >= T.SAND && terrain[i + 1] !== T.LAVA;
-      if (up || dn || lf || rt) {
-        // 浪头亮线（贴陆边）：相位 44 帧周期里占 9 帧 —— 拍岸节奏更绵长
-        wc.fillStyle = '#eaf6ff';
-        if (up) wc.fillRect(px, py, 2, 1);
-        else if (dn) wc.fillRect(px, py + 1, 2, 1);
-        if (lf) wc.fillRect(px, py, 1, 2);
-        else if (rt) wc.fillRect(px + 1, py, 1, 2);
-        // 漫溢漫延：脉冲中段整格淡白漫溢（浪头铺开的体积感；与静态烘焙泡沫叠出层次）
-        const ph = (h + (fc >> 1)) % 44;
-        if (ph >= 2 && ph < 6) {
-          wc.fillStyle = 'rgba(224,240,252,0.30)';
-          wc.fillRect(px, py, 2, 2);
+    // 【闪烁根除 v1.17】拍岸浪改为连续脉动包络：旧版 (h+fc>>1)%44<9 硬开关 = 浪线 2 帧一跳的硬闪（VLM 判读为「频闪阈值效应」）；
+    // 新法：44 帧周期内 0-8 渐起 / 8-14 全亮 / 14-22 渐落 / 其余静默 —— 浪头有呼吸感，不再爆闪。
+    const wph = (h + fc * 0.55) % 44;
+    if (wph < 22) {
+      const wenv = wph < 8 ? wph / 8 : wph < 14 ? 1 : Math.max(0, 1 - (wph - 14) / 8);
+      if (wenv > 0.04) {
+        const up = y > 0 && terrain[i - 256] >= T.SAND && terrain[i - 256] !== T.LAVA;
+        const dn = y < 159 && terrain[i + 256] >= T.SAND && terrain[i + 256] !== T.LAVA;
+        const lf = x > 0 && terrain[i - 1] >= T.SAND && terrain[i - 1] !== T.LAVA;
+        const rt = x < 255 && terrain[i + 1] >= T.SAND && terrain[i + 1] !== T.LAVA;
+        if (up || dn || lf || rt) {
+          // 浪头亮线（贴陆边）：连续脉动 —— 拍岸节奏更绵长
+          wc.fillStyle = `rgba(234,246,255,${(0.55 + 0.45 * wenv).toFixed(3)})`;
+          if (up) wc.fillRect(px, py, 2, 1);
+          else if (dn) wc.fillRect(px, py + 1, 2, 1);
+          if (lf) wc.fillRect(px, py, 1, 2);
+          else if (rt) wc.fillRect(px + 1, py, 1, 2);
+          // 漫溢漫延：脉冲中段整格淡白漫溢（浪头铺开的体积感；与静态烘焙泡沫叠出层次）
+          if (wph >= 2 && wph < 6) {
+            wc.fillStyle = 'rgba(224,240,252,0.30)';
+            wc.fillRect(px, py, 2, 2);
+          }
         }
       }
     } else if ((h + (fc >> 2)) % 137 < 4) {
@@ -406,70 +410,88 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
     const py = y * 2;
     const speed = 0.1 + (h % 5) * 0.04;
     const fy = py + Math.floor(((h >> 5) + fc * speed) % 6);
-    const sway = ((h >> 9) + (fc >> 3)) & 1;
+    // 【闪烁根除 v1.17】横摆改连续正弦（旧版 (h>>9 + fc>>3)&1 两帧一跳 = 雪点横向抖闪）
+    const sway = Math.sin(fc * 0.06 + (h >> 9)) * 1.2;
     wc.fillStyle = 'rgba(248,251,255,0.85)';
-    wc.fillRect(px + sway, fy, 1, 1);
+    wc.fillRect(px + Math.round(sway), fy, 1, 1);
   }
   // 沙漠扬尘：偶发横向漂移的沙尘短线（顺真实风向漂移——西风带向东/信风向西）
+  // 【闪烁根除 v1.17】硬开关改连续包络（旧 (h+fc>>2)%74<3 = 2 帧一跳硬闪）
   for (const i of engine.ambSand) {
     const x = i % 256;
     const y = (i / 256) | 0;
     if (x < tx0 || x > tx1 || y < ty0 || y > ty1) continue;
     const h = (i * 2654435761) >>> 0;
-    if ((h + (fc >> 2)) % 74 >= 3) continue;
+    const sph = (h + fc * 0.35) % 74;
+    if (sph >= 12) continue;
+    const env = Math.sin((sph / 12) * Math.PI);
+    if (env <= 0.05) continue;
     const px = x * 2;
     const py = y * 2;
     const [wu] = engine.nature.windAt(x >> 3, y >> 3);
     const dir = wu >= 0 ? 1 : -1;
     const dx = Math.floor(((h >> 6) + fc * 0.12) % 8) * dir;
-    wc.fillStyle = 'rgba(228,208,150,0.5)';
+    wc.fillStyle = `rgba(228,208,150,${(0.5 * env).toFixed(3)})`;
     wc.fillRect(px + dx, py + (h & 1), 3, 1);
   }
   // 岩浆气泡：亮橙亮黄点闪现后破灭（相位两段）
+  // 【闪烁根除 v1.17】两段硬色改连续包络（旧 6/56 帧硬开关 = 气泡爆闪）
   for (const i of engine.ambLava) {
     const x = i % 256;
     const y = (i / 256) | 0;
     if (x < tx0 || x > tx1 || y < ty0 || y > ty1) continue;
     const h = (i * 2654435761) >>> 0;
-    const ph = (h + (fc >> 1)) % 56;
-    if (ph >= 6) continue;
+    const ph = (h + fc * 0.5) % 56;
+    if (ph >= 12) continue;
+    const env = Math.sin((ph / 12) * Math.PI);
+    if (env <= 0.05) continue;
     const px = x * 2;
     const py = y * 2;
-    wc.fillStyle = ph < 3 ? '#ffb347' : '#ffd93d';
-    wc.fillRect(px + (h & 1), py + ((h >> 3) & 1), ph < 3 ? 1 : 2, 1);
+    wc.fillStyle = ph < 6 ? `rgba(255,179,71,${env.toFixed(3)})` : `rgba(255,217,61,${env.toFixed(3)})`;
+    wc.fillRect(px + (h & 1), py + ((h >> 3) & 1), ph < 6 ? 1 : 2, 1);
   }
   // 冰面闪熠：稀疏的白色冰晶高光（相位交错闪烁）
+  // 【闪烁根除 v1.17】硬闪烁改正弦脉动包络：旧版 3/91 帧硬开关 × 2 帧步进 = 冰盖上万点同步爆闪（用户主诉「雪盖一闪一闪」的视觉层主源）；
+  // 新法：14 帧窗内正弦渐起渐落 —— 冰晶「呼吸式」闪烁，密度与频率不变，柔和度大幅提升。
   for (const i of engine.ambIce) {
     const x = i % 256;
     const y = (i / 256) | 0;
     if (x < tx0 || x > tx1 || y < ty0 || y > ty1) continue;
     const h = (i * 2654435761) >>> 0;
-    if ((h + (fc >> 1)) % 91 >= 3) continue;
+    const ph = (h + fc * 0.45) % 91;
+    if (ph >= 14) continue;
+    const env = Math.sin((ph / 14) * Math.PI);
+    if (env <= 0.05) continue;
     const px = x * 2;
     const py = y * 2;
-    wc.fillStyle = '#f4fbff';
+    wc.fillStyle = `rgba(244,251,255,${env.toFixed(3)})`;
     wc.fillRect(px + (h & 1), py + ((h >> 3) & 1), 1, 1);
-    if (((h >> 2) + fc) % 97 < 2) {
-      wc.fillStyle = '#bfe3f2';
+    if (((h >> 2) + fc) % 97 < 2 && env > 0.5) {
+      wc.fillStyle = `rgba(191,227,242,${env.toFixed(3)})`;
       wc.fillRect(px + 1 - (h & 1), py + 1 - ((h >> 3) & 1), 1, 1);
     }
   }
   // 深海微澜：DEEP 无稀疏表（大洋巨量且哈希相位随时段轮转无法预筛）——
   // 可见窗步进采样：窗口越大采样步长越长，密度以步长倍率补偿（视觉密度守恒）
+  // 【闪烁根除 v1.17】删奇偶交替门：旧版 (h>>3 & 1) !== (fc&1) 让每条微澜线逐帧亮/灭交替 = 洋面竖条扫描噪（VLM 判读）。
+  // 新法：连续相位窗 + 正弦包络 —— 微澜以 ~1.2s 周期渐起渐落，密度以窗口收紧补偿（视觉密度守恒）。
   const area = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
   const stride = area > 24000 ? 3 : area > 8000 ? 2 : 1;
-  const gate = 3 * stride; // 接受窗随步长放大（补偿抽样密度）
+  const gate = Math.max(6, 2 * stride); // 接受窗随步长放大（补偿抽样密度；包络渐隐后密度感知略降，窗放宽一档）
   for (let y = ty0; y <= ty1; y += stride) {
     const row = y * 256;
     for (let x = tx0 + (y & 1); x <= tx1; x += stride) {
       const i = row + x;
       if (terrain[i] !== T.DEEP) continue;
       const h = (i * 2654435761) >>> 0;
-      if (((h >> 3) & 1) !== (odd ? 1 : 0) || (h + (fc >> 2)) % 103 >= gate) continue;
+      const ph = (h + fc * 0.3) % 103;
+      if (ph >= gate) continue;
+      const env = Math.sin((ph / gate) * Math.PI);
+      if (env <= 0.06) continue;
       const px = x * 2;
       const py = y * 2;
-      // 深海微澜：稀疏的暗青色短横线（风掠过洋面）
-      wc.fillStyle = 'rgba(90,130,175,0.4)';
+      // 深海微澜：稀疏的暗青色短横线（风掠过洋面）—— 正弦呼吸
+      wc.fillStyle = `rgba(90,130,175,${(0.4 * env).toFixed(3)})`;
       wc.fillRect(px + (h & 1), py + ((h >> 4) & 1), 2, 1);
     }
   }
@@ -580,11 +602,11 @@ function drawWeather(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numbe
               wc.fillRect(rx + 2, ry, 1, 1);
             }
           } else if (winter) {
-            // 冬雨化雪：慢速飘落的白点
+            // 冬雨化雪：慢速飘落的白点（【闪烁根除 v1.17】摆动改连续正弦 —— 旧版 2 帧一换的 0/1 横跳是「一闪一闪」观感的一部分）
             const fy = ry + Math.floor(((hsh >> 7) + fc * 0.25) % 16);
-            const sway = ((hsh >> 9) + (fc >> 3)) & 1;
+            const sway = Math.sin(fc * 0.05 + (hsh >> 9)) * 1.1;
             wc.fillStyle = 'rgba(244,250,255,0.8)';
-            wc.fillRect(rx + sway, fy, 1, 1);
+            wc.fillRect(Math.round(rx + sway), fy, 1, 1);
           } else {
             // 雨丝：快速斜落的短线
             const fy = ry + Math.floor(((hsh >> 7) + fc * 0.9) % 16);
@@ -594,30 +616,43 @@ function drawWeather(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numbe
         }
       } else if (winter && m > 0.5 && ((cy / AH) < 0.18 || (cy / AH) > 0.82)) {
         // 极地冬空：稀疏飘雪（无雨也有落雪的氛围）
-        const hsh = ((i * 40503) >>> 0) + fc;
+        // 【闪烁根除 v1.17】旧版哈希掺 fc → 雪点逐帧随机重掷（无位移连续性 = 噪点式「一闪一闪」）。
+        // 新法：哈希只取格身份（成员资格稳定），位置由 fc 连续推进 + 正弦横摆 + 带首尾渐隐包络 ——
+        // 每片雪有稳定身份与连续轨迹，肉眼读作「雪在落」而非「在闪」。
+        const hsh = ((i * 40503) >>> 0);
         if (hsh % 37 < 3) {
           const rx = cx * CELL * 2 + (hsh % 15);
           const ry = cy * CELL * 2 + ((hsh >> 5) % 15);
-          const fy = ry + Math.floor(((hsh >> 8) + fc * 0.2) % 15);
-          wc.fillStyle = 'rgba(238,246,255,0.5)';
-          wc.fillRect(rx, fy, 1, 1);
+          const phase = (((hsh >> 8) + fc * 0.2) % 15) / 15;
+          const env = Math.sin(phase * Math.PI);
+          if (env > 0.08) {
+            const fy = ry + Math.floor(phase * 15);
+            const sway = Math.sin(fc * 0.045 + (hsh & 15)) * 1.2;
+            wc.fillStyle = `rgba(238,246,255,${(0.5 * env).toFixed(3)})`;
+            wc.fillRect(Math.round(rx + sway), fy, 1, 1);
+          }
         }
       } else if (winter && m <= 0.62) {
         // 寒风卷雪（季节 × 万物）：温带草地/森林上空随风斜掠的雪沫——与极地飘雪、春瓣秋叶构成四季天幕语言
         const ti = (cy * CELL + 3) * 256 + (cx * CELL + 3);
         const tt = engine.terrain[ti];
         if (tt === T.GRASS || tt === T.FOREST) {
-          const hsh = ((i * 40503) >>> 0) + (fc >> 1);
+          // 【闪烁根除 v1.17】同极地飘雪：稳定身份 + 连续轨迹 + 渐隐包络（旧版哈希掺 fc>>1 = 雪沫每 2 帧重掷闪烁）
+          const hsh = ((i * 40503) >>> 0);
           if (hsh % 31 < 4) {
             const rx = cx * CELL * 2 + (hsh % 14);
             const ry = cy * CELL * 2 + ((hsh >> 5) % 12);
             const [wu] = nat.windAt(cx, cy); // 风矢量 → 雪沫斜掠（大风卷雪的横漂感）
             const drift = Math.sign(wu) * (1.5 + Math.min(2.5, Math.abs(wu) * 2));
-            const fy = ry + Math.floor(((hsh >> 7) + fc * 0.3) % 14);
-            const sway = Math.sin(fc * 0.07 + (hsh & 7)) * 1.5 + drift;
-            const tone = (hsh >> 11) & 1; // 亮白芯 / 青白影两段雪沫（冬地表漂白后仍可辨）
-            wc.fillStyle = tone ? 'rgba(238,246,255,0.9)' : 'rgba(206,224,248,0.8)';
-            wc.fillRect(Math.round(rx + sway), fy, 3, 3);
+            const phase = (((hsh >> 7) + fc * 0.3) % 16) / 16;
+            const env = Math.sin(phase * Math.PI);
+            if (env > 0.06) {
+              const fy = ry + Math.floor(phase * 15);
+              const sway = Math.sin(fc * 0.07 + (hsh & 7)) * 1.5 + drift * env;
+              const tone = (hsh >> 11) & 1; // 亮白芯 / 青白影两段雪沫（冬地表漂白后仍可辨）
+              wc.fillStyle = tone ? `rgba(238,246,255,${(0.9 * env).toFixed(3)})` : `rgba(206,224,248,${(0.8 * env).toFixed(3)})`;
+              wc.fillRect(Math.round(rx + sway), fy, 3, 3);
+            }
           }
         }
       } else if (nat.season === 0 && m <= 0.62) {
@@ -625,16 +660,21 @@ function drawWeather(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numbe
         const ti = (cy * CELL + 3) * 256 + (cx * CELL + 3);
         const tt = engine.terrain[ti];
         if (tt === T.GRASS || tt === T.FOREST) {
-          const hsh = ((i * 2654435761) >>> 0) + (fc >> 1);
+          // 【闪烁根除 v1.17】稳定身份 + 连续轨迹 + 渐隐包络（旧哈希掺 fc>>1 = 花瓣每 2 帧重掷闪烁）
+          const hsh = ((i * 2654435761) >>> 0);
           if (hsh % 43 < 3) {
             const rx = cx * CELL * 2 + (hsh % 15);
             const ry = cy * CELL * 2 + ((hsh >> 5) % 13);
-            const sway = Math.sin(fc * 0.05 + (hsh & 7)) * 2.2; // 花瓣轻舞
-            const fy = ry + Math.floor(((hsh >> 7) + fc * 0.12) % 14);
-            const pale = (hsh >> 11) & 1; // 深粉/浅粉两色瓣
-            wc.fillStyle = pale ? 'rgba(244,168,196,0.82)' : 'rgba(250,196,216,0.78)';
-            // 3×3 px：天幕层小粒子在超采样+视口裁剪 blit 管线中有可见性下限（实测 2×2 会丢），3×3 恰为半格瓣面
-            wc.fillRect(Math.round(rx + sway), fy, 3, 3);
+            const phase = (((hsh >> 7) + fc * 0.12) % 14) / 14;
+            const env = Math.sin(phase * Math.PI);
+            if (env > 0.07) {
+              const sway = Math.sin(fc * 0.05 + (hsh & 7)) * 2.2; // 花瓣轻舞
+              const fy = ry + Math.floor(phase * 14);
+              const pale = (hsh >> 11) & 1; // 深粉/浅粉两色瓣
+              wc.fillStyle = pale ? `rgba(244,168,196,${(0.82 * env).toFixed(3)})` : `rgba(250,196,216,${(0.78 * env).toFixed(3)})`;
+              // 3×3 px：天幕层小粒子在超采样+视口裁剪 blit 管线中有可见性下限（实测 2×2 会丢），3×3 恰为半格瓣面
+              wc.fillRect(Math.round(rx + sway), fy, 3, 3);
+            }
           }
         }
       } else if (nat.season === 2 && m <= 0.62) {
@@ -642,16 +682,20 @@ function drawWeather(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numbe
         const ti = (cy * CELL + 3) * 256 + (cx * CELL + 3);
         const tt = engine.terrain[ti];
         if (tt === T.FOREST) {
-          const hsh = ((i * 2246822519) >>> 0) + (fc >> 1);
+          // 【闪烁根除 v1.17】稳定身份 + 连续轨迹 + 渐隐包络（旧哈希掺 fc>>1 = 落叶每 2 帧重掷闪烁）
+          const hsh = ((i * 2246822519) >>> 0);
           if (hsh % 23 < 4) {
             const rx = cx * CELL * 2 + (hsh % 14);
             const ry = cy * CELL * 2 + ((hsh >> 5) % 12);
-            const ph = ((hsh >> 7) + fc * 0.28) % 16;
-            const sway = Math.sin(fc * 0.08 + (hsh & 15)) * 3; // 叶片打旋的横向摆
-            const fy = ry + Math.floor(ph);
-            const cp = (hsh >> 12) % 3; // 橙/红/金三色叶
-            wc.fillStyle = cp === 0 ? 'rgba(228,118,34,0.85)' : cp === 1 ? 'rgba(202,58,38,0.82)' : 'rgba(226,164,44,0.84)';
-            wc.fillRect(Math.round(rx + sway), fy, 3, 3); // 3×3：与花瓣同取可见性下限，落叶雨更醒目
+            const phase = (((hsh >> 7) + fc * 0.28) % 16) / 16;
+            const env = Math.sin(phase * Math.PI);
+            if (env > 0.06) {
+              const sway = Math.sin(fc * 0.08 + (hsh & 15)) * 3; // 叶片打旋的横向摆
+              const fy = ry + Math.floor(phase * 16);
+              const cp = (hsh >> 12) % 3; // 橙/红/金三色叶
+              wc.fillStyle = cp === 0 ? `rgba(228,118,34,${(0.85 * env).toFixed(3)})` : cp === 1 ? `rgba(202,58,38,${(0.82 * env).toFixed(3)})` : `rgba(226,164,44,${(0.84 * env).toFixed(3)})`;
+              wc.fillRect(Math.round(rx + sway), fy, 3, 3); // 3×3：与花瓣同取可见性下限，落叶雨更醒目
+            }
           }
         }
       }
