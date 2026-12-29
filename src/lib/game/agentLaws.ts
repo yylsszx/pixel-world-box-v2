@@ -47,6 +47,8 @@ const EVENT_KIND_TABLE = {
   flight: true, quake: true, // 时代深化（v0.76）：巡逻机首航 / 矿井塌方
   brain: true, // 文明中枢（civ-brain）：外脑年度国策决断
   ascend: true, // 超限纪元（无限演化）：文明超越大典
+  market: true, // 商品市场（v1.15 借鉴众脑纪）：缺货警讯
+  coup: true, // 政变（v1.15 借鉴众脑纪）：军兴废黜/王冠易主
   decline: true, // 兴衰起伏（v1.12）：局部退化（荒废/出走/收缩/降阶）
   discover: true, // v1.13 考古层：废墟遗存发掘
 } satisfies Record<WorldEventKind, true>;

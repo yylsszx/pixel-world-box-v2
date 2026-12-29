@@ -57,6 +57,8 @@ export const EVENT_CATEGORY: Record<WorldEventKind, Exclude<EventFilter, 'all'>>
   quake: 'disaster', // 时代深化：矿井塌方（灾害类）
   brain: 'legend', // 文明中枢：外脑年度决断（传说类——国策纪要）
   ascend: 'world', // 超限纪元：文明超越大典（世界类——时代天花板击碎）
+  market: 'kingdom', // 商品市场（v1.15 借鉴众脑纪）：缺货警讯（王国类——国计民生）
+  coup: 'kingdom', // 政变（v1.15 借鉴众脑纪）：军兴废黜（王国类——王座易主）
   // —— 生物进化与生态竞争 ——
   evolve: 'world', eco: 'world',
   river: 'world', oasis: 'world',

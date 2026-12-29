@@ -1,5 +1,34 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-29 #117（借鉴轮·v1.15.0）：主线恢复（V93 回退根因修复）+ 真实地球模板 + 商品市场/阶层政变（借鉴众脑纪），升位 v1.15.0
+
+**用户指令**：「你神了，为啥要退回V93？，另外我的仓库zhongnaoji和github上的the human box在机制和视觉上有很多好的地方，你借鉴一下」——①解释并根治部署回退；②借鉴 zhongnaoji（众脑纪）与 The Human Box 的机制与视觉精华。
+
+**事故考古（V93 回退根因）**：12/9-12/10 会话的沙箱被回收至 v0.79 时代快照（本地 clone = 6948b5f），该会话在过时基底上重建「极致修复轮」，并 force-push 覆盖了 pixel-world-box-v2 main——彼时 main 已在 v1.9→v1.14.0 线（NeuroCore/Hyperion/Rust 终极迁移，12/6 部署）。覆盖后版本解析为 v0.93-preview（v0.79 基底 × #104 素材线合并），双站部署之 → 用户看到「V93 回退」。**修复**：v1.14.0 链（05a3ac80）经 Git Data API 恢复为 main（含 12/29 触发器修复 commit 12d252d7）；被覆盖的 Line-A(v0.93) 存档 archive/line-a-dec10 分支；三工作流（GH Pages/CF Pages/CF Worker）手动派发全绿；**顺带根治全部 workflow 触发器 `branches: ain]` 拼写错误**（此前推送根本不触发部署——12/6 前全靠手动派发的真因）。
+
+**借鉴 A：真实地球世界模板**（earthMap.ts 340 行）：经纬度地理基元栅格化——59 大陆椭圆 + 16 海盆刻蚀（地中海/红海/波罗的海/哈德逊湾/里海…）+ 18 山系折线（安第斯/落基/喜马拉雅/乌拉尔/阿尔卑斯…）+ 10 荒漠涂装（撒哈拉/戈壁/澳洲…）+ 5 雨林 + 4 沼泽 + 纬度气候带（副热带高压荒漠带为「学的根源」）；海岸 fbm 摆动碎岸线；大陆架 2 格浅海圈层。**20 点地标实测 19 过**（含安第斯/喜马拉雅山脊、撒哈拉沙海、亚马逊雨林、南极/格陵兰雪原、地中海/大西洋水域、陆地占比 29%）。
+
+**借鉴 B：商品市场经济层**（market.ts + engine marketTick/套利）：
+- 四商品 粮/铁/木/货：供给=农田/矿井/领土森林(territorySupply)/集市港口；需求=人口/军团战时×1.6/营造/市井；**本国价 = 基准×(需/供)^0.45**（供给断绝触顶 3.2×）。
+- **商队/商船套利**：caravanArrive 确定性选两地价差最大货品（不吃 rng 流——parity 零扰动），利润入家国国库 + 伙伴得货入库（进口账）。
+- **缺货警讯**：供给断绝 → 稳定度侵蚀 + 'market' 编年史（冷却 1200 tick）；世界价 = 在市各国均价；世界价史环带 80 点（面板走势线）。
+
+**借鉴 C：阶层满意度与军兴政变**（strataTick 每 150 tick）：农（粮仓）/学（文教）/商（市井×兵燹）/军（军饷×战争净胜账 warData 计分×铁荒）四阶层各自结算、回中漂移、结构化接入稳定度（民心升维：不再糊成一团）；**军心<26 × 稳定<22 × 战时 × 军国主义>42 × pop>40 → 军兴政变**：旧王废黜（hp=0）、军中新王加冕、军国主义+14、稳定重置 45、coupCdTick 900 tick 防抖、'coup' 编年史。
+
+**借鉴 D：可视化**：商路网络图层（OverlayMode 'trade'：通商航线新近度亮线 + 集市锚点缺货红环）；CivPanel 商品·市况区块（本国价/世界价/供需/库存/缺表 + 世界物价走势 SVG 四线）+ 阶层·民情四表。
+
+**基建修复**：模板世界读档气候回退根因——applySave 的 generateWorld(this.seed) 无参数重导 → **tpl 随档持久化**（SaveDataV2 新字段；旧档缺省 = 经典行为不变），地球/盘古/冰河模板读档后气候场与生成时逐位一致。
+
+**QA（新增 borrow-test 40 断言全绿 + CI 门禁全绿 + 回归全绿）**：①地球模板：同 seed 逐位一致/19 地标/陆地 29%/生物投放 757 只/tpl 读写档往返气候一致；②市场：priceOf 弹性/供给断绝高价/套利选货/无价差不套利/marketTick 懒初始化/赤地缺货+稳定侵蚀+警讯/农田投产粮价回落（0.9→0.5）；③套利：价差 20 金入账+伙伴铁库存 6+商路活动账（图层可见）；④政变：军心 10×稳定 15×战时触发/王冠易主/军国主义 60→74/铁腕重稳 45/防抖账；⑤存档：market/strata/goods 往返保真/幂等（再存档一致）/旧档剥离新字段不炸/tick 驱动自愈重建。**CI 门**：tsc 零错误 + cortex-test 39/39 + oracle-guard 12/12 + check-wasm-abi ✓ + **parity 800 tick 双路径逐字节一致**（套利不吃 rng 流实证）+ save-roundtrip A/B/C/D 全过 + emergence ✓ + bootorder ✓ + perf profile 健康 + eslint 零新告警。
+
+**改动文件**：earthMap.ts（新）、market.ts（新）、worldgen.ts（earth 分支+共享投放重构）、worldTemplates.ts（地球模板）、types.ts（Civ 市场六字段/strata/coupCdTick + WorldEventKind market·coup + OverlayMode trade + SaveDataV2 tpl）、engine.ts（genParams/tick 挂钩/marketTick/strataTick/套利/商路图层/getCivInfo 市场面/serialize tpl/applySave 气候修复）、agentLaws+gameStore+Chronicle（事件四处注册）、TopBar（商路网络图层项）、CivPanel（市况+阶层区块）、version.ts（v1.15.0）、scripts/borrow-test.mjs（新，40 断言）。
+
+**遗留（下轮池）**：①旧仓库 pixel-world-box 的 GH Pages 仍为 Line-A v0.93 构建（旧入口未同步——用户主要入口为 v2 Pages + pages.dev，下轮可 API 通道同步）；②市场层的神谕工具面（set_price/倾销/禁运——Agent 工具未接）；③zhongnaoji 的 A/B 对照实验开关与文明探针（NNovNOff 的实验性玩法）；④阶层满意度的可视化深化（顶栏世界民情总览）。
+
+**推送**：Git Data API 通道（github.com:443 间歇阻断——blobs→tree→commit→ref，同 #116 先例）→ 派发 deploy.yml / deploy-pages.yml / deploy-worker.yml。
+**版本节奏**：升位 v1.15.0（CHANGELOG 五条：地球模板/商品市场/阶层政变/商路图层/主线修复）。
+**评估：D6 机制深度 + D4 内容广度双线——经济从「金与粮的二元账」升维「四商品供需市场」（价格、套利、缺货、世界行情都是真的）；民心从「单一稳定度」升维「四阶层分账」（军兴政变让王座不再铁打的）；真实地球模板把「重铸新世界」的选项从虚构大陆扩至我们脚下的星球。主线事故的根因与修复全部闭环（v1.14 血统恢复 + 部署触发器根治）。**
+
 ## 2026-12-06 #116（神经智能体超级升级·v1.14.0）：NeuroCore-2 + 皮层 Hyperion v5 + Rust 原生超大量后训练 + RSI 递归自我改进，升位 v1.14.0
 
 **用户指令**：神经决策核心和文明皮层的神经网络模型太小太弱、没有真正的 RSI 和强化学习——进行极其激进的超级升级和极致后训练（超大量数据），把文明和文明生物都训练成精悍的、有灵魂的超级自学习智能体主体，全部用 Rust；高质高量；务必 push GitHub + 同步部署 Cloudflare。

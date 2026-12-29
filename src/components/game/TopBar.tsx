@@ -13,7 +13,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
 import { Slider } from '@/components/ui/slider';
-import { Pause, Play, FastForward, ChevronsRight, Check, Undo2, Redo, Biohazard, Gauge, RefreshCw, CircleHelp, Map as MapIcon, Clock, Users, Swords, Flame, Save, FolderOpen, Volume2, VolumeX, Crown, ScrollText, Sailboat, SlidersHorizontal, Hash, Zap, Waves, Sparkles, Layers, Snowflake, Thermometer, Droplets, Flag, TreePine, Scale, Baby, Rabbit, TrendingUp, TrendingDown, Ghost, Swords as SwordsIcon, Skull as SkullIcon, Rocket, Terminal, Bone, Heart, Leaf, Camera, Trophy, MountainSnow, CloudRain, Sun, CloudSnow, Flower2, Tornado, GitBranch, Mountain, Handshake, UsersRound, BrainCircuit, Network, Activity, ImageDown, Music, Gamepad2, History, ChevronDown, House, BookOpen, Orbit, Search, LayoutGrid, Gavel, Dna, Tent, Sprout } from 'lucide-react';
+import { Pause, Play, FastForward, ChevronsRight, Check, Undo2, Redo, Biohazard, Gauge, RefreshCw, CircleHelp, Map as MapIcon, Clock, Users, Swords, Flame, Save, FolderOpen, Volume2, VolumeX, Crown, ScrollText, Sailboat, SlidersHorizontal, Hash, Zap, Waves, Sparkles, Layers, Snowflake, Thermometer, Droplets, Flag, TreePine, Scale, Baby, Rabbit, TrendingUp, TrendingDown, Ghost, Swords as SwordsIcon, Skull as SkullIcon, Coins, Rocket, Terminal, Bone, Heart, Leaf, Camera, Trophy, MountainSnow, CloudRain, Sun, CloudSnow, Flower2, Tornado, GitBranch, Mountain, Handshake, UsersRound, BrainCircuit, Network, Activity, ImageDown, Music, Gamepad2, History, ChevronDown, House, BookOpen, Orbit, Search, LayoutGrid, Gavel, Dna, Tent, Sprout } from 'lucide-react';
 import type { OverlayMode, WorldLaws } from '@/lib/game/types';
 import { RACES } from '@/lib/game/types';
 import { ICONS, RACE_DOT } from '@/lib/game/constants';
@@ -94,6 +94,7 @@ const OVERLAY_OPTS: { id: OverlayMode; label: string; desc: string; icon: typeof
   { id: 'moisture', label: '湿度', desc: '干旱 → 湿润色带', icon: Droplets, dot: 'linear-gradient(90deg,#d6b878,#b0a860,#80a060,#50a090,#3878c0)' },
   { id: 'density', label: '人口密度', desc: '稀疏 → 稠密热力', icon: Users, dot: 'linear-gradient(90deg,#1d4e89,#2e86ab,#7fb069,#f2c14e,#d64530)' },
   { id: 'biome', label: '生物群落', desc: '冰原/苔原/森林/草原/沙漠/雨林', icon: TreePine, dot: 'linear-gradient(135deg,#dce8f2 33%,#a8c56a 33% 66%,#3f9d4f 66%)' },
+  { id: 'trade', label: '商路网络', desc: '通商航线与缺货国标记', icon: Coins, dot: 'linear-gradient(135deg,#ffe3a1 50%,#ff6257 50%)' },
 ];
 
 /** 世界法则行：图标 + 名称 + 说明 + 开关（与画面效果行同风格）

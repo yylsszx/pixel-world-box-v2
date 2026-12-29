@@ -73,6 +73,16 @@ interface CivInfo {
   militarism: number;
   income: number;
   expense: number;
+  // —— 商品市场经济层（v1.15 借鉴众脑纪）：四商品供需/价格/缺货 + 世界价史 ——
+  marketGoods: string[];
+  marketPrice: number[];
+  marketSupply: number[];
+  marketDemand: number[];
+  marketShortage: boolean[];
+  marketWorld: number[];
+  marketHist: number[][];
+  goodsStock: number[];
+  strata: number[];
   /** 经济明细账（与 economyTick 单一事实源同源；null = 尚无建筑统计） */
   eco: {
     marketGold: number;
@@ -424,6 +434,93 @@ function SocietyTab({ civ }: { civ: CivInfo }) {
               岁入来自税基与集市、港口、神殿；岁出为军团军饷与城堡箭塔维护。国库见底时军团士气滑落。
             </p>
           )}
+        </div>
+      </section>
+
+      {/* —— 商品市场（v1.15 借鉴众脑纪：四商品供需/价格/套利） —— */}
+      <section className="rounded-sm border-2 border-amber-800/60 bg-zinc-900/70">
+        <header className="flex items-center gap-1.5 border-b-2 border-zinc-800 px-2 py-1">
+          <Coins className="h-3.5 w-3.5 text-amber-300" aria-hidden />
+          <h4 className="text-[10px] font-bold uppercase tracking-widest text-amber-200">商品 · 市况</h4>
+        </header>
+        <div className="px-2 py-1.5">
+          <table className="w-full border-collapse text-[9px]">
+            <thead>
+              <tr className="text-zinc-500">
+                <th className="text-left font-semibold">商品</th>
+                <th className="text-right font-semibold">本国价</th>
+                <th className="text-right font-semibold">世界价</th>
+                <th className="text-right font-semibold">供 / 需</th>
+                <th className="text-right font-semibold">库存</th>
+              </tr>
+            </thead>
+            <tbody className="font-mono">
+              {civ.marketGoods.map((g, i) => (
+                <tr key={g} className="border-t border-zinc-800/60">
+                  <td className="py-0.5 text-left">
+                    {g}
+                    {civ.marketShortage[i] ? (
+                      <span className="ml-1 rounded-sm bg-red-500/20 px-1 text-[8px] font-bold text-red-400">缺</span>
+                    ) : null}
+                  </td>
+                  <td className="text-right text-zinc-200">{civ.marketPrice[i]?.toFixed(1) ?? '-'}</td>
+                  <td className={`text-right ${(civ.marketPrice[i] ?? 0) > (civ.marketWorld[i] ?? 0) ? 'text-red-300' : 'text-emerald-300'}`}>
+                    {(civ.marketWorld[i] ?? 0).toFixed(1)}
+                  </td>
+                  <td className="text-right text-zinc-400">{(civ.marketSupply[i] ?? 0).toFixed(1)} / {(civ.marketDemand[i] ?? 0).toFixed(1)}</td>
+                  <td className="text-right text-zinc-500">{(civ.goodsStock[i] ?? 0).toFixed(0)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {civ.marketHist.length >= 2 ? (
+            <div className="mt-1.5">
+              <p className="text-[8px] font-semibold text-zinc-500">世界物价走势（近期 {civ.marketHist.length} 期）</p>
+              <svg viewBox="0 0 100 24" className="mt-0.5 h-6 w-full" preserveAspectRatio="none" aria-hidden>
+                {civ.marketGoods.map((g, gi) => {
+                  const norm = civ.marketHist.map((h) => Math.min(3.2, h[gi] ?? 1));
+                  const pts = norm.map((v, i) => `${(i / Math.max(1, norm.length - 1)) * 100},${24 - (v / 3.2) * 24}`).join(' ');
+                  const cols = ['#f2c14e', '#9fb0c2', '#c9b08a', '#8fd0ff'];
+                  return <polyline key={g} points={pts} fill="none" stroke={cols[gi]} strokeWidth="1" vectorEffect="non-scaling-stroke" />;
+                })}
+              </svg>
+              <p className="mt-0.5 flex gap-2 font-mono text-[7px] text-zinc-500">
+                {civ.marketGoods.map((g, gi) => (
+                  <span key={g} style={{ color: ['#f2c14e', '#9fb0c2', '#c9b08a', '#8fd0ff'][gi] }}>{g}</span>
+                ))}
+              </p>
+            </div>
+          ) : (
+            <p className="mt-1.5 text-[8px] leading-relaxed text-zinc-500">
+              粮铁木货四商品随产业与人口起落；商队看两国价差低买高卖，缺货之国百物腾贵、民心受损。
+            </p>
+          )}
+        </div>
+      </section>
+
+      {/* —— 阶层满意度（v1.15 借鉴众脑纪：农学商军） —— */}
+      <section className="rounded-sm border-2 border-teal-800/60 bg-zinc-900/70">
+        <header className="flex items-center gap-1.5 border-b-2 border-zinc-800 px-2 py-1">
+          <Users className="h-3.5 w-3.5 text-teal-300" aria-hidden />
+          <h4 className="text-[10px] font-bold uppercase tracking-widest text-teal-200">阶层 · 民情</h4>
+        </header>
+        <div className="px-2 py-1.5">
+          {['农', '学', '商', '军'].map((name, i) => {
+            const v = civ.strata[i] ?? 55;
+            const tone = v >= 60 ? 'bg-emerald-400' : v >= 40 ? 'bg-lime-400' : v >= 25 ? 'bg-amber-400' : 'bg-red-500';
+            return (
+              <div key={name} className="mb-1">
+                <div className="flex items-center justify-between text-[9px]">
+                  <span className="text-zinc-400">{name}阶层</span>
+                  <span className="font-mono text-zinc-300">{Math.round(v)}</span>
+                </div>
+                <StatBar value={Math.max(0, Math.min(100, v))} max={100} tone={tone} height={4} />
+              </div>
+            );
+          })}
+          <p className="mt-1 text-[8px] leading-relaxed text-zinc-500">
+            粮仓/文教/市井/军饷分账四方；军心崩坏而王国低稳时，军中兴变箭在弦上。
+          </p>
         </div>
       </section>
 

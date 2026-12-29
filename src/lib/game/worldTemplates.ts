@@ -17,6 +17,13 @@ export interface WorldTemplate {
 
 export const WORLD_TEMPLATES: WorldTemplate[] = [
   {
+    id: 'earth',
+    name: '真实地球',
+    tagline: '七大洲与四洋的真实世界',
+    desc: '经纬度栅格化的真实地球——安第斯与喜马拉雅的山脊、撒哈拉的沙海、亚马逊与刚果的雨林、格陵兰与南极的雪原都在该在的位置上。在这颗星球上放下人类，重走一遍文明史。',
+    params: { earth: true },
+  },
+  {
     id: 'classic',
     name: '经典随机',
     tagline: '万物之初，命运未卜',

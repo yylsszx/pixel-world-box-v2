@@ -71,6 +71,8 @@ export const KIND_META: Record<WorldEventKind, { icon: LucideIcon; color: string
   decreeFail: { icon: BadgeX, color: 'text-rose-400' },
   brain: { icon: Brain, color: 'text-cyan-300' }, // 文明中枢：外脑年度决断
   ascend: { icon: Sparkles, color: 'text-fuchsia-300' }, // 超限纪元：超越大典
+  market: { icon: Coins, color: 'text-amber-300' }, // 商品市场：缺货警讯
+  coup: { icon: Crown, color: 'text-red-400' }, // 政变：王冠易主
   // —— 战争理由体系 ——
   casus: { icon: Megaphone, color: 'text-red-300' },
   collapse: { icon: TrendingDown, color: 'text-zinc-300' },

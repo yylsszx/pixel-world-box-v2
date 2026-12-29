@@ -2,6 +2,7 @@
 import { T, R, RACES } from './types';
 import { W, H } from './constants';
 import { fbm, mulberry32, hash2 } from './noise';
+import { generateEarth } from './earthMap';
 
 export interface WorldGenResult {
   terrain: Uint8Array<ArrayBuffer>;
@@ -25,6 +26,8 @@ export interface WorldGenParams {
   falloff?: number;
   /** 湖泊数量（缺省随机 3-6） */
   lakes?: number;
+  /** 真实地球模板（借鉴众脑纪）：经纬度地理基元栅格化的地球——七大洲/真实山系/纬度气候带 */
+  earth?: boolean;
 }
 
 /** main heightmap: domain-warped fBm with edge falloff → continents & islands */
@@ -59,6 +62,31 @@ export function generateWorld(seed: number, params?: WorldGenParams): WorldGenRe
   const falloff = params?.falloff ?? 0.9;
   const lakeCount = params?.lakes ?? 3 + Math.floor(rand() * 4);
 
+  // —— 邻水判定（后续投放与沼泽带共用；不依赖生成路径）——
+  const nearWater = (x: number, y: number, r: number): boolean => {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+        const t = terrain[yy * W + xx];
+        if (t === T.WATER || t === T.DEEP) return true;
+      }
+    }
+    return false;
+  };
+  if (params?.earth) {
+    // —— 真实地球分支（earthMap 栅格化；气候场同源输出；随后共享野生生物投放）——
+    const e = generateEarth(seed);
+    terrain.set(e.terrain);
+    temp.set(e.temp);
+    moist.set(e.moist);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        variant[i] = Math.floor(hash2(x, y, seed + 999) * 255);
+      }
+    }
+  } else {
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
@@ -106,17 +134,6 @@ export function generateWorld(seed: number, params?: WorldGenParams): WorldGenRe
   }
 
   // —— 沼泽斑片：高湿度 + 低海拔 + 邻水洼地（湖畔/河畔/海岸湿地；斑块状噪声成形）——
-  const nearWater = (x: number, y: number, r: number): boolean => {
-    for (let dy = -r; dy <= r; dy++) {
-      for (let dx = -r; dx <= r; dx++) {
-        const xx = x + dx, yy = y + dy;
-        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
-        const t = terrain[yy * W + xx];
-        if (t === T.WATER || t === T.DEEP) return true;
-      }
-    }
-    return false;
-  };
   for (let y = 1; y < H - 1; y++) {
     for (let x = 1; x < W - 1; x++) {
       const i = y * W + x;
@@ -132,6 +149,7 @@ export function generateWorld(seed: number, params?: WorldGenParams): WorldGenRe
       terrain[i] = T.SWAMP;
     }
   }
+  } // —— 经典随机世界分支结束（地球分支在上方提前完成地形/气候填充）——
 
   // wildlife
   const spawnAnimals: { race: number; x: number; y: number }[] = [];

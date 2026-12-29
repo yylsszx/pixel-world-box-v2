@@ -772,6 +772,22 @@ export interface Civ {
   income?: number;
   /** 上期总支出（军团军饱+建筑维护）— 社会面板展示 */
   expense?: number;
+  // ---------------- 商品市场经济层（v1.15 借鉴众脑纪：四商品供需/价格/套利） ----------------
+  /** 商品库存 [粮, 铁, 木, 货]（商队套利购入/本国产能积累；undefined = marketTick 懒初始化） */
+  goods?: number[];
+  /** 本国四商品市场价格（供需驱动；世界价 = 各国均价；undefined = marketTick 懒初始化） */
+  market?: number[];
+  /** 上期四商品供给量（面板「供 / 需」列；与 marketTick 同步刷新） */
+  supply?: number[];
+  /** 上期四商品需求量（面板「供 / 需」列） */
+  demand?: number[];
+  /** 四商品缺货标记（供给 0 且有需求 = true；战时铁荒/围城粮荒） */
+  shortage?: boolean[];
+  // ---------------- 阶层满意度（v1.15 借鉴众脑纪：农/学/商/军四阶层） ----------------
+  /** 阶层满意度 [农, 学, 商, 军]（0-100；驱动稳定度漂移与军兴政变） */
+  strata?: number[];
+  /** 上次政变 tick（防抖：政变后长期免疫再变） */
+  coupCdTick?: number;
   /** 文化积累纪元（用于节日/播报节奏） */
   festivalCd?: number;
   /** 已达成的人口里程碑档位索引（POP_MILESTONES；0 = 未达成任何档，旧档缺字段按 0 处理） */
@@ -1254,7 +1270,11 @@ export type WorldEventKind =
   // —— 文明中枢（civ-brain：外脑年度国策决断） ——
   | 'brain'
   // —— 超限纪元（无限演化：文明突破时代天花板的升华大典） ——
-  | 'ascend';
+  | 'ascend'
+  // —— 商品市场（v1.15 借鉴众脑纪：缺货警讯/商路套利） ——
+  | 'market'
+  // —— 政变（v1.15 借鉴众脑纪：军兴废黜/王冠易主） ——
+  | 'coup';
 
 // ---------------- v40/v41：Agent 法则（机制热插拔引擎的封闭动作枚举） ----------------
 /** 法则动作：Agent 只能拼装这些积木——纯数据描述，无 eval，参数引擎侧硬校验。
@@ -1823,7 +1843,7 @@ export interface ToastMsg {
 export type SoundKind = 'boom' | 'nuke' | 'thunder' | 'distantThunder' | 'place' | 'quake' | 'heal' | 'volcano' | 'blizzard' | 'tsunami' | 'horn' | 'achieve' | 'era' | 'dragon' | 'shield' | 'coin' | 'hydra' | 'phoenix' | 'ent' | 'chrono' | 'bloom' | 'haste' | 'firework';
 
 /** 地图覆盖模式（顶栏切换）：无 / 政治（王国版图） / 温度 / 湿度 / 人口密度 / 生物群落 */
-export type OverlayMode = 'none' | 'political' | 'temperature' | 'moisture' | 'density' | 'biome' | 'alliance';
+export type OverlayMode = 'none' | 'political' | 'temperature' | 'moisture' | 'density' | 'biome' | 'alliance' | 'trade';
 
 // ---------------- 世界法则（WorldBox 的 World Laws 面板） ----------------
 /** 可由玩家实时开关的模拟规则；随存档保存，也独立持久化到 localStorage */
@@ -2282,6 +2302,9 @@ export interface SaveDataV2 {
   savedAt: number;
   source: 'manual' | 'auto';
   seed: number;
+  /** 世界生成模板参数（v1.15：地球/盘古/冰河等模板世界读档时按此重导出气候场与矿脉——
+   *  旧档缺省 = 无参数经典世界（既有行为不变）；结构内联于 worldgen.WorldGenParams 以避免 import 环） */
+  tpl?: { seaBias?: number; tempBias?: number; moistBias?: number; warp?: number; falloff?: number; lakes?: number; earth?: boolean };
   tickCount: number;
   yearF: number;
   unitSeq: number;

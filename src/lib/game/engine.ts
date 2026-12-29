@@ -10,6 +10,8 @@ import {
   WATER_TIER_RGB, DEEP_TIER_RGB, SOFT_TERRAIN,
 } from './constants';
 import { generateWorld, type WorldGenParams } from './worldgen';
+// v1.15 商品市场经济层（借鉴众脑纪：供需/价格/套利/缺货）
+import { GOODS, GOOD_BASE, GOOD_N, priceOf, arbitrageOf, territorySupply } from './market';
 import { APOLLO_KINDS } from './art/apollo/registry';
 import { mulberry32, hash2 } from './noise';
 import { fdHypot, fdSin, fdCos } from './fdmath'; // v1.5 跨路径 parity：镜像路径与 Rust 内核同源 fdlibm（V8 Math.hypot/sin 有末位位差）
@@ -825,6 +827,17 @@ export class GameEngine {
   overlayCanvas!: HTMLCanvasElement;
   overlayCtx!: CanvasRenderingContext2D;
   overlayDirty = true;
+  // ---------------- 商品市场经济层（v1.15 借鉴众脑纪） ----------------
+  /** 本世界的世界生成模板参数（generate 时记录；读档重导出气候场用；随档持久化 tpl 字段） */
+  genParams: WorldGenParams | undefined;
+  /** 世界价格（四商品；marketTick 每 120 tick 从各国均价结算）——面板「世界价」列与套利基准 */
+  worldPrice: number[] = [...GOOD_BASE];
+  /** 世界价格史采样（环带 80 点；面板「世界物价走势」折线；内存态不入档——读档后重积累） */
+  priceHist: number[][] = [];
+  /** 最近商路活动（pairKey → 抵达 tick；商路覆盖层按新近度描线；内存态不入档） */
+  lastTradeAt = new Map<string, number>();
+  /** 缺货播报冷却（civId → 上次播报 tick；防刷屏） */
+  marketNoteCd = new Map<number, number>();
   /** 人口密度热力图的分桶计数（bw×bh，与空间分桶同粒度）；复用避免 GC */
   densityGrid = new Uint16Array(Math.ceil(W / 4) * Math.ceil(H / 4));
 
@@ -929,6 +942,7 @@ export class GameEngine {
   // ------------------------------------------------------------------
   generate(seed: number, params?: WorldGenParams) {
     this.seed = seed;
+    this.genParams = params; // v1.15：模板参数随档持久化（读档重导出气候场/矿脉用）
     this.rngA = (seed ^ 0x9e3779b9) >>> 0;
     const gen = generateWorld(seed, params);
     this.terrain = gen.terrain;
@@ -4175,8 +4189,50 @@ export class GameEngine {
         oc.fillStyle = col;
         oc.fillRect(px, py, 4, 4);
       }
+    } else if (mode === 'trade') {
+      // —— 商路网络图（v1.15 借鉴众脑纪「通商航线」图层）：近期商路连线（新近度越高越亮）
+      //    + 各国集市锚点的缺货红环（铁荒/粮荒的国度一眼可辨） + 世界价微标 ——
+      oc.clearRect(0, 0, W * 4, H * 4);
+      oc.fillStyle = 'rgba(8,12,20,0.45)';
+      oc.fillRect(0, 0, W * 4, H * 4);
+      const posOf = (civId: number): [number, number] | null => {
+        const mi = this.marketIdx.get(civId);
+        if (mi == null) return null;
+        return [(mi % W) * 4 + 2, ((mi / W) | 0) * 4 + 2];
+      };
+      oc.lineWidth = 1.5;
+      for (const [key, tick] of this.lastTradeAt) {
+        const age = this.tickCount - tick;
+        if (age > 2400) { this.lastTradeAt.delete(key); continue; }
+        const ids = key.split('-');
+        const a = posOf(Number(ids[0]));
+        const b = posOf(Number(ids[1]));
+        if (!a || !b) continue;
+        const alpha = Math.max(0.12, 1 - age / 2400);
+        oc.strokeStyle = `rgba(255,227,161,${alpha.toFixed(2)})`;
+        oc.beginPath();
+        oc.moveTo(a[0], a[1]);
+        oc.lineTo(b[0], b[1]);
+        oc.stroke();
+      }
+      // 集市锚点 + 缺货红环
+      for (const c of this.civs) {
+        if (!c.alive || c.pop <= 0) continue;
+        const p = posOf(c.id);
+        if (!p) continue;
+        oc.fillStyle = c.colorHex;
+        oc.fillRect(p[0] - 2, p[1] - 2, 5, 5);
+        const short = (c.shortage ?? [false, false, false, false]).filter(Boolean).length;
+        if (short > 0) {
+          oc.strokeStyle = '#ff6257';
+          oc.lineWidth = short >= 2 ? 2.5 : 1.5;
+          oc.beginPath();
+          oc.arc(p[0] + 0.5, p[1] + 0.5, 5 + short, 0, Math.PI * 2);
+          oc.stroke();
+          oc.lineWidth = 1.5;
+        }
+      }
     } else {
-      // 温度/湿度：五档色带，只染陆地（海洋保持原样以区分"无效区"）
       const isTemp = mode === 'temperature';
       const ramp = isTemp
         ? ['#4a7fd6', '#7db8e0', '#e0c050', '#e07830', '#d04030'] // 寒 → 热
@@ -4302,6 +4358,10 @@ export class GameEngine {
     if (this.tickCount % 240 === 13) this.armoryTick();
     // —— 生态竞争：植被/食草/食肉承载力与竞争性饥饿（每 120 tick）——
     if (this.tickCount % 120 === 9) this.ecoTick();
+    // —— 商品市场：四商品供需/价格/缺货/世界价（v1.15 借鉴众脑纪；每 120 tick 与生态错峰）——
+    if (this.tickCount % 120 === 11) this.marketTick();
+    // —— 阶层满意度与军兴政变（v1.15 借鉴众脑纪；每 150 tick 与社会体系错峰）——
+    if (this.tickCount % 150 === 13) this.strataTick();
     // —— 生物进化：种群基因均值 → 棘轮推进与亚种播报（每 600 tick）——
     if (this.tickCount % 600 === 11) this.evolutionTick();
     // —— 种群历史采样：生态面板曲线数据（每 300 tick ≈ 1 年）——
@@ -7364,13 +7424,197 @@ export class GameEngine {
       }
     }
     this.fx('coin', u.x, u.y - 1, 30);
+    // —— v1.15 商品套利（借鉴众脑纪）：商队看两地价差，低买高卖——最赚钱的那件货随队启运 ——
+    //    确定性选货（不吃 rng 流，既有黄金账目与 parity 零扰动）；利润入家国国库，伙伴得货入库。
+    let arbMsg = '';
+    if (home && home.alive && partner && partner.alive) {
+      const volume = sea ? 8 : 6;
+      const arb = arbitrageOf(home.market, partner.market, volume);
+      if (arb) {
+        const [g, profit] = arb;
+        home.gold = (home.gold ?? 0) + profit;
+        const pg = partner.goods ?? [0, 0, 0, 0];
+        pg[g] = Math.min(60, (pg[g] ?? 0) + volume); // 进口入库（商队卖方获利，买方得货）
+        partner.goods = pg;
+        arbMsg = `，随队夹带${GOODS[g]}货套利 ${profit} 金`;
+        if (this.overlayMode === 'trade') this.overlayDirty = true;
+      }
+    }
+    // 商路活动账（覆盖层描线新近度）
+    if (home && partner) this.lastTradeAt.set(pairKey(home.id, partner.id), this.tickCount);
     if (this.rng() < 0.3 && home && partner) {
       this.addEvent('trade', sea
-        ? `「${home.name}」的商船抵靠「${partner.name}」的港口，两市共获 ${val} 金`
-        : `「${home.name}」商队抵达「${partner.name}」，两市共获 ${val} 金`, { colorHex: partner.colorHex, x: u.x, y: u.y });
+        ? `「${home.name}」的商船抵靠「${partner.name}」的港口，两市共获 ${val} 金${arbMsg}`
+        : `「${home.name}」商队抵达「${partner.name}」，两市共获 ${val} 金${arbMsg}`, { colorHex: partner.colorHex, x: u.x, y: u.y });
     }
     u.caravan = 0;
     u.job = 5;
+  }
+
+  // ---------------- 商品市场经济层（v1.15 借鉴众脑纪） ----------------
+  /** 每年一次：四商品供需结算 → 本国价 / 世界价 / 缺货警讯 / 产能入账。
+   *  供给：农田（粮）/ 矿井与山地丘陵（铁）/ 领土森林（木）/ 集市港口神殿（货）
+   *  需求：人口（粮）/ 军团与战事（铁）/ 营建扩张（木）/ 市井生活（货）
+   *  价格弹性 0.45 温和收敛（供给断绝时触顶 3.2×基准价——战时铁荒/围城粮荒的真实市况） */
+  marketTick() {
+    const traders: Civ[] = [];
+    for (const c of this.civs) {
+      if (!c.alive || c.pop <= 0) continue;
+      const cts = this.civBuildCounts.get(c.id);
+      if (!cts) continue;
+      traders.push(c);
+      const farms = cts[BUILD_KINDS.FARM] ?? 0;
+      const markets = cts[BUILD_KINDS.MARKET] ?? 0;
+      const mines = cts[BUILD_KINDS.MINE] ?? 0;
+      const temples = cts[BUILD_KINDS.TEMPLE] ?? 0;
+      const ports = cts[BUILD_KINDS.PORT] ?? 0;
+      const barracks = cts[BUILD_KINDS.BARRACKS] ?? 0;
+      const houses = cts[BUILD_KINDS.HOUSE] ?? 0;
+      const fishery = cts[BUILD_KINDS.FISHERY] ?? 0;
+      const terr = territorySupply(c.tiles, this.terrain);
+      // 军团在册规模（铁需求的军事账）
+      let armyN = 0;
+      for (const a of this.armies) if (a.civ === c.id) armyN += a.members.length;
+      const atWar = this.civAtWar(c.id);
+      // —— 供给（产能与库存折算）——
+      const goods = c.goods ?? [0, 0, 0, 0];
+      const supply = [
+        farms * 1.4 + fishery * 0.8 + (c.food ?? 0) * 0.15 + goods[0] * 0.3,
+        mines * 1.6 + terr.iron + goods[1] * 0.3,
+        terr.wood + goods[2] * 0.3,
+        markets * 1.2 + temples * 0.5 + ports * 0.8 + (c.culture ?? 0) * 0.01 + goods[3] * 0.3,
+      ];
+      // —— 需求（人口/军备/营造/市井）——
+      const demand = [
+        c.pop * 0.09,
+        (armyN + barracks * 2) * 0.35 * (atWar ? 1.6 : 1),
+        (houses + c.tiles.length * 0.02) * 0.14,
+        c.pop * 0.06 + markets * 0.4,
+      ];
+      // —— 本国价（供需驱动；无市场国度只保留内部价账——不参与世界价均价）——
+      const price = supply.map((s, g) => priceOf(s, demand[g], GOOD_BASE[g]));
+      c.market = price.map((p) => Math.round(p * 10) / 10);
+      c.supply = supply.map((s) => Math.round(s * 10) / 10);
+      c.demand = demand.map((d) => Math.round(d * 10) / 10);
+      // —— 产能入账（存量缓涨上限 60：为商队套利与荒年缓冲）——
+      const cap = 60;
+      const prod = [farms * 0.3, mines * 0.25, terr.wood * 0.08, markets * 0.15];
+      for (let g = 0; g < GOOD_N; g++) goods[g] = Math.min(cap, (goods[g] ?? 0) + prod[g]);
+      c.goods = goods;
+      // —— 缺货（供给断绝且需求不辍）—— 稳定压力 + 冷却限率的编年史警讯 ——
+      const shortage = supply.map((sm, g) => sm <= 0.5 && demand[g] > 0.5);
+      c.shortage = shortage;
+      if (shortage.some(Boolean)) {
+        c.stability = Math.max(0, (c.stability ?? 70) - 1.2);
+        const lastNote = this.marketNoteCd.get(c.id) ?? -1e9;
+        if (this.tickCount - lastNote > 1200) {
+          this.marketNoteCd.set(c.id, this.tickCount);
+          const idx = shortage.findIndex(Boolean);
+          this.addEvent('market',
+            `「${c.name}」${GOODS[idx]}料告缺——供给断绝而需求不辍，百物腾贵，民心惶惶`,
+            { colorHex: c.colorHex });
+        }
+      }
+    }
+    // —— 世界价（在市国度均价；无市世界回退基准价）——
+    if (traders.length > 0) {
+      for (let g = 0; g < GOOD_N; g++) {
+        let sum = 0;
+        for (const c of traders) sum += c.market?.[g] ?? GOOD_BASE[g];
+        this.worldPrice[g] = Math.round((sum / traders.length) * 10) / 10;
+      }
+    } else {
+      this.worldPrice = [...GOOD_BASE];
+    }
+    // —— 世界价史采样（环带 80 点）——
+    this.priceHist.push([...this.worldPrice]);
+    if (this.priceHist.length > 80) this.priceHist.shift();
+    if (this.overlayMode === 'trade') this.overlayDirty = true;
+  }
+
+  // ---------------- 阶层满意度与军兴政变（v1.15 借鉴众脑纪） ----------------
+  /** 每 150 tick：农/学/商/军四阶层满意度结算（生存/文教/商贸/军务各自的账），
+   *  持续恶化的军心 + 低稳定度 + 王国体量 → 军兴政变（废黜旧王，军中新梟雄加冕）。
+   *  阶层均值接入稳定度漂移（民心的结构化升维：不再是单一“稳定度”糊成一团）。 */
+  strataTick() {
+    const STRATA_NAMES = ['农', '学', '商', '军'];
+    for (const c of this.civs) {
+      if (!c.alive || c.pop <= 0) continue;
+      const cts = this.civBuildCounts.get(c.id);
+      if (!cts) continue;
+      const s = c.strata ?? [55, 55, 55, 55];
+      const food = c.food ?? 0;
+      const pop = Math.max(1, c.pop);
+      const farms = cts[BUILD_KINDS.FARM] ?? 0;
+      const libraries = cts[BUILD_KINDS.LIBRARY] ?? 0;
+      const markets = cts[BUILD_KINDS.MARKET] ?? 0;
+      const temples = cts[BUILD_KINDS.TEMPLE] ?? 0;
+      const atWar = this.civAtWar(c.id);
+      let armyN = 0;
+      for (const a of this.armies) if (a.civ === c.id) armyN += a.members.length;
+      // 农：粮仓充实/饥荒是生死账
+      if (food > pop * 0.4) s[0] += 2; else if (food < pop * 0.1) s[0] -= 5;
+      if (farms === 0) s[0] -= 2;
+      // 学：文教昌明/知识流通
+      if (libraries > 0 || (c.knowledge ?? 0) > pop * 2) s[1] += 2; else if (libraries === 0 && (c.knowledge ?? 0) < 3) s[1] -= 1.2;
+      if (temples > 0) s[1] += 0.5;
+      // 商：市井繁荣/兵燹阻商
+      if (markets > 0 && !atWar) s[2] += 2; else if (atWar) s[2] -= 3;
+      if ((c.goods?.reduce((x, y) => (x ?? 0) + (y ?? 0), 0) ?? 0) > 40) s[2] += 1;
+      // 军：军饷充足/战事胶着/军备荒缺
+      const upkeep = armyN * 0.6 + (cts[BUILD_KINDS.BARRACKS] ?? 0);
+      if ((c.gold ?? 0) > upkeep * 8) s[3] += 2; else if ((c.gold ?? 0) < upkeep * 2 && armyN > 0) s[3] -= 4;
+      if (atWar) {
+        // 战争净胜账（warData 双向计分：败多胜少则军心受挫，胜多败少则军心高涨）
+        let warNet = 0;
+        for (const w of this.warData.values()) {
+          if (w.a === c.id) warNet += (w.scoreA ?? 0) - (w.scoreB ?? 0);
+          else if (w.b === c.id) warNet += (w.scoreB ?? 0) - (w.scoreA ?? 0);
+        }
+        if (warNet < -4) s[3] -= 3;
+        else if (warNet > 4) s[3] += 2;
+      }
+      if (c.shortage?.[1]) s[3] -= 3; // 铁荒蚀军心
+      // 回中漂移 + 针位
+      for (let k = 0; k < 4; k++) s[k] = Math.max(3, Math.min(98, (s[k] + (55 - s[k]) * 0.02)));
+      c.strata = s.map((v) => Math.round(v * 10) / 10);
+      // —— 阶层均值接入稳定度（结构化民心的柔和漂移）——
+      const avg = (s[0] * 0.3 + s[1] * 0.15 + s[2] * 0.25 + s[3] * 0.3);
+      c.stability = Math.max(0, Math.min(100, (c.stability ?? 70) + (avg - 55) * 0.04));
+      // —— 军兴政变：军心崩坏 × 王国低稳 × 体量足够 × 军国主义气候 ——
+      const stage = this.stageOf(c);
+      if (
+        stage >= CIV_STAGE_KINGDOM && s[3] < 26 && (c.stability ?? 70) < 22 && c.pop > 40 &&
+        (c.militarism ?? 30) > 42 && this.tickCount - (c.coupCdTick ?? -9999) > 900 &&
+        this.civAtWar(c.id) && this.rng() < 0.22
+      ) {
+        c.coupCdTick = this.tickCount;
+        const oldKing = c.kingId != null ? this.units.find((u) => u.id === c.kingId && !u.dead) : null;
+        // 新王：从军中提拔（在编战士优先；退化到任意国人）
+        let usurper: Unit | null = null;
+        for (const u of this.units) {
+          if (u.dead || u.civ !== c.id || u.boat || u.army) continue;
+          if (u.job === 2 || u.job === 3) { usurper = u; break; }
+        }
+        if (!usurper) {
+          for (const u of this.units) if (!u.dead && u.civ === c.id && !u.boat) { usurper = u; break; }
+        }
+        if (usurper) {
+          if (oldKing) { oldKing.hp = 0; oldKing.hurt = 20; } // 废黜（旧王陨落）
+          c.kingId = usurper.id;
+          c.kingName = usurper.name;
+          c.militarism = Math.min(100, (c.militarism ?? 30) + 14); // 军人政治的气候
+          c.stability = 45; // 铁腕重稳（不至于直接崩溃）
+          s[3] = Math.min(98, s[3] + 25); // 军心重新归附
+          c.strata = s;
+          this.addEvent('coup',
+            `「${c.name}」军中兴变——军心尽失的王座被推翻，军中新梟雄「${usurper.name}」废黜旧王加冕自立`,
+            { colorHex: c.colorHex, x: usurper.x, y: usurper.y });
+          this.fx('coin', usurper.x, usurper.y - 1, 30);
+        }
+      }
+      void STRATA_NAMES;
+    }
   }
 
   /** 该国首座港口的 tile（无港口返回 null——海上贸易的门槛：建港才有跨洋商路） */
@@ -20313,6 +20557,16 @@ export class GameEngine {
       } : null,
       army,
       armedRate: popN > 0 ? Math.round((armedN / popN) * 100) : 0, // 持械率（军备时代 ≠ 全民国兵——真实兑现度一目了然）
+      // —— 商品市场经济层（v1.15 借鉴众脑纪：CivPanel 市场与阶层区块）——
+      marketGoods: [...GOODS] as unknown as string[],
+      marketPrice: (c.market ?? [...GOOD_BASE]).map((p) => Math.round(p * 10) / 10),
+      marketSupply: (c.supply ?? [0, 0, 0, 0]).map((v) => Math.round(v * 10) / 10),
+      marketDemand: (c.demand ?? [0, 0, 0, 0]).map((v) => Math.round(v * 10) / 10),
+      marketShortage: [...(c.shortage ?? [false, false, false, false])],
+      marketWorld: this.worldPrice.map((p) => Math.round(p * 10) / 10),
+      marketHist: this.priceHist.slice(-40),
+      goodsStock: (c.goods ?? [0, 0, 0, 0]).map((v) => Math.round(v * 10) / 10),
+      strata: (c.strata ?? [55, 55, 55, 55]).map((v) => Math.round(v)),
       ideas: (c.ideas ?? []).map((k) => this.emIdeas.get(k)?.name ?? k), // 已采纳的涌现理念（CivPanel 徽章列）
       builds,
       // —— 科技与社会（CivPanel 深入数据）——
@@ -21016,6 +21270,7 @@ export class GameEngine {
       savedAt: Date.now(),
       source,
       seed: this.seed,
+      tpl: this.genParams, // v1.15：模板世界读档重导出气候场（旧档缺省 undefined = 经典无参行为）
       tickCount: this.tickCount,
       yearF: this.yearF,
       unitSeq: this.unitSeq,
@@ -21404,6 +21659,14 @@ export class GameEngine {
     for (const u of this.units) if (!u.dead && !RACES[u.race].isCiv) this.bumpWild(u.race, 1);
     this.civs = data.civs.map((c) => ({
       ...c,
+      // v1.15 商品市场/阶层：新字段经展开自动随档（undefined = marketTick 懒初始化，幂等安全）
+      strata: c.strata,
+      goods: c.goods,
+      market: c.market,
+      supply: c.supply,
+      demand: c.demand,
+      shortage: c.shortage,
+      coupCdTick: c.coupCdTick,
       colonizeCd: c.colonizeCd ?? 0,
       history: c.history ?? [],
       gold: c.gold ?? 0,
@@ -21865,7 +22128,10 @@ export class GameEngine {
     this.terrainImg = this.terrainCtx.createImageData(W * 8, H * 8);
     this.propsCtx.clearRect(0, 0, W * 4, H * 4);
     // 气候场不入存档：按 seed 确定性重算（generateWorld 同 seed 输出一致）
-    const climate = generateWorld(this.seed);
+    // v1.15 修正：模板世界（盘古/冰河/地球……）读档时带上生成参数重导——此前模板档读档后
+    // 气候覆盖层回退成无参经典气候（地球模板尤其明显）；旧档无 tpl = 保持既有行为
+    this.genParams = (data as SaveDataV2).tpl ?? undefined;
+    const climate = generateWorld(this.seed, this.genParams);
     this.tempMap = climate.temp;
     this.moistMap = climate.moist;
     // 深度打磨：读档后重算水深场（地形已恢复，海岸纵深即时重建）
