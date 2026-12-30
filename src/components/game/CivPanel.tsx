@@ -13,7 +13,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sh
 import {
   X, Crown, Users, Landmark, Home, Coins, BookOpen, Swords, Crosshair, FlaskConical,
   Lightbulb, Lock, Check, ChevronRight, Scale, Coins as CoinsIcon, Palette, Shield,
-  TrendingUp, TrendingDown, Sparkles, PartyPopper, Scroll, Castle, TriangleAlert, Sword, Wheat, Ship, Brain, Tent,
+  TrendingUp, TrendingDown, Sparkles, PartyPopper, Scroll, Castle, TriangleAlert, Sword, Wheat, Ship, Brain, Tent, BrainCircuit,
 } from 'lucide-react';
 
 interface CivInfo {
@@ -99,6 +99,10 @@ interface CivInfo {
   // —— 军备/房屋阶位（科技深度绑定）——
   armament: number;
   armamentName: string;
+  /** v1.17.1 统帅网络（文明级战略 RL）学习回合数 / 平均回报；军制网络传承代数 */
+  stratEp?: number;
+  stratAvgR?: number;
+  milGen?: number;
   /** 航船档位名（时代深化：木筏/帆船/轮船） */
   navalTierName: string;
   /** 竣工奇观名（0 = 无） */
@@ -721,6 +725,16 @@ function OverviewTab({ civ, onJumpCapital }: { civ: CivInfo; onJumpCapital: () =
               持械率 <b className={civ.armedRate >= 60 ? 'text-emerald-300' : civ.armedRate >= 30 ? 'text-amber-300' : 'text-zinc-400'}>{civ.armedRate}%</b>
             </span>
           )}
+          {/* v1.17.1 统帅网络 × 军制网络：文明与军团各自的强化学习大脑（在线学习） */}
+          <span
+            className="flex items-center gap-0.5 rounded-sm border border-violet-700/70 bg-violet-500/10 px-1.5 py-0.5 text-[9px] font-bold text-violet-300"
+            title={`统帅网络（每国一颗，在线 actor-critic）：定策作战目标/集结阈值/攻势锐度，按战争分数·领土·伤亡·士气结算奖励学习。军制网络：本国历代军团战术网络的 EMA 传承（新军团以此起步）。`}
+          >
+            <BrainCircuit className="h-3 w-3" aria-hidden />
+            统帅 {(civ.stratEp ?? 0) > 0 ? `学习 ${civ.stratEp} 次` : '待战学习'}
+            {(civ.stratAvgR ?? 0) !== 0 && <span className={`ml-0.5 font-mono ${(civ.stratAvgR ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>{(civ.stratAvgR ?? 0) >= 0 ? '+' : ''}{(civ.stratAvgR ?? 0).toFixed(2)}</span>}
+            <span className="ml-1 text-zinc-400">军制 {(civ.milGen ?? 0) > 0 ? `${civ.milGen} 代` : '初代'}</span>
+          </span>
           <span className="flex items-center gap-0.5 rounded-sm border border-stone-600 bg-stone-500/10 px-1.5 py-0.5 text-[9px] font-bold text-stone-300">
             <Home className="h-3 w-3" aria-hidden />
             {civ.houseTierName}

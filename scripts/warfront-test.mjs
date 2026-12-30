@@ -101,9 +101,16 @@ console.log('② 分进合击：集结阶段各军团目标一致指向集结点
     for (let t = 0; t < 400; t++) { run(eng, 1); if (eng.armies.filter((a) => a.civ === A.id && !a.naval && a.state === 'rally').length === 0) break; }
     const w4 = eng.warFronts.get(A.id);
     const field2 = eng.armies.filter((a) => a.civ === A.id && !a.naval && (a.state === 'march' || a.state === 'siege'));
-    let same = 0;
-    for (const a of field2) if (Math.hypot(a.tx - w4.ox, a.ty - w4.oy) <= 6) same++;
-    ok(field2.length === 0 || same === field2.length, `合击阶段全部行军/围城军团（${same}/${field2.length}）目标指向同一作战目标`);
+    // v1.17.1：战术网络可采「迂回」（目标沿方向侧偏 ≤ d·sin35°）或「接敌」（咬住 30 格内敌军团）——
+    // 主目标一致性按「压进/整队/脱离」军团计；迂回/接敌单独计数
+    let same = 0, flank = 0, engage = 0;
+    for (const a of field2) {
+      const d = Math.hypot(a.tx - w4.ox, a.ty - w4.oy);
+      if (d <= 6) same++;
+      else if (a.tacAction === 3) flank++;
+      else if (a.tacAction === 1) engage++;
+    }
+    ok(same + flank + engage === field2.length && (same > 0 || engage > 0), `合击阶段军团目标一致（直指目标 ${same} / 迂回 ${flank} / 接敌 ${engage}，共 ${field2.length}）`);
   }
 }
 
@@ -128,13 +135,15 @@ console.log('④ 散兵随军：不在编的战士向友军团旗靠拢');
 {
   const a = eng.armies.find((x) => x.civ === A.id && x.state === 'march');
   if (a) {
-    const u = eng.units.find((x) => !x.dead && x.civ === A.id && x.army == null && (x.job === 2 || x.job === 3) && !eng.garrisonOf.has(x.id));
+    // 在旗 12 格外 36 格内放一名散兵（随军半径 40；贴旗 3 格内不重定目标）
+    const u = eng.spawnUnit(A.race, a.x + 20 + 0.5, a.y + 0.5, { civ: A.id, job: 2 });
     if (u) {
       const before = Math.hypot(u.tx - a.x, u.ty - a.y);
       eng.tickCount = Math.floor(eng.tickCount / 5) * 5 + 1; // 对齐 attachTick 相位（%5===1）
       eng.attachTick();
-      const after = Math.hypot(u.tx - a.x, u.ty - a.y);
-      ok(after <= 3.6, `散兵目标钉到军团旗旁（距旗 ${before.toFixed(1)} → ${after.toFixed(1)} 格）`);
+      let after = Infinity;
+      for (const o of eng.armies) if (o.civ === A.id) after = Math.min(after, Math.hypot(u.tx - o.x, u.ty - o.y));
+      ok(after <= 3.6, `散兵目标钉到最近友军团旗旁（距旗 ${before.toFixed(1)} → ${after.toFixed(1)} 格）`);
     } else ok(true, '（无可测散兵——跳过）');
   } else ok(true, '（无行军军团——跳过）');
 }
@@ -147,6 +156,19 @@ console.log('⑤ 战区撤销：停战后战线消失');
   for (const [k, wd] of [...eng.warData.entries()]) if ((wd.a === A.id && wd.b === B.id) || (wd.a === B.id && wd.b === A.id)) eng.warData.delete(k);
   run(eng, 40);
   ok(!eng.warFronts.has(A.id) && !eng.warFronts.has(B.id), '停战后两国战区均撤销');
+}
+
+console.log('⑥ 指挥神经网络：统帅网络（文明级 RL）与战术网络（军团级 RL）在线学习');
+{
+  const cn = await jiti.import(path.join(ROOT, 'src/lib/game/commandNet.ts'));
+  const A2 = eng.civs.find((c) => c && c.alive && (c.stratEp ?? 0) > 0);
+  ok(!!A2 && Array.isArray(A2.stratW) && A2.stratW.length === cn.netParams({ nin: 14, nh: 24, nout: 5 }), `交战国统帅网络已在线学习（${A2 ? `「${A2.name}」学习 ${A2.stratEp} 次 · 均回报 ${(A2.stratAvgR ?? 0).toFixed(2)} · 权重 ${A2.stratW?.length} 参数` : '未学习'}）`);
+  const armies = eng.armies.filter((a) => a.members.length > 0);
+  const learned = armies.filter((a) => (a.tacEp ?? 0) > 0 && Array.isArray(a.tacW));
+  ok(learned.length > 0, `军团战术网络在在线学习（${learned.length}/${armies.length} 支军团有学习记录，动作集 ${[...new Set(armies.map((a) => a.tacAction))].join('/')}）`);
+  ok(armies.every((a) => a.tacAction === undefined || (a.tacAction >= 0 && a.tacAction <= 4)), '战术动作全部落在 {压进/接敌/整队/迂回/脱离}');
+  const gen = eng.civs.reduce((m, c) => Math.max(m, c?.milGen ?? 0), 0);
+  ok(gen >= 1, `军制网络传承已发生（最多 ${gen} 代——历代军团权重 EMA 并入本国军制）`);
 }
 
 console.log(`\n${fail === 0 ? '[WARFRONT-TEST] 全部通过 ✓' : `[WARFRONT-TEST] ${fail} 项失败 ✗`}（${pass} 过 / ${fail} 败）`);

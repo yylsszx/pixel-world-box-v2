@@ -89,6 +89,15 @@ export function blitPerson(ctx: CanvasRenderingContext2D, s: PersonSpec, dx: num
   return true
 }
 
+/** v1.17.1 性能：按目标尺寸直接 blit（目标 ctx 坐标系 = 调用方给定；尺寸缩放折进 drawImage 目标矩形，
+ *  免 save/translate/scale/restore 四次状态变更——Chrome 实测 restore≈2.6µs、setTransform≈2µs，是渲染帧最贵的画布调用） */
+export function blitPersonScaled(ctx: CanvasRenderingContext2D, s: PersonSpec, dx: number, dy: number, size: number): boolean {
+  const slot = personSlot(s)
+  if (!slot) return false
+  ctx.drawImage(atlas!, slot.sx, slot.sy, PERSON_CELL, PERSON_CELL, dx, dy, size, size)
+  return true
+}
+
 /** 诊断：当前缓存规模 */
 export function personCacheSize(): number {
   return cache.size

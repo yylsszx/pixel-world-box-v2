@@ -384,6 +384,13 @@ function KingdomsBody() {
                         <BrainCircuit className="h-2 w-2" aria-hidden />AI
                       </span>
                     )}
+                    {/* v1.17.1 军团战术网络：本军团自己的强化学习大脑（在线学习击杀/伤亡/士气/推进） */}
+                    <span
+                      className="shrink-0 rounded-sm bg-violet-500/15 px-1 text-[8px] font-bold text-violet-300"
+                      title={`战术网络（在线强化学习）：已学习 ${a.tacEp ?? 0} 回合；动作为本军团神经网络采样`}
+                    >
+                      {{ 0: '压进', 1: '接敌', 2: '整队', 3: '迂回', 4: '脱离' }[a.tac ?? 0] ?? '压进'}·{a.tacEp ?? 0}习
+                    </span>
                     <span
                       className={`ml-auto shrink-0 rounded-sm px-1 text-[8px] font-bold ${
                         a.state === 'battle' ? 'bg-red-500/20 text-red-300' : a.state === 'retreat' ? 'bg-zinc-700 text-zinc-400' : a.state === 'siege' ? 'bg-orange-500/20 text-orange-300' : 'bg-sky-500/20 text-sky-300'

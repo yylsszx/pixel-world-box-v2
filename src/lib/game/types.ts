@@ -710,6 +710,15 @@ export interface SpeciesEco {
 }
 
 export interface Civ {
+  /** v1.17.1 统帅网络权重（文明级战略 actor-critic；number[] 随档） */
+  stratW?: number[];
+  /** v1.17.1 统帅网络训练回合数 / 平均回报（随档统计） */
+  stratEp?: number;
+  stratAvgR?: number;
+  /** v1.17.1 军制网络：本国历代军团战术网络的 EMA 传承（新建军团的初始权重；number[] 随档） */
+  milW?: number[];
+  /** v1.17.1 军制网络累积代数 */
+  milGen?: number;
   id: number;
   name: string;
   race: number;
@@ -952,6 +961,12 @@ export interface Army {
   frontPhase?: WarFrontPhase;
   /** v1.16.2 行军纵队整队等待（军旗停下等殿后；瞬态渲染用） */
   halting?: boolean;
+  /** v1.17.1 军团战术网络权重（number[] 随档；每支军团各自一颗，在线强化学习） */
+  tacW?: number[];
+  /** v1.17.1 当前战术动作（0 压进 / 1 接敌 / 2 整队 / 3 迂回 / 4 脱离；瞬态） */
+  tacAction?: number;
+  /** v1.17.1 战术网络训练回合数（瞬态统计） */
+  tacEp?: number;
 }
 
 // ---------------- 战区指挥（v1.16.2 统一作战行动） ----------------
@@ -978,6 +993,10 @@ export interface WarFront {
   planTick: number;
   /** 攻势序号（第几波统一作战行动） */
   wave: number;
+  /** v1.17.1 统帅网络决策：集结阈值（到位比例达到即合击，0.5-0.9） */
+  threshold?: number;
+  /** v1.17.1 统帅网络决策：攻势锐度（0-1：越高越倾向直接压向敌都/提前合击） */
+  aggression?: number;
 }
 
 // ---------------- 战争理由（Casus Belli）体系 ----------------
@@ -1666,6 +1685,10 @@ export interface StatsSnapshot {
     mech: boolean;
     /** 战术 AI（奇点智能科技：会战评估/主动驰援/战术撤退） */
     ai: boolean;
+    /** v1.17.1 军团战术网络当前动作（0 压进/1 接敌/2 整队/3 迂回/4 脱离）与学习回合数；中军标记 */
+    tac: number;
+    tacEp: number;
+    command: boolean;
   }[];
   /** 进行中战争详情（双方/分数/年数/灭国） */
   warList: {

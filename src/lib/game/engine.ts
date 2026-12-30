@@ -35,7 +35,13 @@ import {
 import { WB, WBB, WP_WAR, WP_CIV, WP_FAM, WP_ITEM, WP_SCAL, WP_HOT, WP_META, WB_MAX_DYN_TRAITS, FX_MINOR_KINDS } from '../wasm/wbspatial';
 import { makeUnitShell, normalizeUnitShell, unitSnapshot, syncGrudgeOf } from './unit-shell';
 import { encodeUnitsBin, decodeUnitsBin, binRleEncode, binRleDecode } from './savebin'; // v1.8.0 P2.2：版本化二进制快照
-import { migrateLegacyMap } from './saveMigrate'; // v1.16.2：旧版 256×160 存档 → 512×320 世界迁移器
+import { migrateLegacyMap } from './saveMigrate';
+import { createNet, forwardNet, netParams, netToPlain, netFromPlain, sampleActions, trainStep, emaInto } from './commandNet';
+
+/** v1.17.1 指挥网络训练超参（统帅：稳；战术：快） */
+const STRAT_TRAIN = { lr: 0.02, lrV: 0.03, entCoef: 0.03, gradClip: 3 };
+const TAC_TRAIN = { lr: 0.03, lrV: 0.03, entCoef: 0.03, gradClip: 3 };
+interface StratMetrics { scoreDiff: number; tiles: number; losses: number; morale: number } // v1.16.2：旧版 256×160 存档 → 512×320 世界迁移器
 import {
   snapLxly, snapBucketSrc, UX as USTORE_X, UY as USTORE_Y, UDEAD as USTORE_DEAD, UHURT as USTORE_HURT,
   ULX as USTORE_LX, ULY as USTORE_LY, UBOATR as USTORE_BOATR, URACE as USTORE_RACE,
@@ -10825,12 +10831,35 @@ export class GameEngine {
   }
 
   /** 定策：按军事条令选作战目标，并沿「王都 → 目标」方向找本国最后一处可站立领地作集结点 */
-  private planFront(wf: WarFront, civ: Civ, enemy: Civ): void {
+  private planFront(wf: WarFront, civ: Civ, enemy: Civ, objKind?: 'capital' | 'army' | 'frontier'): void {
     const doc = this.milDoctrineOf(civ.id);
-    // —— 目标三选一（条令加权，确定性无 RNG：目标稳定不摇摆）——
-    //     进攻性高 → 斩首（敌都）；追击毅力高 → 决战（敌最大野战军团）；否则蚕食（敌边境要冲群）
+    // —— 目标三选一 ——
+    //     v1.17.1：由本国统帅网络采样（objKind）；不可行时回退条令加权（进攻性高 → 斩首敌都；
+    //     追击毅力高 → 决战敌最大野战军团；否则蚕食敌边境要冲群）。确定性回退保证目标稳定
     let best: { x: number; y: number; kind: 'capital' | 'army' | 'frontier' } | null = null;
-    if (doc.aggression >= 0.6 && enemy.capital >= 0) {
+    const pickArmy = (): { x: number; y: number; kind: 'army' } | null => {
+      let foeArmy: Army | null = null;
+      for (const o of this.armies) if (o.civ === enemy.id && o.state !== 'retreat' && (!foeArmy || o.members.length > foeArmy.members.length)) foeArmy = o;
+      return foeArmy ? { x: foeArmy.x, y: foeArmy.y, kind: 'army' } : null;
+    };
+    const pickFrontier = (): { x: number; y: number; kind: 'frontier' } | null => {
+      const cx = civ.capital >= 0 ? this.tileX(civ.capital) : W / 2;
+      const cy = civ.capital >= 0 ? this.tileY(civ.capital) : H / 2;
+      let bb: Building | null = null;
+      let bd = Infinity;
+      for (const b of this.buildings) {
+        if (b.civ !== enemy.id) continue;
+        if (b.kind !== BUILD_KINDS.TOWER && b.kind !== BUILD_KINDS.CASTLE && b.kind !== BUILD_KINDS.BARRACKS) continue;
+        const d = Math.hypot(b.x - cx, b.y - cy);
+        if (d < bd) { bd = d; bb = b; }
+      }
+      return bb ? { x: bb.x, y: bb.y, kind: 'frontier' } : null;
+    };
+    const pickCapital = (): { x: number; y: number; kind: 'capital' } | null => (enemy.capital >= 0 ? { x: this.tileX(enemy.capital), y: this.tileY(enemy.capital), kind: 'capital' } : null);
+    if (objKind === 'capital') best = pickCapital() ?? pickArmy() ?? pickFrontier();
+    else if (objKind === 'army') best = pickArmy() ?? pickFrontier() ?? pickCapital();
+    else if (objKind === 'frontier') best = pickFrontier() ?? pickCapital() ?? pickArmy();
+    if (!best && doc.aggression >= 0.6 && enemy.capital >= 0) {
       best = { x: this.tileX(enemy.capital), y: this.tileY(enemy.capital), kind: 'capital' };
     }
     if (!best && doc.pursuit >= 0.55) {
@@ -10884,11 +10913,214 @@ export class GameEngine {
       const foeName = this.civs[enemy.id]?.name ?? '敌国';
       const objName = wf.objective === 'capital' ? `敌都` : wf.objective === 'army' ? `敌军主力` : `敌境要冲`;
       if (wf.phase === 'concentrate') {
-        this.addEvent('army', `「${civ2.name}」统帅部定策（第 ${wf.wave} 波）：诸军团向边境集结，备战${foeName}`, { colorHex: civ.colorHex, x: wf.sx, y: wf.sy });
+        this.addEvent('army', `「${civ2.name}」统帅网络定策（第 ${wf.wave} 波 · 第 ${civ.stratEp ?? 0} 次学习）：诸军团向边境集结，备战${foeName}`, { colorHex: civ.colorHex, x: wf.sx, y: wf.sy });
         this.toast(`「${civ2.name}」统帅部定策：军团向${foeName}方向集结`, 'war');
       } else {
         this.addEvent('army', `「${civ2.name}」统帅部下令全线出击——第 ${wf.wave} 波攻势直指${objName}`, { colorHex: civ.colorHex, x: wf.ox, y: wf.oy });
       }
+    }
+  }
+
+  // ==================== 指挥神经网络（v1.17.1）：文明统帅网络 × 军团战术网络 ====================
+  // 统帅网络（每国一颗，在线 AC）：输入 14 维战局国情，输出 [斩首/决战/蚕食 三选一 softmax] +
+  //   [集结阈值高/低 σ] + [攻势锐度激进/稳健 σ]；每次定策采样并记下 (x, π, v, 动作)，
+  //   下次定策时按战争分数 / 会战 / 领土 / 士气 / 损失的变化结算奖励并做策略梯度更新。
+  // 战术网络（每支军团一颗）：输入 12 维战场态势，输出 [压进/接敌/整队/迂回/脱离 softmax]；
+  //   每 30 tick 决策一次，下次决策时按击杀 / 伤亡 / 士气 / 目标推进结算奖励；
+  //   军团解散/溃败时权重 EMA 并入本国军制网络（civ.milW），新建军团以军制网络为初值。
+  static readonly STRAT_SHAPE = { nin: 14, nh: 24, nout: 5, nsoft: 3 } as const;
+  static readonly TAC_SHAPE = { nin: 12, nh: 16, nout: 5, nsoft: 5 } as const;
+  /** 统帅网络权重缓存（civ id → Float32Array；真相随档存 civ.stratW） */
+  private stratNets = new Map<number, Float32Array>();
+  /** 待结算的统帅决策（civ id → 决策快照 + 结算基线指标） */
+  private stratPending = new Map<number, { x: number[]; pi: number[]; v: number; actions: number[]; base: StratMetrics }>();
+  /** 军团战术网络缓存（army id → Float32Array） */
+  private tacNets = new Map<number, Float32Array>();
+  /** 待结算的战术决策（army id → 决策快照 + 基线指标 + 目标坐标） */
+  private tacPending = new Map<number, { x: number[]; pi: number[]; v: number; action: number; base: { kills: number; losses: number; morale: number; dist: number } }>();
+
+  private stratNetOf(civ: Civ): Float32Array {
+    let w = this.stratNets.get(civ.id);
+    if (!w) {
+      const fromSave = netFromPlain(civ.stratW, netParams(GameEngine.STRAT_SHAPE));
+      w = fromSave ?? createNet(GameEngine.STRAT_SHAPE, () => this.rng(), 0.6);
+      this.stratNets.set(civ.id, w);
+    }
+    return w;
+  }
+
+  private tacNetOf(a: Army): Float32Array {
+    let w = this.tacNets.get(a.id);
+    if (!w) {
+      const fromSave = netFromPlain(a.tacW, netParams(GameEngine.TAC_SHAPE));
+      const civ = this.civs[a.civ];
+      w = fromSave ?? (civ ? (netFromPlain(civ.milW, netParams(GameEngine.TAC_SHAPE)) ?? createNet(GameEngine.TAC_SHAPE, () => this.rng(), 0.6)) : createNet(GameEngine.TAC_SHAPE, () => this.rng(), 0.6));
+      this.tacNets.set(a.id, w);
+    }
+    return w;
+  }
+
+  /** 统帅网络国情特征（14 维，全部归一到 [-1,1] 或 [0,1]） */
+  private stratFeatures(civ: Civ, enemy: Civ): number[] {
+    const ours = this.armies.filter((a) => a.civ === civ.id && !a.naval && a.state !== 'retreat');
+    const theirs = this.armies.filter((a) => a.civ === enemy.id && !a.naval && a.state !== 'retreat');
+    const ourN = ours.reduce((s, a) => s + a.members.length, 0);
+    const foeN = theirs.reduce((s, a) => s + a.members.length, 0);
+    const ourM = ours.length ? ours.reduce((s, a) => s + a.morale, 0) / ours.length / 100 : 0.5;
+    const foeM = theirs.length ? theirs.reduce((s, a) => s + a.morale, 0) / theirs.length / 100 : 0.5;
+    const cx = civ.capital >= 0 ? this.tileX(civ.capital) : W / 2;
+    const cy = civ.capital >= 0 ? this.tileY(civ.capital) : H / 2;
+    const ex = enemy.capital >= 0 ? this.tileX(enemy.capital) : W / 2;
+    const ey = enemy.capital >= 0 ? this.tileY(enemy.capital) : H / 2;
+    const distCap = Math.hypot(ex - cx, ey - cy);
+    const wf = this.warFronts.get(civ.id);
+    const distObj = wf ? Math.hypot(wf.ox - cx, wf.oy - cy) : distCap;
+    const key = pairKey(civ.id, enemy.id);
+    const wd = this.warData.get(key);
+    const myScore = wd ? (wd.a === civ.id ? wd.scoreA : wd.scoreB) : 0;
+    const foeScore = wd ? (wd.a === civ.id ? wd.scoreB : wd.scoreA) : 0;
+    const brain = this.brainOf(civ);
+    const doc = this.milDoctrineOf(civ.id);
+    const years = wd ? Math.max(0, Math.min(1, (this.yearF - wd.startYear) / 20)) : 0;
+    return [
+      Math.tanh(Math.log((ourN + 8) / (foeN + 8)) / 2),
+      ourM,
+      foeM,
+      Math.min(1, distCap / 160),
+      Math.min(1, distObj / 80),
+      Math.tanh(Math.log((civ.tiles.length + 50) / (enemy.tiles.length + 50)) / 2),
+      Math.tanh((myScore - foeScore) / 60),
+      brain.war,
+      doc.aggression,
+      doc.pursuit,
+      years,
+      enemy.capital >= 0 ? 1 : 0,
+      Math.min(1, ours.length / 4),
+      (civ.pop ?? 0) > (enemy.pop ?? 0) ? 1 : 0,
+    ];
+  }
+
+  /** 统帅决策：先结算上一次决策的奖励（策略梯度），再采样新决策 */
+  private stratDecide(civ: Civ, enemy: Civ): { objective: 'capital' | 'army' | 'frontier'; threshold: number; aggression: number } {
+    const w = this.stratNetOf(civ);
+    const pend = this.stratPending.get(civ.id);
+    if (pend) {
+      const m = this.stratMetrics(civ, enemy);
+      const r = this.stratReward(pend.base, m);
+      const f = forwardNet(w, GameEngine.STRAT_SHAPE, pend.x);
+      f.pi.set(pend.pi); f.v = pend.v;
+      trainStep(w, GameEngine.STRAT_SHAPE, pend.x, f, pend.actions, r, STRAT_TRAIN);
+      civ.stratEp = (civ.stratEp ?? 0) + 1;
+      civ.stratAvgR = (civ.stratAvgR ?? r) * 0.9 + r * 0.1;
+      civ.stratW = netToPlain(w);
+    }
+    const x = this.stratFeatures(civ, enemy);
+    const { f, actions } = sampleActions(w, GameEngine.STRAT_SHAPE, x, () => this.rng());
+    const pi = Array.from(f.pi);
+    const v = f.v;
+    this.stratPending.set(civ.id, { x, pi, v, actions, base: this.stratMetrics(civ, enemy) });
+    const objective = (['capital', 'army', 'frontier'] as const)[actions[0]];
+    return { objective, threshold: actions[1] ? 0.85 : 0.6, aggression: actions[2] ? 1 : 0 };
+  }
+
+  /** 统帅奖励基线指标：战争分差 / 领土 / 我方损失 / 士气 */
+  private stratMetrics(civ: Civ, enemy: Civ): StratMetrics {
+    const key = pairKey(civ.id, enemy.id);
+    const wd = this.warData.get(key);
+    const scoreDiff = wd ? (wd.a === civ.id ? wd.scoreA - wd.scoreB : wd.scoreB - wd.scoreA) : 0;
+    let losses = 0;
+    let morale = 0;
+    let n = 0;
+    for (const a of this.armies) if (a.civ === civ.id && !a.naval) { losses += a.losses; morale += a.morale; n++; }
+    return { scoreDiff, tiles: civ.tiles.length, losses, morale: n ? morale / n : 50 };
+  }
+
+  private stratReward(b: StratMetrics, m: StratMetrics): number {
+    let r = 0;
+    r += Math.max(-1.5, Math.min(1.5, (m.scoreDiff - b.scoreDiff) / 25)); // 战争分差改善
+    r += Math.max(-0.5, Math.min(0.5, (m.tiles - b.tiles) / 150)); // 领土增减
+    r += Math.max(-0.8, Math.min(0, -(m.losses - b.losses) / 12)); // 我军伤亡
+    r += Math.max(-0.3, Math.min(0.3, (m.morale - b.morale) / 25)); // 士气
+    return Math.max(-2, Math.min(2, r));
+  }
+
+  /** 军团战术特征（12 维） */
+  private tacFeatures(a: Army): number[] {
+    let foe: Army | null = null;
+    let fd = 30;
+    for (const o of this.armies) {
+      if (o.civ === a.civ || o.members.length === 0 || !this.atWar(a.civ, o.civ)) continue;
+      const d = Math.hypot(o.x - a.x, o.y - a.y);
+      if (d < fd) { fd = d; foe = o; }
+    }
+    const foeN = foe ? foe.members.length : 0;
+    let hp = 0;
+    let maxhp = 0;
+    let archers = 0;
+    for (const id of a.members) { const u = this.unitById.get(id); if (!u) continue; hp += u.hp; maxhp += u.maxHp; if (this.isRangedMember(u)) archers++; }
+    const civ = this.civs[a.civ];
+    const wf = this.warFronts.get(a.civ);
+    const cx = civ && civ.capital >= 0 ? this.tileX(civ.capital) : a.x;
+    const cy = civ && civ.capital >= 0 ? this.tileY(civ.capital) : a.y;
+    return [
+      Math.tanh(Math.log((a.members.length + 4) / (foeN + 4)) / 2),
+      a.morale / 100,
+      maxhp > 0 ? hp / maxhp : 0.5,
+      Math.min(1, Math.hypot(a.tx - a.x, a.ty - a.y) / 48),
+      foe ? 1 : 0,
+      foe && foe.state === 'retreat' ? 1 : 0,
+      this.terrain[idx(Math.floor(a.x), Math.floor(a.y))] === T.FOREST ? 1 : 0,
+      this.techModsOf(a.civ).mech > 0 || this.techModsOf(a.civ).ai > 0 ? 1 : 0,
+      a.command ? 1 : 0,
+      Math.min(1, a.members.length / 24),
+      a.members.length ? archers / a.members.length : 0,
+      wf ? (wf.phase === 'siege' ? 1 : wf.phase === 'advance' ? 0.6 : 0.2) : 0,
+    ];
+  }
+
+  /** 军团战术决策（每 30 tick 一次）：先结算上次奖励，再采样动作并记录基线 */
+  private tacDecide(a: Army): number {
+    const w = this.tacNetOf(a);
+    const pend = this.tacPending.get(a.id);
+    const civ = this.civs[a.civ];
+    if (pend && civ) {
+      const dist = Math.hypot(a.tx - a.x, a.ty - a.y);
+      let r = 0;
+      r += Math.max(-1, Math.min(1, (a.kills - pend.base.kills) * 0.08 - (a.losses - pend.base.losses) * 0.06));
+      r += Math.max(-0.4, Math.min(0.4, (a.morale - pend.base.morale) / 25));
+      r += Math.max(-0.3, Math.min(0.3, (pend.base.dist - dist) / 20)); // 向目标推进
+      if (a.state === 'retreat') r -= 0.6; // 被打溃退
+      const f = forwardNet(w, GameEngine.TAC_SHAPE, pend.x);
+      f.pi.set(pend.pi); f.v = pend.v;
+      trainStep(w, GameEngine.TAC_SHAPE, pend.x, f, [pend.action], r, TAC_TRAIN);
+      a.tacEp = (a.tacEp ?? 0) + 1;
+      a.tacW = netToPlain(w);
+    }
+    const x = this.tacFeatures(a);
+    const { f, actions } = sampleActions(w, GameEngine.TAC_SHAPE, x, () => this.rng());
+    this.tacPending.set(a.id, { x, pi: Array.from(f.pi), v: f.v, action: actions[0], base: { kills: a.kills, losses: a.losses, morale: a.morale, dist: Math.hypot(a.tx - a.x, a.ty - a.y) } });
+    return actions[0];
+  }
+
+  /** 军团终局（解散/溃败/凯旋）：以终局奖励收尾训练，并把权重 EMA 并入本国军制网络（传承） */
+  private tacRetire(a: Army, outcome: 1 | -1 | 0): void {
+    const civ = this.civs[a.civ];
+    const w = this.tacNets.get(a.id);
+    const pend = this.tacPending.get(a.id);
+    this.tacPending.delete(a.id);
+    this.tacNets.delete(a.id);
+    if (!civ || !w) return;
+    if (pend) {
+      const f = forwardNet(w, GameEngine.TAC_SHAPE, pend.x);
+      f.pi.set(pend.pi); f.v = pend.v;
+      trainStep(w, GameEngine.TAC_SHAPE, pend.x, f, [pend.action], outcome * 1.0 + Math.max(-0.5, Math.min(0.5, (a.kills - a.losses) * 0.05)), TAC_TRAIN);
+    }
+    // 传承：只吸收有实战经验的军团（训练回合 ≥ 3）
+    if ((a.tacEp ?? 0) >= 3) {
+      const mil = netFromPlain(civ.milW, netParams(GameEngine.TAC_SHAPE)) ?? createNet(GameEngine.TAC_SHAPE, () => this.rng(), 0.6);
+      emaInto(mil, w, 0.35);
+      civ.milW = netToPlain(mil);
+      civ.milGen = (civ.milGen ?? 0) + 1;
     }
   }
 
@@ -10916,19 +11148,24 @@ export class GameEngine {
       const enemy = this.pickWarEnemy(civ.id);
       if (!enemy) { this.warFronts.delete(civ.id); continue; }
       let wf = this.warFronts.get(civ.id);
+      // v1.17.1 统帅网络：定策前结算上一次决策的奖励并采样新决策（目标 / 集结阈值 / 攻势锐度）
+      const dec = this.stratDecide(civ, enemy);
       if (!wf || wf.enemy !== enemy.id) {
         wf = { civ: civ.id, enemy: enemy.id, sx: 0, sy: 0, ox: 0, oy: 0, objective: 'capital', phase: 'concentrate', since: this.tickCount, planTick: this.tickCount, wave: (wf?.wave ?? 0) + 1 };
-        this.planFront(wf, civ, enemy);
+        this.planFront(wf, civ, enemy, dec.objective);
         this.warFronts.set(civ.id, wf);
       } else if (this.tickCount - wf.planTick >= 90 || !this.frontObjectiveValid(wf)) {
-        this.planFront(wf, civ, enemy);
+        this.planFront(wf, civ, enemy, dec.objective);
         wf.planTick = this.tickCount;
       }
       for (const a of field) a.frontPhase = wf.phase;
-      // —— 阶段推进 ——
+      wf.threshold = dec.threshold;
+      wf.aggression = dec.aggression;
+      // —— 阶段推进（合击门槛 = 统帅网络的集结阈值，攻势锐度高再放宽一成；超时 300 tick 兜底）——
       if (wf.phase === 'concentrate') {
         const near = field.filter((a) => a.state === 'battle' || Math.hypot(a.x - wf.sx, a.y - wf.sy) < 14).length;
-        if (near >= Math.max(1, Math.ceil(field.length * 0.7)) || this.tickCount - wf.since > 300) {
+        const need = Math.max(1, Math.ceil(field.length * Math.max(0.4, wf.threshold - (wf.aggression ? 0.1 : 0))));
+        if (near >= need || this.tickCount - wf.since > 300) {
           wf.phase = 'advance';
           wf.since = this.tickCount;
           const civName = civ.name;
@@ -11314,6 +11551,29 @@ export class GameEngine {
     if (!chasing && a.reinforceId == null && !this.reliefArmy.has(a.id)) {
       const fo = this.frontOrder(a);
       if (fo) { a.tx = fo[0]; a.ty = fo[1]; }
+      // —— v1.17.1 军团战术网络：每 30 tick 采样战术动作（压进/接敌/整队/迂回/脱离），决策间持续执行 ——
+      if (!a.naval && (this.tickCount + a.id * 5) % 30 === 0) a.tacAction = this.tacDecide(a); // 错峰须与 5 tick 节拍同余
+      const act = a.tacAction ?? 0;
+      if (act === 1) {
+        // 接敌：压向 30 格内最近的敌军团
+        const foeA = this.nearestEnemyArmy(a);
+        if (foeA && Math.hypot(foeA.x - a.x, foeA.y - a.y) < 30) { a.tx = foeA.x; a.ty = foeA.y; }
+      } else if (act === 2) {
+        a.tx = a.x; a.ty = a.y; // 整队：原地收拢殿后、等友军靠拢
+      } else if (act === 3) {
+        // 迂回：沿目标方向侧偏 35°（奇偶军团交替左右——钳形）
+        const dT = Math.hypot(a.tx - a.x, a.ty - a.y);
+        if (dT > 6) {
+          const angT = Math.atan2(a.ty - a.y, a.tx - a.x) + (a.id % 2 ? 0.6 : -0.6);
+          a.tx = Math.max(1, Math.min(W - 2, a.x + Math.cos(angT) * dT));
+          a.ty = Math.max(1, Math.min(H - 2, a.y + Math.sin(angT) * dT));
+        }
+      } else if (act === 4) {
+        // 脱离：敌军团逼近且士气不足 → 战术转移保存建制；否则按整队处理
+        const foeA = this.nearestEnemyArmy(a);
+        if (foeA && a.morale < 55 && Math.hypot(foeA.x - a.x, foeA.y - a.y) < 12) { this.routArmy(a, false, true); return; }
+        a.tx = a.x; a.ty = a.y;
+      }
     }
     const d = Math.hypot(a.tx - a.x, a.ty - a.y);
     // —— v1.16.2 行军纵队整队：殿后落后超过 9 格 → 军旗原地等待（纵队不再被拉成长蛇；成员继续向阵位靠拢）——
@@ -11352,7 +11612,7 @@ export class GameEngine {
     if (a.naval) {
       const onLand = walkable(this.terrain[idx(Math.floor(a.x), Math.floor(a.y))]);
       if (onLand && d < 8) { this.armyDisembark(a); a.state = 'siege'; a.evalTick = this.tickCount; return; }
-    } else if (d < 3 && !chasing) {
+    } else if (d < 3 && !chasing && a.tacAction !== 2 && a.tacAction !== 4) {
       a.state = 'siege'; a.evalTick = this.tickCount;
       return;
     }
@@ -12085,6 +12345,8 @@ export class GameEngine {
 
   /** 解散军团（quiet = 残部/国灭静默解散；false = 归营总结纪事） */
   disbandArmy(a: Army, quiet: boolean) {
+    // v1.17.1 战术网络终局：按战果结算最后一次训练并把权重并入本国军制网络（传承）
+    this.tacRetire(a, a.state === 'retreat' && a.losses > a.kills ? -1 : a.kills > a.losses ? 1 : 0);
     const civ = this.civs[a.civ];
     for (const id of a.members) {
       const u = this.unitById.get(id);
@@ -19904,6 +20166,9 @@ export class GameEngine {
           armamentName: (() => { const a = this.armamentOf(c); return a <= 6 ? ['木石时代', '青铜时代', '铁器时代', '钢铁时代', '火器时代', '现代军备', '未来军备'][a] : `超限军备 ${a - 6}`; })(),
           allianceId: (() => { const al = this.allianceOfCiv(c.id); return al ? al.id : -1; })(),
           allianceName: (() => { const al = this.allianceOfCiv(c.id); return al ? al.name : ''; })(),
+          stratEp: c.stratEp ?? 0,
+          stratAvgR: c.stratAvgR ?? 0,
+          milGen: c.milGen ?? 0,
         };
       });
     // —— 联盟快照（阵营实体：成员/凝聚力/共同战争——KingdomsPanel 联盟区展示）——
@@ -19964,6 +20229,9 @@ export class GameEngine {
         losses: a.losses ?? 0,
         mech: tm.mech > 0,
         ai: tm.ai > 0,
+        tac: a.tacAction ?? 0,
+        tacEp: a.tacEp ?? 0,
+        command: !!a.command,
       };
     });
     // —— 进行中战争详情（快照：理由/目的/承受力/战况）——

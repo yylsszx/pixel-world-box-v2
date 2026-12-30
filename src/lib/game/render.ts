@@ -1,7 +1,7 @@
 // ============ WorldBox Replica — Rendering pipeline ============
 import type { Army, Building, DecorBuilding, Effect, Unit } from './types';
 import { T, R, RACES } from './types';
-import { drawArtUnit, drawArtShadow, isArtUnit } from './art/draw';
+import { drawArtUnit, drawArtShadow, isArtUnit, drawArtPersonMiniFast, drawGridUnitMiniFast, collectArtShadowRects } from './art/draw';
 import { drawArtBuilding } from './art/structures';
 import { drawApolloDecor } from './art/apollo-draw';
 import { drawArtTree, drawFarTreesArt, treeAt, type ForestCtx } from './art/vegetation';
@@ -1071,6 +1071,10 @@ function stampNearTrees(engine: GameEngine, x: number, y: number, r: number) {
 type DepthItem = { y: number; u?: Unit; b?: Building; ti?: number; d?: DecorBuilding };
 const depthPool: DepthItem[] = [];
 const depthList: DepthItem[] = [];
+/** 人形系种族精灵名（与 art/draw.ts PERSON_RACE_LOOKUP 同集合——快路分派用） */
+const PERSON_RACE_LOOKUP_SET = new Set(['mage', 'skeleton', 'whitewalker', 'vampire']);
+/** v1.17.1：全帧阴影矩形批（层 B 坐标，[x,y,w,h]×N） */
+const shadowRectScratch: number[] = [];
 function depthItem(y: number, u?: Unit, b?: Building, ti?: number, d?: DecorBuilding): DepthItem {
   const it = depthPool[depthList.length] ?? (depthPool[depthList.length] = { y: 0 });
   it.y = y; it.u = u; it.b = b; it.ti = ti; it.d = d;
@@ -1115,21 +1119,25 @@ function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: Gam
     arr.push(i, tr.ox >> 1, tr.oy >> 1, tr.size); // ±3 art px → ±1 用户px（4px/格系）
   }
   if (bySp.size === 0) return;
-  // —— 主干批量（MINI 档；BARK_MID 统一色；灌木贴地无干） ——
+  // —— 主干批量（MINI 档；BARK_MID 统一色；灌木贴地无干）—— v1.17.1：按物种合成单一路径再一次填充
+  //     （rect() 只累加子路径；旧版逐树 fillRect 4000×2 次 ≈ 8000 次独立绘制调用） ——
   if (!dotTier) {
     wc.fillStyle = '#6e4d30';
+    wc.beginPath();
     for (const [name, arr] of bySp) {
       if (name === 'shrub') continue;
       for (let k = 0; k < arr.length; k += 4) {
         const i = arr[k];
-        wc.fillRect((i % W) * 4 + 1 + arr[k + 1], (((i / W) | 0) * 4) + 1 + arr[k + 2], 1, 2);
+        wc.rect((i % W) * 4 + 1 + arr[k + 1], (((i / W) | 0) * 4) + 1 + arr[k + 2], 1, 2);
       }
     }
+    wc.fill();
   }
   // —— 冠块按物种色批量（尺寸梯度 → 冠层参差；DOT 档只画成树 2×2 点） ——
   for (const [name, arr] of bySp) {
     if (dotTier && name === 'shrub') continue; // 色点档灌木不可见，省置桶
     wc.fillStyle = FAR_TREE_COL[name] ?? '#4f6838';
+    wc.beginPath();
     for (let k = 0; k < arr.length; k += 4) {
       const i = arr[k];
       const bx = (i % W) * 4 + arr[k + 1];
@@ -1137,19 +1145,20 @@ function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: Gam
       if (dotTier) {
         // v0.98：尺寸梯度撒点（2×2/2×1/1×1）—— 旧统一 2×2 在 2px/格下相邻
         // 冠点相连成实心色带，超远视角森林仍糊；小树退为 1×1 让林床透出
-        if (arr[k + 3] >= 1) wc.fillRect(bx + 1, by + 1, 2, 2);
-        else if (arr[k + 3] >= 0.9) wc.fillRect(bx + 1, by + 1, 2, 1);
-        else wc.fillRect(bx + 1, by + 1, 1, 1);
+        if (arr[k + 3] >= 1) wc.rect(bx + 1, by + 1, 2, 2);
+        else if (arr[k + 3] >= 0.9) wc.rect(bx + 1, by + 1, 2, 1);
+        else wc.rect(bx + 1, by + 1, 1, 1);
       } else if (name === 'shrub') {
-        wc.fillRect(bx + 1, by + 1, 2, 2);
+        wc.rect(bx + 1, by + 1, 2, 2);
       } else if (arr[k + 3] >= 1) {
-        wc.fillRect(bx, by - 2, 3, 3); // 满尺寸：3×3 冠，上溢半格
+        wc.rect(bx, by - 2, 3, 3); // 满尺寸：3×3 冠，上溢半格
       } else if (arr[k + 3] >= 0.9) {
-        wc.fillRect(bx, by - 1, 3, 2); // 中树：3×2 冠
+        wc.rect(bx, by - 1, 3, 2); // 中树：3×2 冠
       } else {
-        wc.fillRect(bx + 1, by, 2, 2); // 幼树：2×2 冠
+        wc.rect(bx + 1, by, 2, 2); // 幼树：2×2 冠
       }
     }
+    wc.fill();
   }
 }
 
@@ -1803,7 +1812,26 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   const tier = tierAdapted;
   const dotFast = tier === LOD_TIER.DOT && visU.length > 600;
   if (!dotFast) {
-    for (let k = 0; k < visU.length; k++) drawUnitGroundShadow(engine, visU[k], wc, raceDefOf(visU[k].race));
+    // v1.17.1 性能：阴影批处理——艺术单位（全部人形/动物）的脚下阴影矩形收集到扁平数组，
+    // 全帧一次 fillStyle + 一次路径填充（旧版逐单位 save/scale/restore + 逐单位 rgba 字符串：
+    // 600 可见单位 ≈ 1800 次状态变更 + 600 次字符串拼接，是渲染帧最贵的一组画布调用）
+    const sun0 = engine.fxPrefs.dayNight ? sunCached(engine) : null;
+    shadowRectScratch.length = 0;
+    for (let k = 0; k < visU.length; k++) {
+      const u = visU[k];
+      const def = raceDefOf(u.race);
+      if (isArtUnit(def, u)) { collectArtShadowRects(u, def, sun0, shadowRectScratch); continue; }
+      drawUnitGroundShadow(engine, u, wc, def);
+    }
+    const sr = shadowRectScratch;
+    if (sr.length > 0) {
+      wc.fillStyle = sun0 && sun0.len > 0
+        ? `rgba(12,9,6,${(0.15 + 0.09 * (1 - Math.min(1, sun0.len / 2))).toFixed(3)})`
+        : 'rgba(12,9,6,0.22)';
+      wc.beginPath();
+      for (let k = 0; k < sr.length; k += 4) wc.rect(sr[k], sr[k + 1], sr[k + 2], sr[k + 3]);
+      wc.fill();
+    }
   }
 
   // —— 2) 视口内森林 tile 扫描：近旁（主体 1.6~2.2 tile 内）全精灵入排序，远树简绘垫底 ——
@@ -1871,17 +1899,17 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   if (!dotFast) for (let k = 0; k < visU.length; k++) depthItem(visU[k].ry ?? visU[k].y, visU[k], undefined, undefined);
   for (let k = 0; k < nearTreeScratch.length; k++) depthItem(((nearTreeScratch[k] / W) | 0) + 0.85, undefined, undefined, nearTreeScratch[k]);
   depthList.sort((a, b) => a.y - b.y); // Array#sort 稳定 → 同 y 保插入序（建筑→单位→树），逐帧确定性
+  // v1.17.1 性能：层 B 基变换只设一次——排序 pass 内各绘制器以 save/restore 自管变换，
+  // 旧版逐项重设 setTransform（Chrome 实测 ≈2µs/次，900 项/帧 ≈ 1.9ms）；异常路径在 catch 内复位
+  wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（×2 精灵坐标系）
   for (let k = 0; k < depthList.length; k++) {
     const it = depthList[k];
     try {
       if (it.u !== undefined) {
-        wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（×2 精灵坐标系）
         drawUnitSprite(engine, it.u, wc);
       } else if (it.d !== undefined) {
-        wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（apollo 装饰内部包 0.25 → 8px/格）
         drawApolloDecor(wc, engine, it.d);
       } else if (it.b !== undefined) {
-        wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 建筑在内部包 0.25 → 8px/格）
         const b = it.b;
         const civ = engine.civs[b.civ];
         if (!civ || !civ.alive) continue;
@@ -1897,13 +1925,13 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
           tent: b.kind === BUILD_KINDS.HOUSE && engine.stageOf(civ) < 2, // v1.13 营地帐篷（低阶段聚落形态）
         });
       } else if (it.ti !== undefined) {
-        wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 树在内部包 0.25 → 8px/格）
         const ti = it.ti;
         const tx = ti % W, ty = (ti / W) | 0;
         drawArtTree(wc, tx, ty, forestCtx, engine.nature.season); // THB 全精灵树（林相 + 抖动）
       }
     } catch (err) {
-      // 深度 pass 隔离：单个建筑/树绘制异常只损失该项，不击穿整帧（与单位隔离同口径）
+      // 深度 pass 隔离：单个建筑/树绘制异常只损失该项，不击穿整帧（与单位隔离同口径）；变换复位防漂移
+      wc.setTransform(4, 0, 0, 4, 0, 0);
       if (drawErrSeen.size < 64) console.error('[WB-DEPTH]', err);
     }
   }
@@ -2378,8 +2406,10 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   }
 }
 
-const W2 = 1024;
-const H2 = 640;
+/** 世界合成画布的用户空间尺寸（×2 基变换下 4px/格）。v1.17.1：随世界尺寸（旧 1024×640 字面量 = 256×160 世界 →
+ *  扩容后 blit 源矩形被钳在 2048×1280 设备像素，右/下半图永不写屏——玩家所见「外框把地图截断」） */
+const W2 = W * 4;
+const H2 = H * 4;
 
 /** 军团军旗：旗杆 + 飘动三角旗（国色）+ 状态光环 + 士气条（zoom≥3 时附指挥圈） */
 function drawArmyBanner(engine: GameEngine, a: Army, wc: CanvasRenderingContext2D, zoom: number) {
@@ -2766,6 +2796,16 @@ function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2
   //   人形/动物/怪物/载具全部走 art 空间（含幼年/巨躯/侏儒/受击形变，内嵌处理）
   const def = raceDefOf(u.race);
   if (drawErrQuarantine.has(u.id)) { drawEmergencyBlock(engine, u, wc, def); return; }
+  // v1.17.1 性能：MINI 档常态人形走零变换快路（单次按目标尺寸 blit；常态判定不含睡/骑/船/商队/国王/受击挤压/巨躯侏儒）
+  if (_lodTier === LOD_TIER.MINI && !u.boat && (u.caravan ?? 0) <= 0 && !u.grab) {
+    try {
+      if (def.sprite === 'person' && !u.sleep && u.mount == null && !u.king && u.hurt <= 14 && u.trait !== 'giant' && u.trait !== 'tiny') {
+        if (drawArtPersonMiniFast(engine, u, def, wc, engine.frameCount)) return;
+      } else if (def.sprite !== 'person' && def.sprite !== 'plane' && def.sprite !== 'warship' && def.sprite !== 'carrier' && def.sprite !== 'bomber' && !PERSON_RACE_LOOKUP_SET.has(def.sprite)) {
+        if (drawGridUnitMiniFast(engine, u, def, wc, engine.frameCount)) return;
+      }
+    } catch (err) { noteDrawError(engine, u, err); }
+  }
   if (_lodTier !== LOD_TIER.DOT && isArtUnit(def, u)) {
     try {
       drawArtUnit(engine, u, def, wc, _lodTier, armLvOf(engine, u.civ));

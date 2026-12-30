@@ -9,7 +9,7 @@ import type { Unit } from '../types'
 import { R, RACES, T } from '../types'
 import { W } from '../constants'
 import { paintPerson, resolveAgeStage, pseudoSex, pseudoAppearance, type PersonSpec, type PersonRaceKey, PERSON_CELL, FEET_ROW, personHeightOf } from './people'
-import { blitPerson } from './peoplecache'
+import { blitPerson, blitPersonScaled } from './peoplecache'
 import { bakeGrid, gridWidth, gridHeight, paintGrid, type Grid, type GridPalette } from './grid'
 import { bakeGridScaled } from './scale'
 import {
@@ -337,6 +337,39 @@ export function drawArtPerson(engine: GameEngine, u: Unit, def: (typeof RACES)[n
   if (u.king) paintKingCrownArt(wc, a)
 
   wc.restore()
+}
+
+/** v1.17.1 性能：MINI 档人形零变换快路 —— 直接在层 B 坐标系（4px/格）按目标尺寸 blit，
+ *  不做 save/scale/translate/restore（与 drawArtPerson 的 MINI 分支像素等价：同一图集单元、
+ *  同一锚点缩放 k=PERSON_BASE_SCALE、同一帧/朝向/配色）。只覆盖常态（醒着/步行/无坐骑/无受击挤压/
+ *  非巨躯侏儒/非国王——王冠走完整路径）；缓存未命中返回 false 交回完整路径。 */
+export function drawArtPersonMiniFast(engine: GameEngine, u: Unit, def: (typeof RACES)[number], wc: CanvasRenderingContext2D, fc: number): boolean {
+  const rx = u.rx ?? u.x
+  const ry = u.ry ?? u.y
+  const artX = rx * 8
+  const artFeet = ry * 8 + 7
+  const civ = u.civ >= 0 ? engine.civs[u.civ] : null
+  const cloth = civ && civ.alive ? (civ.color as [number, number, number]) : null
+  const moving = movingOf(u)
+  const spec: PersonSpec = {
+    race: PERSON_RACE[u.race] ?? 'human',
+    sex: pseudoSex(u.id),
+    stage: resolveAgeStage(u.age, u.maxAge),
+    appearance: pseudoAppearance(u.id),
+    era: clothingEraOf(engine, u.civ),
+    facing: u.flip ? 1 : 0,
+    frame: moving ? ((fc >> 3) & 3) as 0 | 1 | 2 | 3 : 0,
+    cloth,
+    hurt: u.hurt > 0,
+    infected: !!u.infected,
+    tatter: u.id % 3,
+  }
+  const k = PERSON_BASE_SCALE
+  // 与 drawArtPerson 同一几何：单元左上 (artX-16, artFeet-FEET_ROW) 以 (artX, artFeet) 为锚缩放 k → 再折到层 B（÷4）
+  const dx = artX - 16
+  const dy = artFeet - FEET_ROW
+  const size = (PERSON_CELL * k) / 4
+  return blitPersonScaled(wc, spec, (artX + (dx - artX) * k) / 4, (artFeet + (dy - artFeet) * k) / 4, size)
 }
 
 // —— 大小重平衡常数（v0.96）——
@@ -752,6 +785,68 @@ export function drawArtShadow(engine: GameEngine, u: Unit, def: (typeof RACES)[n
     wc.fillRect(artX - (w >> 1), artFeet + 1, w, 1)
   }
   wc.restore()
+}
+
+/** v1.17.1 性能：MINI 档网格单位（动物/怪物）零变换快路 —— 与 drawGridUnit 同一精灵/同一帧/同一尺寸烘焙/
+ *  同一 bob，仅把绘制折到层 B 坐标（÷4）按目标尺寸 blit（免 save/scale/restore）。
+ *  涌现物种（vis 直绘）与无精灵种族返回 false 交回完整路径。 */
+export function drawGridUnitMiniFast(engine: GameEngine, u: Unit, def: (typeof RACES)[number], wc: CanvasRenderingContext2D, fc: number): boolean {
+  const sd = SPRITES[def.sprite]
+  if (!sd) return false
+  const sp = def.sprite
+  if (sp === 'fish' || sp === 'turtle' || sp === 'shark' || sp === 'kraken') {
+    const t = engine.terrain[(u.y | 0) * W + (u.x | 0)]
+    if (t !== T.WATER && t !== T.DEEP) return true
+  } else if (sp === 'crab') {
+    const t = engine.terrain[(u.y | 0) * W + (u.x | 0)]
+    if (t !== T.WATER && t !== T.DEEP && t !== T.SAND) return true
+  }
+  if (def.vis) return false
+  const rx = u.rx ?? u.x
+  const ry = u.ry ?? u.y
+  const artX = rx * 8
+  const artFeet = ry * 8 + 7
+  const g = sd.frames[frameOf(u, sd, fc)] ?? sd.frames[0]
+  let k = 1
+  if (u.trait === 'giant') k = 1.45
+  else if (u.trait === 'tiny') k = 0.72
+  if (!def.flying && !def.aquatic && def.maxAge > 0 && u.age < def.maxAge * 0.14) {
+    k *= 0.78 + (u.age / (def.maxAge * 0.14)) * 0.22
+  }
+  const size = Math.max(0.45, Math.round((sd.size ?? 1) * k * 20) / 20)
+  const mirror = (!!u.flip) === sd.facesRight
+  const cv = bakedSprite(def.sprite + '#' + sd.frames.indexOf(g), g, sd.pal, sd.auto, mirror, u.hurt > 0, size)
+  if (!cv) return false
+  const w = cv.width, h = cv.height
+  const isFly = def.flying
+  const bob = isFly ? Math.sin(fc / 9 + u.id) * 1.2 : (movingOf(u) && sd.frames.length > 1 ? ((fc >> sd.hop) & 1) : 0)
+  const dx = artX - (w >> 1)
+  const dy = artFeet - h + 1 - bob
+  wc.drawImage(cv, dx / 4, dy / 4, w / 4, h / 4)
+  return true
+}
+
+/** v1.17.1 性能：阴影矩形收集（与 drawArtShadow 同一几何，输出层 B 坐标 ÷4）——
+ *  渲染层把全帧阴影合成一次路径填充（免逐单位 save/scale/restore + 逐单位 fillStyle 字符串）。
+ *  返回 true = 已处理（含水生/飞行/船/商队的「无阴影」语义）；调用方据此跳过旧路径 */
+export function collectArtShadowRects(u: Unit, def: (typeof RACES)[number], sun: { sx: number; sy: number; len: number } | null, out: number[]): boolean {
+  if (def.aquatic || def.flying || u.boat || (u.caravan ?? 0) > 0) return true
+  const rx = u.rx ?? u.x
+  const ry = u.ry ?? u.y
+  const artX = rx * 8
+  const artFeet = ry * 8 + 8
+  const w = def.sprite === 'dragon' ? 18 : SPRITES[def.sprite] ? 9 : u.trait === 'giant' ? 10 : 8
+  if (sun && sun.len > 0) {
+    const sox = Math.round(sun.sx * sun.len * 3)
+    const soy = Math.round(sun.sy * sun.len * 2)
+    out.push((artX - (w >> 1) + 1 + sox) / 4, (artFeet + soy) / 4, (w - 2) / 4, 0.25)
+    out.push((artX - (w >> 1) + sox) / 4, (artFeet + 1 + soy) / 4, w / 4, 0.25)
+    if (sun.len > 1.7) out.push((artX - (w >> 1) - 1 + sox * 2) / 4, (artFeet + 1 + soy * 2) / 4, (w - 2) / 4, 0.25)
+  } else {
+    out.push((artX - (w >> 1) + 1) / 4, artFeet / 4, (w - 2) / 4, 0.25)
+    out.push((artX - (w >> 1)) / 4, (artFeet + 1) / 4, w / 4, 0.25)
+  }
+  return true
 }
 
 /** QA：烘焙统计 */

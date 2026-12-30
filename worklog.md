@@ -1,5 +1,33 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-30 #120（外框截断 · 流畅度 · 指挥神经网络轮·v1.17.1）：地图 blit 截断根治 + 渲染状态变更 -96% + 文明统帅网络 × 军团战术网络在线强化学习
+
+**用户指令**：「目前地图的外框会把地图截断，另外，整个操作系统非常卡顿不流畅，文明和军队都没有各自的经过强化学习的中央神经网络。（要稳，要精细，不求快），push到github并和同步部署cloudflare」
+
+**① 外框截断（真因）**：render.ts `W2/H2 = 1024/640` 是旧 256×160 世界的合成画布用户空间字面量——扩容后静态层/世界层 blit 的源矩形被 `Math.min(W2*2, …)` 钳在 2048×1280 设备像素，右下半图永不写屏；`wc.clearRect(0,0,W2,H2)` 同样只清左上四分之一。改 `W2 = W*4 / H2 = H*4`（随 worldSize）。
+
+**② 卡顿取证（无头 Chromium 软件光栅，默认新世界 997 单位，暂停模拟只看渲染）**：帧 p50 28ms / fps 30，主线程忙 72%。Chrome CPU profile 归因：`restore` 827ms/8s（10%）、`drawImage` 736ms、`setTransform` 456ms、`save/scale` 各 ~70ms——逐单位画布状态变更是最贵的一组调用（restore≈2.6µs、setTransform≈2µs、save/scale 各≈0.3µs）。逐帧计数：fillRect 7434 / save 1268 / restore 1268 / scale 1266 / setTransform 908。
+- 根治 a) **MINI 档零变换快路**：人形/动物直接在层 B 坐标按目标尺寸 blit（`blitPersonScaled` / `drawGridUnitMiniFast`），免 drawArtUnit 的 save/scale(0.25)/restore 包装与 drawArtPerson 的 k 缩放三连；常态判定外（睡/骑/船/商队/国王/受击挤压/巨躯侏儒/涌现物种）仍走完整路径
+- 根治 b) **阴影批处理**：艺术单位脚下阴影矩形收集成扁平数组，全帧一次 fillStyle + 一次 beginPath/rect×N/fill（旧版逐单位 save/scale/restore + 逐单位 rgba 字符串拼接）
+- 根治 c) **排序 pass 基变换只设一次**（各绘制器 save/restore 自管；异常路径 catch 内复位）
+- 根治 d) **远树按物种合成单一路径再一次填充**（rect() 只累加子路径；旧版 4000 棵 × 2 次独立 fillRect）
+- 实测（同场景）：setTransform 908→11、save/restore 1268→400、fillRect 7434→2302；帧 p50 28→18ms、fps 30→45、空闲 28%→56%；drawMs 22.6→18.7。GPU 真机收益结构相同（状态变更/批次数是跨后端的成本）
+- 残余：`(program)`≈17% 为 Skia 光栅 + 软件合成器（VizCompositor 35% 忙）——真机 GPU 合成此部分近零；四块 4096×2560 画布（地形/道具/世界/静态合成 ≈ 168MB）是下一步内存/带宽优化对象
+
+**③ 指挥神经网络（用户：文明与军队都要有各自经过强化学习的中央神经网络）**
+- 既有：文明皮层 Hyperion（46→128³→23，PPO 基础模型 + 在线 AC）只调制人格/谕令；TACW 是种族级 8 槽线性权重；NeuroCore-2 是单位级决策头——没有一颗网络在指挥「打哪/何时合击」，军团层完全没有网络
+- 新模块 commandNet.ts：小型 actor-critic（Float32Array 单段布局；h=tanh(W1x+b1)，softmax/sigmoid 混合动作头，价值头；REINFORCE with baseline + 熵正则 + 价值回归，f64 手写梯度；引擎 rng 采样保证确定性）—— command-net-test 7 断言（策略梯度抬高被奖励动作 / 价值回归 / 采样贴合 π / 往返保真 / 长度校验）
+- **统帅网络（每国一颗，510 参数）**：输入 14 维战局国情 → [斩首/决战/蚕食 softmax] + [集结阈值高/低 σ] + [攻势锐度 σ]；warFrontTick 定策前先结算上次奖励（战争分差/领土/我军伤亡/士气，截断 ±2）再采样；planFront 按采样目标择地（不可行回退条令加权）；合击门槛 = 阈值（锐度高再放宽 0.1）；civ.stratW/stratEp/stratAvgR 随档
+- **军团战术网络（每支军团一颗，293 参数）**：输入 12 维战场态势 → [压进/接敌/整队/迂回/脱离]；armyMarch 每 30 tick 决策（错峰与 5 tick 节拍同余：`+id*5 mod 30`——首版 `+id*7` 对非 5 倍数 id 永不触发的 bug 已修）；决策间持续执行；整队/脱离不触发围城态切换；每 30 tick 结算奖励（击杀 +0.08/伤亡 −0.06/士气/推进，溃退 −0.6）；disbandArmy 终局训练后把权重 EMA 并入 civ.milW（军制网络，训练 ≥3 回合才吸收），新建军团以军制网络起步 —— 各自学习、代代传承
+- 可见面板：CivPanel「统帅 学习 N 次 ±均回报 · 军制 N 代」芯片；KingdomsPanel 军团条「压进/接敌/整队/迂回/脱离 · N习」
+- warfront-test 新 4 断言（统帅已学习 / 军团学习记录 / 动作域 / 军制传承 ≥1 代），全套 16/16 绿
+
+**QA**：tsc 0 / eslint 0 / command-net 7 / warfront 16 / save-roundtrip（stratW·milW·tacW 随档往返）/ parity 300 tick 位等
+
+**改动文件**：render.ts（W2/H2、MINI 快路分派、阴影批、排序 pass 变换、远树路径化）、art/draw.ts（drawArtPersonMiniFast / drawGridUnitMiniFast / collectArtShadowRects）、art/peoplecache.ts（blitPersonScaled）、commandNet.ts（新）、engine.ts（统帅/战术网络 + warFront 接线 + 快照）、types.ts（Civ/Army/WarFront/快照字段）、KingdomsPanel/CivPanel、version.ts
+
+**遗留（下轮池）**：①四块 4096×2560 画布内存（合成层可退役换双 blit）；②统帅网络目前在线学习起步随机，可仿 Hyperion 用 rust-trainer 离线 PPO 预训「治国统帅基础模型」；③战术网络奖励项可加「友军协同」（与中军距离）；④parity 800 tick 门在 512×320 的 ~774 tick 第二处分歧（#119）
+
 ## 2026-12-30 #119（世界扩容 ×4 · 万单位 · 战区指挥轮·v1.17.0）：512×320 大地图 + 10000 单位同屏性能改造 + 军团统一作战，升位 v1.17.0
 
 **用户指令**：「目前军队非常散漫，没有统一的作战行动和指挥。另外，世界地图的比例过小。还有，游戏的性能极差，要达到10000单位同时存在而不卡顿（要稳，要精细，不求快），push到github并和同步部署cloudflare」
