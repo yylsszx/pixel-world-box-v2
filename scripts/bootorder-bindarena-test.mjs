@@ -47,6 +47,7 @@ globalThis.window = undefined;
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
 const USTORE = await jiti.import(path.join(ROOT, 'src/lib/wasm/unit-store.ts'));
@@ -70,7 +71,7 @@ for (let i = 0; i < eng.terrain.length; i++) {
 }
 for (let k = 0; k < 48; k++) {
   const i = land[(k * 37) % land.length];
-  const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5;
+  const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5;
   eng.spawnUnit(k % 3 === 0 ? R.HUMAN : k % 3 === 1 ? R.SHEEP : R.WOLF, x, y, { silent: true });
 }
 const probe = eng.units[0];

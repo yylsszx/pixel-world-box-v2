@@ -12,6 +12,7 @@
 import type { GameEngine } from '@/lib/game/engine';
 import type { Effect } from '@/lib/game/types';
 import { RACES } from '@/lib/game/types';
+import { W, H } from '@/lib/game/constants';
 import type { Unit } from '@/lib/game/types';
 import { bindTacArena } from '@/lib/game/tac-core';
 
@@ -228,7 +229,7 @@ class WbSpatial {
     const units = engine.units;
     const n = units.length;
     if (n > this.nu) {
-      this.failed = true; // 单位数超 4096 上限（引擎生态上限内不会发生）
+      this.failed = true; // 单位数超内核行位上限（v1.16.2：16384——引擎生态上限内不会发生）
       return;
     }
     // —— 种族标志缓存（RACES 仅在种化时增长；世界重置时重建） ——
@@ -519,8 +520,8 @@ const OFF_COLMASK = 165;
 const MAX_ATM_CELLS = 4096;
 const MAX_PHY_LIST = 8192;
 
-const TILES = 40960;
-const MAX_FAM = 4096, MAX_BLD = 1024, MAX_ITEMS2 = 256, MAX_TRAITS2 = 32, MAX_ITEMDEFS = 128; // v1.6.1：家族表 256→4096（与 rust MAX_FAM 成对；段尺寸随扩——boom 世界 9.4k tick 实测 512 不够）
+const TILES = W * H; // v1.16.2：随世界尺寸（512×320 = 163840，与 rust-core TILES 成对）
+const MAX_FAM = 4096, MAX_BLD = 4096, MAX_ITEMS2 = 256, MAX_TRAITS2 = 32, MAX_ITEMDEFS = 128; // v1.6.1：家族表 256→4096（与 rust MAX_FAM 成对；段尺寸随扩——boom 世界 9.4k tick 实测 512 不够）
 /** 涌现特质注册预算：wasm 特质镜像表 MAX_TRAITS2(32) 槽 − 基础特质(types.ts 12 键)。
  *  历史上限 24 会让 TRAITS 总键数达 36 > 32 → packTables 溢出 → 批内核永久回退 JS 路径
  *  （实测 units 段 1.4ms → 6.2ms，吞吐 ×0.23 —— 长跑世界静默半速的根因）。
@@ -729,7 +730,7 @@ class WbBatch {
         const result = (await WebAssembly.instantiate(buf, {})) as WebAssembly.Instance | { instance: WebAssembly.Instance };
         const inst: WebAssembly.Instance = result instanceof WebAssembly.Instance ? result : result.instance;
         const ex = inst.exports as unknown as WbExports2;
-        if (ex.wb_version() !== 16) throw new Error('wbcore v16 mismatch'); // v1.14.0：NeuroCore-2 双隐层（NEUW 段 2048→6144：ACC@0 STANCE@1408 FBC@2816 FRL@4096）；v1.13.0：emerge.rs 三通道（senescence/range/band_scan）+ TACW 战术演化核 + USCAR/UEXIL 真相列；v1.10.0：网格改读 BKLX/BKLY tick 顶快照 + 内核出生 NaN（跨路径根因十三）；v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
+        if (ex.wb_version() !== 17) throw new Error('wbcore v17 mismatch'); // v1.16.2：世界扩容 + 万单位容量（W/H·TILES·MAX_UNITS·MAX_BLD 成对） // v1.14.0：NeuroCore-2 双隐层（NEUW 段 2048→6144：ACC@0 STANCE@1408 FBC@2816 FRL@4096）；v1.13.0：emerge.rs 三通道（senescence/range/band_scan）+ TACW 战术演化核 + USCAR/UEXIL 真相列；v1.10.0：网格改读 BKLX/BKLY tick 顶快照 + 内核出生 NaN（跨路径根因十三）；v1.9.0：BEACHTX/BEACHTY/BEACHTGT @187-189 + BKLX/BKLY @190-191 + UIDMAP @192（wb_beach_tick + 桶懒重建）；is_enemy_slot 位置依赖对绕行 LUT
         // v1.8.0 P2.1：ACT 事件流自描述校验（内核表 vs TS act-protocol.ts —— 陈旧 wasm 零存活窗口）
         const actErr = verifyActProtocol(ex.wb_act_proto(), ex.wb_act_schema_len(), (i) => ex.wb_act_schema(i));
         if (actErr) throw new Error(`wbcore ACT 协议不匹配：${actErr}`);
@@ -824,7 +825,7 @@ class WbBatch {
     this.actDv = new DataView(m, A(OFF_ACT), 262144);
     this.actBase = A(OFF_ACT);
     this.vBailP = new Float64Array(m, A(OFF_BAILP), 8);
-    this.vDlist = new Uint32Array(m, A(OFF_DLIST), 4096);
+    this.vDlist = new Uint32Array(m, A(OFF_DLIST), NU); // v1.16.2：随 MAX_UNITS（脏位清单 u32 × NU）
     this.vRng = new Uint32Array(m, A(OFF_RNGS), 1);
     this.vUx = new Float64Array(m, A(OFF_UX), NU);
     this.vUy = new Float64Array(m, A(OFF_UY), NU);
@@ -1342,7 +1343,7 @@ class WbBatch {
     this.cF64(173, 1)[0] = engine.nature.season; // v1.5 parity：季节（OFF_SEASON——冷血冬滞判据）
     this.cF64(OFF_DAYPH, 1)[0] = engine.dayPhase();
     this.cF64(OFF_REPRM, 1)[0] = engine.nature.reproMul();
-    const prey = this.cU16(OFF_PREY, 640);
+    const prey = this.cU16(OFF_PREY, (W / 8) * (H / 8)); // v1.16.2：猎物密度场随世界尺寸（32×20 → 64×40）
     prey.set(engine.preyGrid);
     // speciesBase（v1.7.0 SoA：写透制 —— speciate/存档恢复直写 arena，初灌在 packTables；此处零工作）
     // 计数器
@@ -1468,7 +1469,7 @@ class WbBatch {
    *  返回处理行数；-1 = 内核不可用（JS 回退参考实现）。 */
   senescenceTick(engine: GameEngine, n: number): number {
     if (!this.mirrorFresh(engine)) return -1;
-    const td = this.cF64(OFF_TDMG, 4096);
+    const td = this.cF64(OFF_TDMG, this.nu); // v1.16.2：随 MAX_UNITS（旧 4096 字面量截断万单位世界）
     for (let s = 0; s < n; s++) {
       const u = engine.units[s];
       td[s] = u.tDmg ?? 1;
@@ -1491,8 +1492,8 @@ class WbBatch {
       em[c * 5 + 3] = q.war ? 1 : 0;
       em[c * 5 + 4] = q.alive ? 1 : 0;
     }
-    const gb = this.cU8(OFF_GOH, 4096);
-    for (let s = 0; s < n && s < 4096; s++) gb[s] = engine.units[s].goHome != null ? 1 : 0;
+    const gb = this.cU8(OFF_GOH, this.nu);
+    for (let s = 0; s < n && s < this.nu; s++) gb[s] = engine.units[s].goHome != null ? 1 : 0;
     this.vRng[0] = engine.rngA >>> 0;
     const r = this.ex!.wb_range_tick(n);
     engine.rngA = this.getRng();
@@ -1523,7 +1524,7 @@ class WbBatch {
   /** v1.13.0：BANDID 列视图（bandScan 后 TS 重建成员清单：slot → 群号 0..11，-1 = 无） */
   bandIdView(): Int32Array | null {
     if (!this.ready || this.failed || !this.ex) return null;
-    return this.cI32(OFF_BANDID, 4096);
+    return this.cI32(OFF_BANDID, this.nu);
   }
 
   /** v1.13.0：战术演化核视图（TACW f64×8×512 + TACCTL u32×1）——tac-core 双模式绑定入口。
@@ -1819,14 +1820,14 @@ class WbBatch {
           const i = dv.getInt32(p + 1, true);
           const t = a[p + 5];
           cur += ACT_SIZE.get(ACT_TERRAIN)!;
-          if (i >= 0 && i < 40960) engine.setTerrain(i, t);
+          if (i >= 0 && i < TILES) engine.setTerrain(i, t);
           break;
         }
         case ACT_IGNITE: { // 8B: i@1 val@5 + 边界护栏
           const i = dv.getInt32(p + 1, true);
           const v = a[p + 5];
           cur += ACT_SIZE.get(ACT_IGNITE)!;
-          if (i >= 0 && i < 40960) {
+          if (i >= 0 && i < TILES) {
             engine.fire[i] = v;
             engine.fireSet.add(i);
           }
@@ -1835,7 +1836,7 @@ class WbBatch {
         case ACT_FIRE_CLEAR: { // 8B: i@1 —— v1.8.0 事件流正式化：双写方已统一 8B（白行者霜寒 5B 写方对齐），
           // 旧前瞻 opcode 消歧 hack 退役（其 validOp 1..23 未含 ACT_WAKE=24，霜寒灭火后接惊醒存在流错位隐患）
           const i = dv.getInt32(p + 1, true);
-          const T = 40960; // W*H 世界格数（与 TILES 一致）
+          const T = TILES; // W*H 世界格数（与 rust-core TILES 一致）
           cur += ACT_SIZE.get(ACT_FIRE_CLEAR)!;
           if (i >= 0 && i < T) {
             engine.fire[i] = 0;
@@ -1854,13 +1855,13 @@ class WbBatch {
           // 每次建筑受损登记都把垃圾 tile 塞进 damagedSet → Rust damaged_near 读 BLDK[垃圾] → OOB）
           const i = dv.getInt32(p + 1, true);
           cur += ACT_SIZE.get(ACT_DMG_ADD)!;
-          if (i >= 0 && i < 40960) engine.damagedSet.add(i);
+          if (i >= 0 && i < TILES) engine.damagedSet.add(i);
           break;
         }
         case ACT_DMG_DEL: { // 8B: i@1（与写方对齐 + 边界护栏）
           const i = dv.getInt32(p + 1, true);
           cur += ACT_SIZE.get(ACT_DMG_DEL)!;
-          if (i >= 0 && i < 40960) engine.damagedSet.delete(i);
+          if (i >= 0 && i < TILES) engine.damagedSet.delete(i);
           break;
         }
         case ACT_CIV: { // 16B: field@1 civ@4 d@8

@@ -18,6 +18,7 @@ globalThis.localStorage = { getItem: () => null, setItem: noop, removeItem: noop
 globalThis.requestAnimationFrame = noop;
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { T, BUILD_KINDS, R } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const { TECHS } = await jiti.import(path.join(ROOT, 'src/lib/game/tech.ts'));
 
@@ -196,7 +197,7 @@ console.log('[6] 矿脉枯竭');
     civM.techs = ['mining', 'steam'];
     eng.techModCache.delete(civM.id);
     // 手工放一座矿井（注册 bIdx —— destroyBuilding 走 bIdx 索引）
-    const bx = mineI % 256; const by = Math.floor(mineI / 256);
+    const bx = mineI % W; const by = Math.floor(mineI / W);
     eng.buildings.push({ i: mineI, x: bx, y: by, y0: 0, kind: BUILD_KINDS.MINE, civ: civM.id, builtTick: eng.tickCount });
     eng.bIdx.set(mineI, eng.buildings.length - 1);
     eng.bHp.set(mineI, 100);

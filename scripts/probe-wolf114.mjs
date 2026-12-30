@@ -18,6 +18,7 @@ globalThis.window = undefined;
 globalThis.fetch = async () => ({ ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0), json: async () => ({}) });
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 
 const eng = new GameEngine(992211);
@@ -30,18 +31,18 @@ for (let i = 0; i < eng.terrain.length; i++) {
 const civIds = [];
 for (let c = 0; c < 4; c++) {
   const i = land[(rng0() * land.length) | 0];
-  civIds.push(eng.createCiv([R.HUMAN, R.ELF, R.DWARF, R.ORC][c], (i % 256) + 0.5, ((i / 256) | 0) + 0.5));
+  civIds.push(eng.createCiv([R.HUMAN, R.ELF, R.DWARF, R.ORC][c], (i % W) + 0.5, ((i / W) | 0) + 0.5));
 }
 const wilds = [R.SHEEP, R.WOLF, R.DEER, R.BEAR, R.RABBIT, R.CHICKEN, R.COW, R.PIG];
 for (let k = 0; k < 220; k++) {
   const i = land[(rng0() * land.length) | 0];
-  const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5;
+  const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5;
   if (k % 10 < 6) eng.spawnUnit([R.HUMAN, R.ELF, R.DWARF, R.ORC][k % 4], x, y, { civ: civIds[k % 4] });
   else eng.spawnUnit(wilds[(rng0() * wilds.length) | 0], x, y, { civ: -1 });
 }
 {
   const i = land[(rng0() * land.length) | 0];
-  const bx = (i % 256) + 2, by = ((i / 256) | 0) + 2;
+  const bx = (i % W) + 2, by = ((i / W) | 0) + 2;
   for (let k = 0; k < 30; k++) eng.spawnUnit(R.SHEEP, bx + (k % 5) * 0.9, by + ((k / 5) | 0) * 0.9, { civ: -1 });
 }
 
@@ -57,8 +58,8 @@ const spawn = new Map(eng.units.map((u) => [u.id, { x: u.x, y: u.y, race: u.race
 console.log('单位总数（tick0 起点）:', eng.units.length, ' 狼114 在场:', spawn.has(114));
 
 const wolf = eng.units.find((u) => u.id === (process.env.TARGET ? +process.env.TARGET : 114));
-if (process.env.TERR) { for (let y = +process.env.TERR.split(",")[1]; y <= +process.env.TERR.split(",")[3]; y++) { let row = ""; for (let x = +process.env.TERR.split(",")[0]; x <= +process.env.TERR.split(",")[2]; x++) row += eng.terrain[y * 256 + x] + " "; console.log("y=" + y, row); } }
-const W = 256, H = 160, BW = eng.bw, BH = eng.bh;
+if (process.env.TERR) { for (let y = +process.env.TERR.split(",")[1]; y <= +process.env.TERR.split(",")[3]; y++) { let row = ""; for (let x = +process.env.TERR.split(",")[0]; x <= +process.env.TERR.split(",")[2]; x++) row += eng.terrain[y * W + x] + " "; console.log("y=" + y, row); } }
+const BW = eng.bw, BH = eng.bh;
 const cx = Math.min(BW - 1, Math.max(0, (wolf.x / 4) | 0));
 const cy = Math.min(BH - 1, Math.max(0, (wolf.y / 4) | 0));
 console.log('狼114 出生位:', wolf.x, wolf.y, '桶:', cx, cy, 'parity:', wolf.parity);
@@ -97,7 +98,7 @@ if (process.env.FWN) {
   for (let y = cy0 - 3; y <= cy0 + 3; y++) {
     let row = '';
     for (let x = cx0 - 3; x <= cx0 + 3; x++) {
-      const t = eng.terrain[y * 256 + x];
+      const t = eng.terrain[y * W + x];
       row += (t === 0 || t === 1) ? '≈' : (t === 2 ? '.' : '#');
     }
     console.log('  y=' + y, row);

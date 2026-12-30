@@ -225,19 +225,16 @@ export class NatureSystem {
       // 节流（≥4s 才启新扫）+ 不重置在飞扫描：扫描读当前季节色，滞后几秒在高速下不可感知 ——
       // 否则换季快于扫描（实测 121tps 下扫描 1.6s vs 换季 1.78s）导致扫描永不完结，
       // 每帧都在烘 2048 格反而更贵（实测 flushDirty 11.5ms/帧连续占用）。
-      if (this.eng.speed >= 8) {
+      // v1.16.2：换季一律走分帧行扫（旧版仅 ≥8× 高速档分行；1× 档全图 163840 格一次性入 dirty →
+      // flushDirty 单帧烘焙整帧冻结 ~400ms）。行扫每帧投放 2048 格 + flushDirty 单帧上限 3072 格，
+      // 换季色调自上而下约 1s 扫满——流畅优先，滞后不可感知。高速档保留 4s 节流（换季快于扫描）。
+      // 【闪烁根除 v1.17】山地雪冠随季重烘：行扫同步投放 MOUNTAIN 格到 propsDirty（见 flushDirty 行扫段）。
+      {
         const now = performance.now();
-        if (this.eng.seasonBakeCursor < 0 && now - this.eng.seasonSweepLast >= 4000) {
+        const throttle = this.eng.speed >= 8 ? 4000 : 0;
+        if (this.eng.seasonBakeCursor < 0 && now - this.eng.seasonSweepLast >= throttle) {
           this.eng.seasonSweepLast = now;
           this.eng.seasonBakeCursor = 0;
-        }
-      } else {
-        for (let i = 0; i < W * H; i++) {
-          this.eng.dirty.add(i);
-          // 【闪烁根除 v1.17】山地雪冠随季重烘：flushProps 的 drawMountainProp 冷度含季节项（冬 +0.25 / 夏 -0.1），
-          // 旧版换季只重烘森林 → 冬雪冠滞留到盛夏、夏峰雪山直到入冬才补雪 —— 雪山观感与季节脱钩。
-          const ti = this.eng.terrain[i];
-          if (ti === T.FOREST || ti === T.MOUNTAIN) this.eng.propsDirty.add(i);
         }
       }
       if (first) return; // 开局/读档基线：不宣告（HUD 已示当前季节）

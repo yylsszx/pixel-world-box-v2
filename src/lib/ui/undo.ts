@@ -15,7 +15,9 @@
 import { getEngine } from '@/store/gameStore';
 
 const MAX_ENTRIES = 15;
-const TILES = 256 * 160; // 世界 256x160（与引擎 W/H 常量一致）
+import { W, H } from '@/lib/game/worldSize';
+
+const TILES = W * H; // 世界尺寸（与引擎 W/H 常量同源）
 
 interface TileSnapshot {
   i: number;

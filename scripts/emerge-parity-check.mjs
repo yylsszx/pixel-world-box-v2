@@ -45,6 +45,7 @@ if (MODE === '1') {
   await globalThis.__wbbatchBootBytes(bytes);
 }
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 
 const eng = new GameEngine(20261205);
@@ -52,8 +53,8 @@ const land = [];
 for (let i = 0; i < eng.terrain.length; i++) {
   const t = eng.terrain[i];
   if (t === T.GRASS || t === T.FOREST) {
-    const x = i % 256, y = (i / 256) | 0;
-    if (x > 8 && x < 248 && y > 8 && y < 152) land.push({ x, y });
+    const x = i % W, y = (i / W) | 0;
+    if (x > 8 && x < W - 8 && y > 8 && y < H - 8) land.push({ x, y });
   }
 }
 const spot = land[1000];

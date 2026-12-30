@@ -44,6 +44,7 @@ globalThis.fetch = async () => ({ ok: false, status: 404, arrayBuffer: async () 
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T, BUILD_KINDS, CIV_STAGE_KINGDOM } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 
 let failures = 0;
@@ -64,7 +65,7 @@ function findMeadow(eng, cx0 = 120, cy0 = 64) {
         let ok = true;
         for (let ny = -3; ny <= 3 && ok; ny++) {
           for (let nx = -3; nx <= 3 && ok; nx++) {
-            const i = (y + ny) * 256 + (x + nx);
+            const i = (y + ny) * W + (x + nx);
             if (eng.terrain[i] !== T.GRASS || eng.building[i] > 0 || eng.owner[i] !== -1) ok = false;
           }
         }
@@ -92,7 +93,7 @@ function seedSettlement(eng, spot, stage, n, houses, food = 300) {
   let built = 0;
   for (let dy = -3; dy <= 3 && built < houses; dy++) {
     for (let dx = -3; dx <= 3 && built < houses; dx++) {
-      const i = (spot.y + dy) * 256 + (spot.x + dx);
+      const i = (spot.y + dy) * W + (spot.x + dx);
       if (eng.terrain[i] === T.GRASS && eng.building[i] === 0 && eng.owner[i] === id) {
         eng.buildBuilding(i, BUILD_KINDS.HOUSE, id);
         built++;
@@ -174,7 +175,7 @@ console.log('[C] 废墟生命周期：化墟 → 坍灭 → 收复清墟');
 {
   const eng = new GameEngine(777002);
   const spot = findMeadow(eng, 180, 100);
-  const i = spot.y * 256 + spot.x;
+  const i = spot.y * W + spot.x;
   eng.buildBuilding(i, BUILD_KINDS.HOUSE, 0); // 无主直建（测试脚手架）
   const okRuin = eng.becomeRuin(i);
   assert(okRuin, 'becomeRuin 化墟成功');

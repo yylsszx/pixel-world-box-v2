@@ -36,6 +36,7 @@ globalThis.window = undefined;
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
 
@@ -51,7 +52,7 @@ for (let i = 0; i < eng.terrain.length; i++) {
 }
 // 紧密游群：10 人同点
 const base = land[100];
-const bx = (base % 256) + 0.5, by = ((base / 256) | 0) + 0.5;
+const bx = (base % W) + 0.5, by = ((base / W) | 0) + 0.5;
 for (let k = 0; k < 10; k++) eng.spawnUnit(R.HUMAN, bx + (k % 5) * 0.8, by + ((k / 5) | 0) * 0.8, { silent: true });
 for (let t = 0; t < 3; t++) eng.tick();
 

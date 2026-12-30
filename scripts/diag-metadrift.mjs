@@ -22,6 +22,7 @@ globalThis.fetch = async (url) => {
 };
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
 await globalThis.__wbbatchBootBytes(new Uint8Array(fs.readFileSync(path.join(ROOT, 'public/wasm/wbcore.wasm'))));
 const { WBB } = wasmMod;
@@ -44,12 +45,12 @@ const civRaces = [R.HUMAN, R.ELF, R.DWARF, R.ORC];
 const civIds = [];
 for (let c = 0; c < 8; c++) {
   const i = land[(rng() * land.length) | 0];
-  civIds.push(eng.createCiv(civRaces[c % civRaces.length], (i % 256) + 0.5, ((i / 256) | 0) + 0.5));
+  civIds.push(eng.createCiv(civRaces[c % civRaces.length], (i % W) + 0.5, ((i / W) | 0) + 0.5));
 }
 // —— 动物园：全野生物种含斑马/狮（捕食-猎物生态全开）——
 const wildRaces = Object.keys(RACES).map(Number).filter((id) => !RACES[id].isCiv && RACES[id].repro > 0 && id !== 37 && id < 60);
 for (let k = 0; k < 900; k++) {
-  const i = land[(rng() * land.length) | 0]; const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5;
+  const i = land[(rng() * land.length) | 0]; const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5;
   let u;
   if (k % 10 < 5) { const civ = civIds[k % civIds.length]; u = eng.spawnUnit(eng.civs[civ].race, x, y, { civ }); }
   else u = eng.spawnUnit(wildRaces[(rng() * wildRaces.length) | 0], x, y, { civ: -1 });
@@ -58,11 +59,11 @@ for (let k = 0; k < 900; k++) {
 // 斑马与狮专项集群（漂移台账主角：确保种群足够大、成长/被捕食全活跃）
 for (let k = 0; k < 40; k++) {
   const i = land[(rng() * land.length) | 0];
-  eng.spawnUnit(R.ZEBRA, (i % 256) + 0.5 + (rng() - 0.5) * 6, ((i / 256) | 0) + 0.5 + (rng() - 0.5) * 6, { civ: -1 });
+  eng.spawnUnit(R.ZEBRA, (i % W) + 0.5 + (rng() - 0.5) * 6, ((i / W) | 0) + 0.5 + (rng() - 0.5) * 6, { civ: -1 });
 }
 for (let k = 0; k < 12; k++) {
   const i = land[(rng() * land.length) | 0];
-  eng.spawnUnit(R.LION ?? 54, (i % 256) + 0.5, ((i / 256) | 0) + 0.5, { civ: -1 });
+  eng.spawnUnit(R.LION ?? 54, (i % W) + 0.5, ((i / W) | 0) + 0.5, { civ: -1 });
 }
 // —— 全面战争 + 强制工业科技（军团/舰队/战机/贸易全通路）——
 for (let a = 0; a < civIds.length; a++) for (let b = a + 1; b < civIds.length; b++) eng.declareWar(civIds[a], civIds[b], 'conquest', { force: true, quiet: true });
@@ -70,7 +71,7 @@ eng.devModernize();
 // 市场（贸易商队通道）
 for (const id of civIds) {
   const civ = eng.civs[id];
-  if (civ?.alive && civ.capital >= 0) eng.buildings.push({ i: civ.capital, kind: 9, x: (civ.capital % 256) + 0.5, y: ((civ.capital / 256) | 0) + 0.5, civ: id });
+  if (civ?.alive && civ.capital >= 0) eng.buildings.push({ i: civ.capital, kind: 9, x: (civ.capital % W) + 0.5, y: ((civ.capital / 256) | 0) + 0.5, civ: id });
 }
 
 console.error(`[metadrift] 世界就绪：${eng.units.length} 单位 ${eng.civs.length} 王国；WBB.active=${WBB.active()}`);

@@ -7,6 +7,7 @@
 import { useEffect, useRef } from 'react';
 import { useGameStore, getEngine } from '@/store/gameStore';
 import { RACES } from '@/lib/game/types';
+import { W, H } from '@/lib/game/constants';
 import { beginStroke, endStroke } from '@/lib/ui/undo';
 import { flyTo } from '@/lib/ui/camera';
 import type { Unit } from '@/lib/game/types';
@@ -30,8 +31,8 @@ function buildItems(wx: number, wy: number): { items: MenuItem[]; header: string
   const items: MenuItem[] = [];
   let header: string | null = null;
 
-  const inWorld = wx >= 0 && wy >= 0 && wx < 256 && wy < 160;
-  const ti = inWorld ? Math.floor(wy) * 256 + Math.floor(wx) : -1;
+  const inWorld = wx >= 0 && wy >= 0 && wx < W && wy < H;
+  const ti = inWorld ? Math.floor(wy) * W + Math.floor(wx) : -1;
   const u: Unit | null = inWorld ? engine.hitUnit(wx, wy, 1.6) : null;
 
   if (u) {
@@ -142,7 +143,7 @@ function buildItems(wx: number, wy: number): { items: MenuItem[]; header: string
       id: 'zoomhere',
       label: '缩放到此',
       icon: ZoomIn,
-      run: () => flyTo({ x: Math.max(0, Math.min(255.5, wx)), y: Math.max(0, Math.min(159.5, wy)), zoom: 6 }, 400),
+      run: () => flyTo({ x: Math.max(0, Math.min(W - 0.5, wx)), y: Math.max(0, Math.min(H - 0.5, wy)), zoom: 6 }, 400),
     });
   }
   return { items, header };

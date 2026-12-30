@@ -44,6 +44,7 @@ globalThis.fetch = async (url) => {
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
 
@@ -110,14 +111,14 @@ const civRaces = [R.HUMAN, R.ELF, R.DWARF, R.ORC];
 const civIds = [];
 for (let c = 0; c < 8; c++) {
   const i = land[(rng() * land.length) | 0];
-  const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5;
+  const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5;
   civIds.push(eng.createCiv(civRaces[c % civRaces.length], x, y));
 }
 const wildRaces = [R.SHEEP, R.WOLF, R.DEER, R.BEAR, R.RABBIT, R.BOAR, R.CHICKEN, R.COW, R.SNAKE, R.HORSE, R.PIG, R.FISH];
 let spawned = 0;
 for (let k = 0; k < N_UNITS; k++) {
   const i = land[(rng() * land.length) | 0];
-  const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5;
+  const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5;
   let u;
   if (k % 10 < 6) {
     const civ = civIds[k % civIds.length];

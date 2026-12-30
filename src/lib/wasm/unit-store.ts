@@ -20,8 +20,8 @@
 import { RACES, TRAITS } from '@/lib/game/types';
 import { ITEM_DEFS } from '@/lib/game/items';
 
-/** 槽位容量（与 rust-core MAX_UNITS 恒等；bindArena 时断言核验） */
-export const UNIT_STORE_NU = 4096;
+/** 槽位容量（与 rust-core MAX_UNITS 恒等；bindArena 时断言核验）。v1.16.2：4096 → 16384（万单位容量） */
+export const UNIT_STORE_NU = 16384;
 
 // ─── 列视图（模块级 live binding —— 访问器热路径零间接） ───
 export let UX: Float64Array; // OFF_UX=0 x

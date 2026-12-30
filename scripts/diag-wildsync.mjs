@@ -45,6 +45,7 @@ globalThis.fetch = async (url) => {
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T, RACES } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
 const WBB = wasmMod.WBB;
@@ -64,11 +65,11 @@ const civRaces = [R.HUMAN, R.ELF, R.DWARF, R.ORC];
 const civIds = [];
 for (let c = 0; c < 8; c++) {
   const i = land[(rng() * land.length) | 0];
-  civIds.push(eng.createCiv(civRaces[c % civRaces.length], (i % 256) + 0.5, ((i / 256) | 0) + 0.5));
+  civIds.push(eng.createCiv(civRaces[c % civRaces.length], (i % W) + 0.5, ((i / W) | 0) + 0.5));
 }
 const wildRaces = Object.keys(RACES).map(Number).filter((id) => !RACES[id].isCiv && RACES[id].repro > 0 && id !== 37 && id < 60);
 for (let k = 0; k < 900; k++) {
-  const i = land[(rng() * land.length) | 0]; const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5;
+  const i = land[(rng() * land.length) | 0]; const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5;
   if (k % 10 < 5) { const civ = civIds[k % civIds.length]; eng.spawnUnit(eng.civs[civ].race, x, y, { civ }); }
   else eng.spawnUnit(wildRaces[(rng() * wildRaces.length) | 0], x, y, { civ: -1 });
 }
@@ -76,7 +77,7 @@ for (let a = 0; a < civIds.length; a++) for (let b = a + 1; b < civIds.length; b
 eng.devModernize();
 for (const id of civIds) {
   const civ = eng.civs[id];
-  if (civ?.alive && civ.capital >= 0) eng.buildings.push({ i: civ.capital, kind: 9, x: (civ.capital % 256) + 0.5, y: ((civ.capital / 256) | 0) + 0.5, civ: id });
+  if (civ?.alive && civ.capital >= 0) eng.buildings.push({ i: civ.capital, kind: 9, x: (civ.capital % W) + 0.5, y: ((civ.capital / 256) | 0) + 0.5, civ: id });
 }
 
 console.error(`[wildsync] 世界就绪：${eng.units.length} 单位 ${eng.civs.length} 王国；WBB.active=${WBB.active()}`);

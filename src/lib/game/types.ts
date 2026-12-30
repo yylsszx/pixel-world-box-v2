@@ -946,6 +946,38 @@ export interface Army {
   expedition?: boolean;
   /** 远征授旗 tick（事件播报去重；瞬态） */
   expedSince?: number;
+  /** v1.16.2 战区指挥：本军团为统帅部中军（规模最大的主力军团——军旗绘星、其余军团向其靠拢；瞬态） */
+  command?: boolean;
+  /** v1.16.2 战区指挥：所属战区阶段（concentrate 集结 / advance 进军 / siege 围攻；军旗绘阶段标记；瞬态） */
+  frontPhase?: WarFrontPhase;
+  /** v1.16.2 行军纵队整队等待（军旗停下等殿后；瞬态渲染用） */
+  halting?: boolean;
+}
+
+// ---------------- 战区指挥（v1.16.2 统一作战行动） ----------------
+/** 战区阶段：集结（分进）→ 进军（合击）→ 围攻（会战/围城） */
+export type WarFrontPhase = 'concentrate' | 'advance' | 'siege';
+/** 一国对一个主攻敌国的战区计划（统帅部：集结点 / 作战目标 / 阶段；瞬态不入档——读档后由 warFrontTick 重建） */
+export interface WarFront {
+  /** 本国 */
+  civ: number;
+  /** 主攻敌国 */
+  enemy: number;
+  /** 集结点（本国朝敌方向的前进基地：军团先分进至此再合击） */
+  sx: number;
+  sy: number;
+  /** 作战目标（敌都 / 敌主力军团 / 敌边境要冲群） */
+  ox: number;
+  oy: number;
+  /** 目标类型（播报用） */
+  objective: 'capital' | 'army' | 'frontier';
+  phase: WarFrontPhase;
+  /** 阶段起始 tick */
+  since: number;
+  /** 上次全盘定策 tick（目标/集结点重算节流） */
+  planTick: number;
+  /** 攻势序号（第几波统一作战行动） */
+  wave: number;
 }
 
 // ---------------- 战争理由（Casus Belli）体系 ----------------

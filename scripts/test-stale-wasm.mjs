@@ -36,6 +36,7 @@ globalThis.fetch = async () => ({ ok: false, status: 404, arrayBuffer: async () 
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 
 // 注入【陈旧】wasm（模拟 SW 缓存命中旧文件）
@@ -56,11 +57,11 @@ for (let i = 0; i < eng.terrain.length; i++) {
 const civIds = [];
 for (let c = 0; c < 3; c++) {
   const i = land[(rng() * land.length) | 0];
-  civIds.push(eng.createCiv([R.HUMAN, R.ELF, R.DWARF][c], (i % 256) + 0.5, ((i / 256) | 0) + 0.5));
+  civIds.push(eng.createCiv([R.HUMAN, R.ELF, R.DWARF][c], (i % W) + 0.5, ((i / W) | 0) + 0.5));
 }
 for (let k = 0; k < 400; k++) {
   const i = land[(rng() * land.length) | 0];
-  eng.spawnUnit(k % 5 === 0 ? R.WOLF : [R.HUMAN, R.ELF][k % 2], (i % 256) + 0.5, ((i / 256) | 0) + 0.5, { civ: k % 5 === 0 ? -1 : civIds[k % 3] });
+  eng.spawnUnit(k % 5 === 0 ? R.WOLF : [R.HUMAN, R.ELF][k % 2], (i % W) + 0.5, ((i / W) | 0) + 0.5, { civ: k % 5 === 0 ? -1 : civIds[k % 3] });
 }
 let threw = 0, firstErr = null, lastTick = -1;
 for (let f = 0; f < 300; f++) {

@@ -10,6 +10,7 @@ globalThis.requestAnimationFrame = noop; globalThis.requestIdleCallback = noop; 
 globalThis.fetch = async (u) => { if (String(u).includes('wbcore.wasm')) { const b = fs.readFileSync(ROOT + '/public/wasm/wbcore.wasm'); return { ok: true, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) }; } return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0), json: async () => ({}) }; };
 const jiti = createJiti(import.meta.url, { alias: { '@': ROOT + '/src' } });
 const { GameEngine } = await jiti.import(ROOT + '/src/lib/game/engine.ts');
+const { W, H } = await jiti.import(ROOT + '/src/lib/game/worldSize.ts');
 const { R, T } = await jiti.import(ROOT + '/src/lib/game/types.ts');
 const wasmMod = await jiti.import(ROOT + '/src/lib/wasm/wbspatial.ts');
 await (globalThis.__wbbatchBootBytes)(new Uint8Array(fs.readFileSync(ROOT + '/public/wasm/wbcore.wasm')));
@@ -34,9 +35,9 @@ const land = [];
 for (let i = 0; i < eng.terrain.length; i++) { const t = eng.terrain[i]; if (t === T.GRASS || t === T.FOREST || t === T.SNOW || t === T.SAND) land.push(i); }
 const rng = (() => { let s = 777; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; })();
 const civIds = [];
-for (let c = 0; c < 8; c++) { const i = land[(rng() * land.length) | 0]; civIds.push(eng.createCiv([R.HUMAN, R.ELF, R.DWARF, R.ORC][c % 4], (i % 256) + 0.5, ((i / 256) | 0) + 0.5)); }
+for (let c = 0; c < 8; c++) { const i = land[(rng() * land.length) | 0]; civIds.push(eng.createCiv([R.HUMAN, R.ELF, R.DWARF, R.ORC][c % 4], (i % W) + 0.5, ((i / W) | 0) + 0.5)); }
 const wilds = [R.SHEEP, R.WOLF, R.DEER, R.BEAR, R.RABBIT, R.BOAR, R.CHICKEN, R.COW, R.SNAKE, R.HORSE, R.PIG, R.FISH];
-for (let k = 0; k < 1200; k++) { const i = land[(rng() * land.length) | 0]; const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5; if (k % 10 < 6) eng.spawnUnit(eng.civs[civIds[k % 8]].race, x, y, { civ: civIds[k % 8] }); else eng.spawnUnit(wilds[(rng() * wilds.length) | 0], x, y, { civ: -1 }); }
+for (let k = 0; k < 1200; k++) { const i = land[(rng() * land.length) | 0]; const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5; if (k % 10 < 6) eng.spawnUnit(eng.civs[civIds[k % 8]].race, x, y, { civ: civIds[k % 8] }); else eng.spawnUnit(wilds[(rng() * wilds.length) | 0], x, y, { civ: -1 }); }
 for (let i = 0; i < 200; i++) eng.tick();
 tmCounts.clear();
 for (let i = 0; i < 600; i++) eng.tick();

@@ -38,6 +38,7 @@ globalThis.fetch = async () => ({ ok: false, status: 404, arrayBuffer: async () 
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T, CIV_STAGE_KINGDOM, BUILD_KINDS } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const { generateWorld } = await jiti.import(path.join(ROOT, 'src/lib/game/worldgen.ts'));
 const { priceOf, arbitrageOf } = await jiti.import(path.join(ROOT, 'src/lib/game/market.ts'));
@@ -51,7 +52,7 @@ function runTicks(eng, n) { for (let k = 0; k < n; k++) eng.tick(); }
 function findLand(eng, want = T.GRASS) {
   for (let i = 0; i < eng.terrain.length; i++) {
     if (eng.terrain[i] === want) {
-      const x = i % 256, y = (i / 256) | 0;
+      const x = i % W, y = (i / W) | 0;
       if (x > 10 && x < 246 && y > 10 && y < 150) return { x, y, i };
     }
   }
@@ -66,7 +67,7 @@ console.log('[A] 真实地球世界模板');
   let same = true;
   for (let i = 0; i < g1.terrain.length; i++) if (g1.terrain[i] !== g2.terrain[i]) { same = false; break; }
   assert(same, '同 seed 地球逐位一致（读档重算零漂移）');
-  const at = (lon, lat) => g1.terrain[Math.floor((90 - lat) / 180 * 160) * 256 + Math.floor((lon + 180) / 360 * 256)];
+  const at = (lon, lat) => g1.terrain[Math.floor((90 - lat) / 180 * 160) * W + Math.floor((lon + 180) / 360 * 256)];
   assert(at(-100, 40) >= T.SAND, `北美洲中部为陆地（terrain=${at(-100, 40)}）`);
   assert(at(15, 24) === T.SAND, `撒哈拉为沙地（terrain=${at(15, 24)}）`);
   assert(at(-60, -4) === T.FOREST, `亚马逊为雨林（terrain=${at(-60, -4)}）`);

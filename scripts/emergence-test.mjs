@@ -54,6 +54,7 @@ if (EMERGE_WASM) {
   console.log('[EMERGE_WASM] wasm 批内核激活：游群扫描走 wb_band_scan 内核主路径');
 }
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T, CIV_STAGES, RACES } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 
 let failures = 0;
@@ -66,8 +67,8 @@ function findLand(eng, pred) {
   for (let i = 0; i < eng.terrain.length; i++) {
     const t = eng.terrain[i];
     if (t === T.GRASS || t === T.FOREST) {
-      const x = i % 256, y = (i / 256) | 0;
-      if (x > 8 && x < 248 && y > 8 && y < 152) cands.push({ x, y, i });
+      const x = i % W, y = (i / W) | 0;
+      if (x > 8 && x < W - 8 && y > 8 && y < H - 8) cands.push({ x, y, i });
     }
   }
   return cands;

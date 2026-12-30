@@ -7,6 +7,7 @@
 import { type Grid, type GridPalette } from './grid'
 import { bakeGridScaled } from './scale'
 import { fbm, hash2 } from '../noise'
+import { W } from '../constants'
 
 // —— THB 植被色板（art-palette.ts 取色，字面量移植） ——
 const PAL: GridPalette = {
@@ -307,7 +308,7 @@ function groveAt(tx: number, ty: number, seed: number): number {
  *  密度 = 林相相位驱动（密林成团、林窗留空、开地散生狐树）。 */
 export function treeAt(tx: number, ty: number, season: number, fctx: ForestCtx): TreeInstance | null {
   const seed = fctx.seed
-  const i = ty * 256 + tx
+  const i = ty * W + tx
   const t01 = fctx.temp[i] / 255
   const m01 = fctx.moist[i] / 255
   const boreal = t01 < 0.30
@@ -429,8 +430,8 @@ export function drawFarTreesArt(
   wc.scale(0.25, 0.25)
   for (let k = 0; k < tiles.length; k++) {
     const i = tiles[k]
-    const tx = i % 256
-    const ty = (i / 256) | 0
+    const tx = i % W
+    const ty = (i / W) | 0
     const tr = treeAt(tx, ty, season, fctx)
     if (!tr) continue
     const cv = speciesCanvas(tr.name, tr.size)

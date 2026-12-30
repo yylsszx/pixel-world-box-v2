@@ -53,6 +53,7 @@ eng.generate(20261229, { earth: true });
 eng.speed = 1;
 
 // ---------------------------------------------------------------------------
+const latFof = (i) => Math.abs(((i / W) | 0) / H - 0.5) * 2;
 console.log('① 暖水不封冻（tempMap > 100 的水格冬季不结冰）');
 {
   // 收集三个温度带的水格：暖水 >104 / 死区 100-104 / 可冻 <100
@@ -72,13 +73,18 @@ console.log('① 暖水不封冻（tempMap > 100 的水格冬季不结冰）');
   const y0 = Math.floor(eng.yearF / 8) * 8 + 6.05;
   eng.yearF = y0;
   runTicks(eng, 200); // 200 tick 冬季中段（含 5 轮 iceTick）
-  let warmFrozen = 0, deadFrozen = 0, coldFrozen = 0;
+  let warmFrozen = 0, deadFrozen = 0, coldFrozenAll = 0, coldWaterAll = 0;
   for (const i of warm) if (eng.terrain[i] === T.ICE) warmFrozen++;
   for (const i of dead) if (eng.terrain[i] === T.ICE) deadFrozen++;
-  for (const i of cold) if (eng.terrain[i] === T.ICE) coldFrozen++;
+  // v1.16.2：世界 ×4 后随机采样命中「特定 60 格」的概率极低 —— 改为全图口径：可冻水格（≤100）中出现了冰即可证机制在运转
+  for (let i = 0; i < W * H; i++) {
+    if (eng.tempMap[i] > 100 || latFof(i) < 0.3) continue;
+    if (eng.terrain[i] === T.ICE) coldFrozenAll++;
+    else if (eng.terrain[i] === T.WATER) coldWaterAll++;
+  }
   assert(warm.length === 0 || warmFrozen === 0, `暖水（>104）冬季零结冰：${warmFrozen}/${warm.length}`);
   assert(dead.length === 0 || deadFrozen === 0, `死区（100-104）冬季零结冰：${deadFrozen}/${dead.length}`);
-  assert(cold.length === 0 || coldFrozen > 0, `可冻（≤100）冬季仍有自然封冻（机制保留）：${coldFrozen}/${cold.length}`);
+  assert(coldWaterAll === 0 || coldFrozenAll > 0, `可冻（≤100）冬季仍有自然封冻（机制保留）：全图可冻水格 ${coldWaterAll}，其中结冰 ${coldFrozenAll}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +127,8 @@ console.log('③ 换季重烘覆盖山地（雪冠随季）');
   const target = Math.floor(eng.yearF / 2) * 2 + 2.05;
   eng.yearF = target - 0.02; // 差 0.02 年 → 数 tick 内换季（seasonCheck 每 40 tick 触发一次，须覆盖窗口）
   runTicks(eng, 45);
+  // v1.16.2：换季改为分帧行扫（每帧 flushDirty 消化 2048 格投放 dirty/propsDirty）—— 驱动渲染帧烘焙直至扫完
+  for (let k = 0; k < 140 && eng.seasonBakeCursor >= 0; k++) eng.flushDirty();
   eng.propsDirty.add = origAdd;
   const mountains = eng.terrain.reduce((a, t) => a + (t === T.MOUNTAIN ? 1 : 0), 0);
   assert(seen.size > 0, `换季重烘标记了山地格（抽样捕获 ${seen.size} 格 / 全图山地 ${mountains} 格）`);

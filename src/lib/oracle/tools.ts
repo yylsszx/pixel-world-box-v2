@@ -4,6 +4,7 @@
 // 执行器：bridge.ts（23 个基础工具）+ bridge-ext.ts（扩展工具，default 分支委托 runExt）。
 // 分层清单 TOOL_LAYERS 与下方注释分组必须一致（get_introspection 依赖它绘制能力地图）。
 
+import { W, H } from '@/lib/game/worldSize';
 export interface ToolArgDef {
   type: 'string' | 'number' | 'boolean' | 'string[]' | 'object';
   desc: string;
@@ -26,10 +27,10 @@ export const AGENT_TOOLS: ToolDef[] = [
   },
   {
     name: 'get_tile',
-    desc: '地块详情：地形、气候、土壤肥力、海拔、冰川、领土归属、驻留单位（世界 256×160）',
+    desc: `地块详情：地形、气候、土壤肥力、海拔、冰川、领土归属、驻留单位（世界 ${W}×${H}）`,
     args: {
       x: { type: 'number', desc: 'x 坐标（0-255）', required: true },
-      y: { type: 'number', desc: 'y 坐标（0-159）', required: true },
+      y: { type: 'number', desc: `y 坐标（0-${H - 1}）`, required: true },
     },
   },
   {
@@ -306,7 +307,7 @@ export const AGENT_TOOLS: ToolDef[] = [
       age: { type: 'number', desc: '年龄 0..寿限' },
       civ: { type: 'object', desc: '归属：数字国家 id 或国家名；-1 = 逐出为野生' },
       x: { type: 'number', desc: '新 x 坐标（0-255）' },
-      y: { type: 'number', desc: '新 y 坐标（0-159）' },
+      y: { type: 'number', desc: `新 y 坐标（0-${H - 1}）` },
       job: { type: 'number', desc: '职业 0..6' },
     },
   },
@@ -316,7 +317,7 @@ export const AGENT_TOOLS: ToolDef[] = [
     args: {
       id: { type: 'number', desc: '单位 id', required: true },
       x: { type: 'number', desc: '目标 x（0-255）', required: true },
-      y: { type: 'number', desc: '目标 y（0-159）', required: true },
+      y: { type: 'number', desc: `目标 y（0-${H - 1}）`, required: true },
     },
   },
   {

@@ -20,7 +20,7 @@
 import { useEffect, useRef } from 'react';
 import { render, resetRenderLayers } from '@/lib/game/render';
 import { WB, WBB } from '@/lib/wasm/wbspatial';
-import { TOOL_BY_ID } from '@/lib/game/constants';
+import { TOOL_BY_ID, W, H } from '@/lib/game/constants';
 import { RACES } from '@/lib/game/types';
 import type { ToastMsg, WorldEvent } from '@/lib/game/types';
 import { sfx } from '@/lib/game/sfx';
@@ -71,7 +71,7 @@ function toWorld(px: number, py: number, cw: number, ch: number) {
  *  （只在长按瞬间计算一次，不跟随帧刷新；野生动物为全局非文明种族存活数） */
 function buildGazeText(wx: number, wy: number): string {
   const engine = getEngine();
-  const ti = Math.floor(wy) * 256 + Math.floor(wx);
+  const ti = Math.floor(wy) * W + Math.floor(wx);
   const parts: string[] = [TERRAIN_NAMES[engine.terrain[ti]] ?? '未知', `(${Math.floor(wx)},${Math.floor(wy)})`];
   const owner = engine.owner[ti] >= 0 ? engine.civs[engine.owner[ti]] : null;
   if (owner?.alive) parts.push(`领土 · ${owner.name}`);
@@ -377,7 +377,7 @@ export function GameCanvas() {
       if (!st.picking) {
         const { wx, wy } = worldAt(e);
         const hit = engine.hitUnit(wx, wy);
-        if (!hit && wx >= 0 && wy >= 0 && wx < 256 && wy < 160) {
+        if (!hit && wx >= 0 && wy >= 0 && wx < W && wy < H) {
           st.setGaze({ x: e.clientX, y: e.clientY, text: buildGazeText(wx, wy) });
           return;
         }
@@ -398,7 +398,7 @@ export function GameCanvas() {
       if (st.picking) {
         if (isDown) {
           const { wx, wy } = worldAt(e);
-          st.pickDone(Math.max(0, Math.min(255, Math.floor(wx))), Math.max(0, Math.min(159, Math.floor(wy))));
+          st.pickDone(Math.max(0, Math.min(W - 1, Math.floor(wx))), Math.max(0, Math.min(H - 1, Math.floor(wy))));
           dragging = false;
         }
         return;
@@ -435,8 +435,8 @@ export function GameCanvas() {
           st.select(u.id, null);
           return;
         }
-        const ti = Math.floor(wy) * 256 + Math.floor(wx);
-        if (wx >= 0 && wy >= 0 && wx < 256 && wy < 160 && engine.owner[ti] >= 0) {
+        const ti = Math.floor(wy) * W + Math.floor(wx);
+        if (wx >= 0 && wy >= 0 && wx < W && wy < H && engine.owner[ti] >= 0) {
           st.selectCiv(engine.owner[ti]);
         } else {
           st.select(null, null);
@@ -693,9 +693,9 @@ export function GameCanvas() {
     /** 框选收尾：世界 AABB 内存活单位（≤200）入群组 */
     const finishBoxSelect = (a: { x: number; y: number }, b: { x: number; y: number }) => {
       const x0 = Math.max(0, Math.min(a.x, b.x));
-      const x1 = Math.min(255, Math.max(a.x, b.x));
+      const x1 = Math.min(W - 1, Math.max(a.x, b.x));
       const y0 = Math.max(0, Math.min(a.y, b.y));
-      const y1 = Math.min(159, Math.max(a.y, b.y));
+      const y1 = Math.min(H - 1, Math.max(a.y, b.y));
       const ids: number[] = [];
       for (const u of engine.units) {
         if (u.dead) continue;
@@ -840,8 +840,8 @@ export function GameCanvas() {
         const race = RACES[u.race];
         const civ = u.civ >= 0 ? engine.civs[u.civ] : null;
         text = `${u.name} · ${race?.name ?? '?'} · ${Math.ceil(u.hp)}/${u.maxHp}${civ?.alive ? ` · ${civ.name}` : ''}`;
-      } else if (wx >= 0 && wy >= 0 && wx < 256 && wy < 160) {
-        const ti = Math.floor(wy) * 256 + Math.floor(wx);
+      } else if (wx >= 0 && wy >= 0 && wx < W && wy < H) {
+        const ti = Math.floor(wy) * W + Math.floor(wx);
         text = `${TERRAIN_NAMES[engine.terrain[ti]] ?? '未知'} · (${Math.floor(wx)},${Math.floor(wy)})`;
       } else {
         text = '界外';

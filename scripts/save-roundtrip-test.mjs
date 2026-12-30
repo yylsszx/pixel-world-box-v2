@@ -66,6 +66,7 @@ if (PHASE === 'gen' || PHASE === 'loadrun' || PHASE === 'idem') {
   const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
   const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
   const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
+  const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
   const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
   const USTORE = await jiti.import(path.join(ROOT, 'src/lib/wasm/unit-store.ts'));
   if (USE_WASM) {
@@ -86,7 +87,7 @@ if (PHASE === 'gen' || PHASE === 'loadrun' || PHASE === 'idem') {
     const civIds = [];
     for (let c = 0; c < 4; c++) {
       const i = land[(rng() * land.length) | 0];
-      civIds.push(eng.createCiv([R.HUMAN, R.ELF, R.DWARF, R.ORC][c], (i % 256) + 0.5, ((i / 256) | 0) + 0.5));
+      civIds.push(eng.createCiv([R.HUMAN, R.ELF, R.DWARF, R.ORC][c], (i % W) + 0.5, ((i / W) | 0) + 0.5));
     }
     const wilds = [R.SHEEP, R.WOLF, R.DEER, R.BEAR, R.RABBIT, R.CHICKEN, R.COW, R.PIG];
     for (let k = 0; k < 220; k++) {

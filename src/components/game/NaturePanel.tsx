@@ -10,6 +10,7 @@ import {
   Thermometer, Droplets, Cloud, Activity, TriangleAlert, Mountain, Zap, Wind, Hourglass,
 } from 'lucide-react';
 import type { NatureSnapshot, SeasonRhythm, WorldEvent } from '@/lib/game/types';
+import { W, H } from '@/lib/game/constants';
 
 /** 板块配色（7 板块上限） */
 const PLATE_COLORS = ['#c96a4a', '#4a9ec9', '#8a6ac9', '#5ac96e', '#c9b04a', '#c94a8a', '#4ac9b0'];
@@ -48,8 +49,6 @@ function PlateMap() {
     if (!cv) return;
     const eng = getEngine();
     const nat = eng.nature;
-    const W = 256;
-    const H = 160;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = 224;
     const h = 140;
@@ -57,7 +56,7 @@ function PlateMap() {
     const ctx = cv.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    // 逐 tile 像素写入离屏 ImageData（256×160 → 直接缩放绘制）
+    // 逐 tile 像素写入离屏 ImageData（W×H → 直接缩放绘制）
     const img = ctx.createImageData(W, H);
     const plateCentroids: [number, number, number][] = Array.from({ length: nat.plateN }, () => [0, 0, 0]);
     for (let i = 0; i < W * H; i++) {
@@ -164,7 +163,7 @@ function PlateMap() {
     <canvas
       ref={ref}
       className="w-full rounded-sm border border-black/50"
-      style={{ imageRendering: 'pixelated', aspectRatio: '256/160' }}
+      style={{ imageRendering: 'pixelated', aspectRatio: `${W}/${H}` }}
       role="img"
       aria-label="板块构造图：板块颜色 / 边界应力热 / 热点与近期震中"
     />
@@ -243,8 +242,8 @@ function WindMap() {
     }
     // 气压中心：低压 L（红旋涡·生雨助产风暴）/ 高压 H（蓝旋涡·晴燥）
     for (const ps of nat.pSystems) {
-      const px = (ps.x / 256) * w;
-      const py = (ps.y / 160) * h;
+      const px = (ps.x / W) * w;
+      const py = (ps.y / H) * h;
       const isL = ps.kind === 0;
       ctx.strokeStyle = isL ? 'rgba(255,120,110,0.95)' : 'rgba(130,170,255,0.95)';
       ctx.lineWidth = 1.4;
@@ -257,8 +256,8 @@ function WindMap() {
     }
     // 活跃风暴位置（旋转标记）
     for (const st of nat.storms) {
-      const px = (st.x / 256) * w;
-      const py = (st.y / 160) * h;
+      const px = (st.x / W) * w;
+      const py = (st.y / H) * h;
       ctx.strokeStyle = st.kind === 'blizzard' ? 'rgba(190,230,250,0.95)' : 'rgba(255,170,90,0.95)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();

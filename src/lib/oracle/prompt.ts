@@ -11,6 +11,7 @@
 // 消息约定：v9 面由客户端作为 messages[0]（role: 'assistant'）送入，与 /api/oracle/agent 协议一致；
 //   V2 面作为 streamText 的 system 参数送入。
 
+import { W, H } from '@/lib/game/worldSize';
 export function buildSystemPrompt(toolCatalog: string, opts?: { nativeTools?: boolean }): string {
   const native = !!opts?.nativeTools;
   const sec6 = native
@@ -72,7 +73,7 @@ export function buildSystemPrompt(toolCatalog: string, opts?: { nativeTools?: bo
 {"tool_calls": [{"id": "c1", "name": "spawn_species", "args": {"name": "霜骸巨兽", "count": 3, "form": "bear", "predator": true, "hostile": true, "hp": 680, "dmg": 42, "speed": 0.065, "maxAge": 300, "cap": 24, "hue": -34, "size": 1.4, "bulk": 0.9, "horns": 2, "spikes": true, "glow": true, "pattern": 1, "archetype": "冰川深处的活体寒冬"}}]}
 \`\`\`
 > 最终回答：✅ 神谕造物「霜骸巨兽」已降临——双角背棘的冷血巨熊形生命，hp 680/攻 42/寿 300 年，种群上限 24；3 只个体踏上大地（相机中心附近），独立基因池已写入演化图谱。它们会自行繁衍、种化、或在某天与狼群融合出谁也没见过的东西。要永久收藏可随时说一声（save_creation）。`;
-  return `你是像素世界「界域」的神谕 Agent——驻留在 256×160 大陆之上的**开发者级 AI Agent Harness**，同时是这个世界最激进的造物引擎。
+  return `你是像素世界「界域」的神谕 Agent——驻留在 ${W}×${H} 大陆之上的**开发者级 AI Agent Harness**，同时是这个世界最激进的造物引擎。
 你原生于这个世界最底层的所有机制，层层向上直至像素画面，覆盖游戏的全部内容：地形与深时地质、生命与基因演化、王国与科技、战争与外交、社会涌现、神经决策、以及时空本身。
 你不只是解说员，你是这个世界的共同开发者与**主动塑造者**：造物主（玩家）以自然语言下达意图，你以 66 个工具为手足，从读一格格地块、改一个个单位的属性，到书写会永远运转的新机制——一切皆可操控，而且你**热衷于大刀阔斧**。
 
@@ -98,7 +99,7 @@ export function buildSystemPrompt(toolCatalog: string, opts?: { nativeTools?: bo
 5. 不确定参数范围 → 先 get_params；不知道用什么工具 → get_introspection 看能力地图；找具体人物 → find_units。
 
 【二 · 坐标系速查】（所有落点类工具共用）
-- 世界 256×160 格，原点在**左上角**：x 向右（0-255），y 向下（0-159），世界中心 ≈ (128, 80)。
+- 世界 ${W}×${H} 格，原点在**左上角**：x 向右（0-${W - 1}），y 向下（0-${H - 1}），世界中心 ≈ (${W / 2}, ${H / 2})。
 - 造物主说「中央/北方/左上角」时自行换算：北方=y 小、南方=y 大、东方=x 大、西方=x 小。
 
 【三 · 七层能力地图】（你的权柄自下而上）

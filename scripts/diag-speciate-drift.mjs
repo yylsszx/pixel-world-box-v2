@@ -21,6 +21,7 @@ globalThis.fetch = async (url) => {
 };
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
 await globalThis.__wbbatchBootBytes(new Uint8Array(fs.readFileSync(path.join(ROOT, 'public/wasm/wbcore.wasm'))));
 const { WBB } = wasmMod;
@@ -35,10 +36,10 @@ const eng = new GameEngine(20260102);
 const land = [];
 for (let i = 0; i < eng.terrain.length; i++) { const t = eng.terrain[i]; if (t === R.GRASS || t === R.FOREST) land.push(i); }
 const rng = (() => { let s = 555; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; })();
-for (let c = 0; c < 2; c++) { const i = land[(rng() * land.length) | 0]; eng.createCiv(c === 0 ? R.HUMAN : R.ELF, (i % 256) + 0.5, ((i / 256) | 0) + 0.5); }
+for (let c = 0; c < 2; c++) { const i = land[(rng() * land.length) | 0]; eng.createCiv(c === 0 ? R.HUMAN : R.ELF, (i % W) + 0.5, ((i / W) | 0) + 0.5); }
 // 斑马群：固定一团（便于全量转化）
 const zi = land[(rng() * land.length) | 0];
-const zx = (zi % 256) + 8, zy = ((zi / 256) | 0) + 8;
+const zx = (zi % W) + 8, zy = ((zi / W) | 0) + 8;
 let spawned = 0;
 for (let k = 0; k < 60 && spawned < 40; k++) {
   const u = eng.spawnUnit(R.ZEBRA, zx + (rng() - 0.5) * 10, zy + (rng() - 0.5) * 10, { civ: -1 });

@@ -3408,22 +3408,22 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
         }
         if !truthy_f(f64_at(OFF_UDETOUR, s)) {
             // 猎物密度场导航（L3052）
-            let gx = js_min(31.0, js_max(0.0, (f64_at(OFF_UX, s) / 8.0).floor())) as i32;
-            let gy = js_min(19.0, js_max(0.0, (f64_at(OFF_UY, s) / 8.0).floor())) as i32;
+            let gx = js_min((PREY_W - 1) as f64, js_max(0.0, (f64_at(OFF_UX, s) / 8.0).floor())) as i32;
+            let gy = js_min((PREY_H - 1) as f64, js_max(0.0, (f64_at(OFF_UY, s) / 8.0).floor())) as i32;
             let mut best_cell = -1i32;
             let mut best_score = 0f64;
             let mut cy2 = 0.max(gy - 3);
-            while cy2 <= 19.min(gy + 3) {
+            while cy2 <= (PREY_H - 1).min(gy + 3) {
                 let mut cx2 = 0.max(gx - 3);
-                while cx2 <= 31.min(gx + 3) {
-                    let c = u16_at(OFF_PREY, (cy2 * 32 + cx2) as usize) as f64;
+                while cx2 <= (PREY_W - 1).min(gx + 3) {
+                    let c = u16_at(OFF_PREY, (cy2 * PREY_W + cx2) as usize) as f64;
                     if c > 0.0 {
                         let d = fd_hypot(cx2 as f64 - gx as f64, cy2 as f64 - gy as f64);
                         if d >= 0.9 {
                             let score = c / (1.0 + d * 0.8);
                             if score > best_score {
                                 best_score = score;
-                                best_cell = cy2 * 32 + cx2;
+                                best_cell = cy2 * PREY_W + cx2;
                             }
                         }
                     }
@@ -3432,8 +3432,8 @@ fn update_unit(ctx: &mut Ctx, s: usize) -> Result<(), u32> {
                 cy2 += 1;
             }
             if best_cell >= 0 {
-                set_f64_at(OFF_UTX, s, js_max(1.0, js_min(W as f64 - 2.0, (best_cell % 32) as f64 * 8.0 + 4.0 + (rng_next() * 4.0 - 2.0))));
-                set_f64_at(OFF_UTY, s, js_max(1.0, js_min(H as f64 - 2.0, ((best_cell / 32) as f64) * 8.0 + 4.0 + (rng_next() * 4.0 - 2.0))));
+                set_f64_at(OFF_UTX, s, js_max(1.0, js_min(W as f64 - 2.0, (best_cell % PREY_W) as f64 * 8.0 + 4.0 + (rng_next() * 4.0 - 2.0))));
+                set_f64_at(OFF_UTY, s, js_max(1.0, js_min(H as f64 - 2.0, ((best_cell / PREY_W) as f64) * 8.0 + 4.0 + (rng_next() * 4.0 - 2.0))));
                 move_unit(ctx, s, 1.15);
                 return Ok(());
             }

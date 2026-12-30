@@ -145,8 +145,19 @@ export class WorldSim {
     this.glacierTiles = 0;
     this.upwellingCells = 0;
     this.strongFrac = 0;
-    this.globalTemp = this.computeTemps();
+    this.globalTemp = this.computeAllTemps();
     this.baselineTemp = this.globalTemp;
+  }
+
+  /** 全图温度场一次性结算（开局/读档基线）：8 带连续结算 + 大陆度首算 + 全球均温 */
+  computeAllTemps(): number {
+    this.countWaterAll();
+    this.waterBandCycle = 1;
+    this.updateContinentality();
+    this.tempBandSum = 0;
+    this.tempBandN = 0;
+    for (let b = 0; b < 8; b++) this.tempBand(b);
+    return this.tempBandSum / Math.max(1, this.tempBandN);
   }
 
   /** setTerrain 同步钩子：地形变化 → 海拔场向新类别目标值靠拢（造山=抬升 / 沉降=下探） */
@@ -294,28 +305,61 @@ export class WorldSim {
   }
 
   // ==================================================================
-  // 四：动态温度场（每 120 tick：%120===27）
+  // 四：动态温度场（v1.16.2 分带增量：每 15 tick 结算 1/8 行带，8 拍一轮）
   // ==================================================================
-  tempTick() {
-    // 全球均温慢 EMA（跨季节采样去抖——海平面驱动器要的是趋势不是季节锯齿）
-    this.globalTemp += (this.computeTemps() - this.globalTemp) * 0.12;
+  /** 水格清点行带游标（0-7 循环）与「已完成整轮」标记（洋流系统读 waterCnt 前校验） */
+  private waterBand = 0;
+  private waterBandCycle = 0;
+  private tempBandSum = 0;
+  private tempBandN = 0;
+
+  /** 水格清点（单行带）：该带覆盖的粗格先清零再累加—— 旧版每拍全图 163840 格 × isWater + cellOf 调用
+   *  （≈ 25ms/次，温度场与洋流各一遍 → 每 100-120 tick 两次 50-60ms 尖峰） */
+  private countWaterBand(band: number): void {
+    const eng = this.eng;
+    const y0 = (band * H) >> 3;
+    const y1 = ((band + 1) * H) >> 3;
+    const cy0 = (y0 / CELL) | 0;
+    const cy1 = ((y1 - 1) / CELL) | 0;
+    this.waterCnt.fill(0, cy0 * AW, (cy1 + 1) * AW);
+    const terrain = eng.terrain;
+    for (let y = y0; y < y1; y++) {
+      const row = y * W;
+      const crow = ((y / CELL) | 0) * AW;
+      for (let x = 0; x < W; x++) {
+        if (isWater(terrain[row + x])) this.waterCnt[crow + ((x / CELL) | 0)]++;
+      }
+    }
   }
 
-  private computeTemps(): number {
-    const eng = this.eng;
-    const nat = eng.nature;
-    const N = W * H;
-    // 1) 粗格水格清点（一次全图遍历）
-    this.waterCnt.fill(0);
-    for (let i = 0; i < N; i++) {
-      if (isWater(eng.terrain[i])) this.waterCnt[nat.cellOf(i % W, (i / W) | 0)]++;
+  /** 全图水格清点（洋流系统在首轮分带尚未完成时的兜底；此后不再调用） */
+  private countWaterAll(): void {
+    for (let b = 0; b < 8; b++) this.countWaterBand(b);
+  }
+
+  tempTick() {
+    const band = this.waterBand & 7;
+    this.countWaterBand(band);
+    this.tempBand(band);
+    this.waterBand++;
+    if (band === 7) {
+      // 整轮清点完毕：大陆度记忆 + 沿岸海温缓存 + 全球均温 EMA（跨季节采样去抖——趋势不是季节锯齿）
+      this.updateContinentality();
+      this.globalTemp += (this.tempBandSum / Math.max(1, this.tempBandN) - this.globalTemp) * 0.12;
+      this.tempBandSum = 0;
+      this.tempBandN = 0;
+      this.waterBandCycle++;
+      const eng = this.eng;
+      if (eng.overlayMode === 'temperature' || eng.overlayMode === 'biome') eng.overlayDirty = true;
     }
-    // 2) 大陆度记忆（指数平滑 α=0.05：世纪尺度的海洋调节 vs 大陆性记忆）
+  }
+
+  /** 大陆度记忆（指数平滑 α=0.05：世纪尺度的海洋调节 vs 大陆性记忆）+ 陆格邻近洋流海温缓存 */
+  private updateContinentality(): void {
     for (let c = 0; c < AW * AH; c++) {
       const wf = this.waterCnt[c] / (CELL * CELL);
       this.cont[c] += (1 - wf - this.cont[c]) * 0.05;
     }
-    // 3) 陆格邻近洋流海温（沿岸气候效应的缓存：4 邻粗格水格均值）
     for (let cy = 0; cy < AH; cy++) {
       for (let cx = 0; cx < AW; cx++) {
         const c = cy * AW + cx;
@@ -329,17 +373,26 @@ export class WorldSim {
         this.coastal[c] = n > 0 ? s / n : 0;
       }
     }
-    // 4) 全图温度场：纬度基线 + 海拔递减率 + 大陆度季节振幅 + 灰烬遮蔽 + 洋流异常
+  }
+
+  /** 温度场行带结算：纬度基线 + 海拔递减率 + 大陆度季节振幅 + 灰烬遮蔽 + 洋流异常（公式与旧版逐字一致） */
+  private tempBand(band: number): void {
+    const eng = this.eng;
+    const nat = eng.nature;
+    const y0 = (band * H) >> 3;
+    const y1 = ((band + 1) * H) >> 3;
     const s = nat.season;
     const seasonsOn = eng.laws.seasons;
     const ash = nat.ash;
     let sum = 0;
-    for (let y = 0; y < H; y++) {
+    let n = 0;
+    for (let y = y0; y < y1; y++) {
       const latF = Math.abs(y / H - 0.5) * 2; // 0 赤道 → 1 极地
       const cy = Math.min(AH - 1, (y / CELL) | 0);
       const rowBase = cy * AW;
+      const row = y * W;
       for (let x = 0; x < W; x++) {
-        const i = y * W + x;
+        const i = row + x;
         const c = rowBase + ((x / CELL) | 0);
         let tv = 0.6 - latF * 1.1 + this.tNoise[i];
         if (this.elev[i] > 0) tv -= this.elev[i] * 0.55; // 海拔递减率（高原雪山涌现）
@@ -351,12 +404,13 @@ export class WorldSim {
         if (!isWater(eng.terrain[i])) tv += this.coastal[c] * 0.4; // 湾流式暖岸 / 寒流凉岸
         this.tempF[i] = tv;
         sum += tv;
+        n++;
         // 覆盖层量化（与旧 tempMap 同量纲：(t+0.5)×165——寒/温/热三档阈值不变）
         this.tempOverlay[i] = Math.max(0, Math.min(255, Math.round((tv + 0.5) * 165)));
       }
     }
-    if (eng.overlayMode === 'temperature' || eng.overlayMode === 'biome') eng.overlayDirty = true;
-    return sum / N;
+    this.tempBandSum += sum;
+    this.tempBandN += n;
   }
 
   // ==================================================================
@@ -367,12 +421,10 @@ export class WorldSim {
     const nat = eng.nature;
     if (!eng.laws.atmosphere) return;
     const NC = AW * AH;
+    // v1.16.2：水格清点由 tempTick 分带增量维护（每 15 tick 一带，整轮 ≤120 tick）；首轮未完成时兜底全量一次
+    if (this.waterBandCycle === 0) this.countWaterAll();
     const isOcean = (c: number) => this.waterCnt[c] > 32;
-    // 1) 水格清点 + 风应力（640 次 windAt——缓存后旋度差分用）
-    this.waterCnt.fill(0);
-    for (let i = 0; i < W * H; i++) {
-      if (isWater(eng.terrain[i])) this.waterCnt[nat.cellOf(i % W, (i / W) | 0)]++;
-    }
+    // 1) 风应力（粗格 windAt——缓存后旋度差分用）
     for (let cy = 0; cy < AH; cy++) {
       for (let cx = 0; cx < AW; cx++) {
         const c = cy * AW + cx;
@@ -682,20 +734,29 @@ export class WorldSim {
   // ==================================================================
   // 快照（NatureSnapshot.deepTime；神谕/面板共用）
   // ==================================================================
+  /** 深时快照缓存（v1.16.2）：statsTick 每 50 tick 调一次，全图 163840 格清点 ≈ 23ms/次是周期性卡顿源；
+   *  冰川/土壤是世纪尺度的慢变量 —— 150 tick（10s）内复用上次快照，面板读数无可感知滞后。 */
+  private deepSnapCache: object | null = null;
+  private deepSnapTick = -1e9;
   deepSnapshot() {
     const eng = this.eng;
+    if (this.deepSnapCache && eng.tickCount - this.deepSnapTick < 150) return this.deepSnapCache as ReturnType<WorldSim['deepSnapshot']>;
+    this.deepSnapTick = eng.tickCount;
     const N = W * H;
     let glac = 0;
     let soil = 0;
     let land = 0;
+    const terrain = eng.terrain;
+    const WATER = T.WATER, DEEP = T.DEEP;
     for (let i = 0; i < N; i++) {
       if (this.glacier[i] > 80) glac++;
-      if (!isWater(eng.terrain[i])) {
+      const t = terrain[i];
+      if (t !== WATER && t !== DEEP) {
         soil += this.soilF[i];
         land++;
       }
     }
-    return {
+    this.deepSnapCache = {
       /** 全球均温（相对温标：0.6 赤道 / −0.5 极地；<0 约=冰点下） */
       globalTemp: Math.round(this.globalTemp * 100) / 100,
       /** 海平面（米，正=海侵 / 负=海退） */
@@ -715,5 +776,6 @@ export class WorldSim {
       /** 强流占比 0-1（西边界强化指示） */
       currentsStrong: Math.round(this.strongFrac * 100) / 100,
     };
+    return this.deepSnapCache as ReturnType<WorldSim['deepSnapshot']>;
   }
 }

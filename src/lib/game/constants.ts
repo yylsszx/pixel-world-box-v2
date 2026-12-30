@@ -3,14 +3,18 @@ import { T, R } from './types';
 import { ALL_ITEMS, RARITY_META, SLOT_NAMES, buildItemIcons, rollItem } from './items';
 import { APOLLO_KINDS, APOLLO_CATS, type ApolloCat } from './art/apollo/registry';
 
-export const W = 256; // world width in tiles
-export const H = 160; // world height in tiles
+/** 世界尺寸：定义在零依赖叶子模块 worldSize.ts（神谕工具目录/系统提示词等「纯数据」模块也要读它，
+ *  不能被 constants 的重依赖图拖累），此处转发保持既有 import 路径不变。 */
+export { W, H, LEGACY_W, LEGACY_H } from './worldSize';
+import { W, H } from './worldSize';
 export const TILE_PX = 4; // pixels per tile in the world (dynamic) canvas — 超细粒度：WorldBox 级 4px/格
 export const TICK_MS = 66; // ~15 sim ticks per second
 export const YEAR_TICKS = 40; // 1 game year per 40 ticks (~2.7s at 1x)
-export const MAX_UNITS = 2400;
-/** 野生动物独立生态预算：文明人口不抢占（与 MAX_UNITS 分轨，防长时程生态灭绝） */
-export const MAX_WILDLIFE = 900;
+/** 文明人口上限（v1.16.2：2400 → 10000）。万单位同屏是本轮性能改造的验收标尺：
+ *  单位模拟主路径由 Rust 批内核接管、邻域查询走空间桶、渲染按视口裁剪 + LOD 分档。 */
+export const MAX_UNITS = 10000;
+/** 野生动物独立生态预算（v1.16.2：地图面积 ×4 → 预算同步上调，保持荒野生灵的密度观感；文明人口不抢占） */
+export const MAX_WILDLIFE = 2000;
 /** 陆生猎手保留配额：食草系繁衍在 MAX_WILDLIFE-本值 处止步，给捕食者留出生态位——
  *  猎物 plateau 稳态（不崩盘不解锁）曾把猎手迁入永久锁死（yr2669 实测 land 896+猎手 2），
  *  LV 循环需要硬性捕食者生态位；猎手/敌性种族自身直面硬帽不受此保留限制 */
@@ -20,7 +24,7 @@ export const PREDATOR_RESERVE = 60;
  *  取值 = 各水生物种 cap 之和（鱼 280 + 龟 90 + 蟹 90 + 鲨 40 = 500）+ 20 余量：
  *  内核侧繁衍只认 wildcap 表（每物种 cap）+ 全局上界，此值仅约束 TS 侧投放（玩家/迁徙/引擎通道）
  *  在物种 cap 之外的总闸；水生单位不再计入 MAX_WILDLIFE（总上界 = MAX_UNITS + MAX_WILDLIFE + 本值） */
-export const MAX_WILDLIFE_AQUATIC = 520;
+export const MAX_WILDLIFE_AQUATIC = 1000;
 export const MAX_DRAGONS = 4;
 /** 恶魔同屏上限（岩浆 Boss） */
 export const MAX_DEMONS = 2;

@@ -48,6 +48,7 @@ globalThis.fetch = async (url) => {
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { unitSnapshot } = await jiti.import(path.join(ROOT, 'src/lib/game/unit-shell.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
@@ -66,7 +67,7 @@ const rng = (() => { let s = 8888; return () => { s = (s * 1664525 + 1013904223)
 let spawned = 0;
 for (let k = 0; k < 260 && waterCells.length > 0; k++) {
   const i = waterCells[(rng() * waterCells.length) | 0];
-  const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5;
+  const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5;
   const roll = rng();
   // 鱼群 55% / 鲨 15% / 龟 10% / 蟹 10%（滩）/ 鳄 5% / 人（落水猎物候选）5%
   const race = roll < 0.55 ? R.FISH : roll < 0.70 ? R.SHARK : roll < 0.80 ? (R.TURTLE ?? 44) : roll < 0.90 ? (R.CRAB ?? 43) : roll < 0.95 ? (R.CROCODILE ?? 47) : R.HUMAN;

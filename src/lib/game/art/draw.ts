@@ -7,6 +7,7 @@
 import type { GameEngine } from '../engine'
 import type { Unit } from '../types'
 import { R, RACES, T } from '../types'
+import { W } from '../constants'
 import { paintPerson, resolveAgeStage, pseudoSex, pseudoAppearance, type PersonSpec, type PersonRaceKey, PERSON_CELL, FEET_ROW, personHeightOf } from './people'
 import { blitPerson } from './peoplecache'
 import { bakeGrid, gridWidth, gridHeight, paintGrid, type Grid, type GridPalette } from './grid'
@@ -463,10 +464,10 @@ function drawGridUnit(engine: GameEngine, u: Unit, def: (typeof RACES)[number], 
   // —— 水生门控（与旧管线同口径：鱼/龟/鲨/海怪离水不画，蟹放宽到沙滩） ——
   const sp = def.sprite
   if (sp === 'fish' || sp === 'turtle' || sp === 'shark' || sp === 'kraken') {
-    const t = engine.terrain[(u.y | 0) * 256 + (u.x | 0)]
+    const t = engine.terrain[(u.y | 0) * W + (u.x | 0)]
     if (t !== T.WATER && t !== T.DEEP) return
   } else if (sp === 'crab') {
-    const t = engine.terrain[(u.y | 0) * 256 + (u.x | 0)]
+    const t = engine.terrain[(u.y | 0) * W + (u.x | 0)]
     if (t !== T.WATER && t !== T.DEEP && t !== T.SAND) return
   }
   const rx = u.rx ?? u.x

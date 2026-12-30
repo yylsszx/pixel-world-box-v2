@@ -42,6 +42,7 @@ globalThis.fetch = async () => ({ ok: false, status: 404, arrayBuffer: async () 
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const tac = await jiti.import(path.join(ROOT, 'src/lib/game/tac-core.ts'));
 
@@ -58,7 +59,7 @@ function makeWarWorld(seed, growYears = 120) {
   for (let tries = 0; tries < 6000 && spots.length < 2; tries++) {
     const x = 30 + ((eng.rng() * 196) | 0);
     const y = 20 + ((eng.rng() * 120) | 0);
-    const i = y * 256 + x;
+    const i = y * W + x;
     if (eng.terrain[i] === T.GRASS && eng.owner[i] === -1) spots.push({ x, y });
   }
   if (spots.length < 2) return null;
@@ -79,9 +80,9 @@ console.log('[A] 战术演化核：狼群猎食世界（120 年——战斗文�
   const land = [];
   for (let i = 0; i < eng.terrain.length; i++) if (eng.terrain[i] === T.GRASS) land.push(i);
   // 狼 + 羊 + 鹿（猎食链活跃）
-  for (let k = 0; k < 60; k++) { const i = land[(k * 37) % land.length]; eng.spawnUnit(R.SHEEP, (i % 256) + 0.5, ((i / 256) | 0) + 0.5, { civ: -1 }); }
-  for (let k = 0; k < 40; k++) { const i = land[(k * 53 + 7) % land.length]; eng.spawnUnit(R.DEER, (i % 256) + 0.5, ((i / 256) | 0) + 0.5, { civ: -1 }); }
-  for (let k = 0; k < 16; k++) { const i = land[(k * 71 + 13) % land.length]; eng.spawnUnit(R.WOLF, (i % 256) + 0.5, ((i / 256) | 0) + 0.5, { civ: -1 }); }
+  for (let k = 0; k < 60; k++) { const i = land[(k * 37) % land.length]; eng.spawnUnit(R.SHEEP, (i % W) + 0.5, ((i / W) | 0) + 0.5, { civ: -1 }); }
+  for (let k = 0; k < 40; k++) { const i = land[(k * 53 + 7) % land.length]; eng.spawnUnit(R.DEER, (i % W) + 0.5, ((i / W) | 0) + 0.5, { civ: -1 }); }
+  for (let k = 0; k < 16; k++) { const i = land[(k * 71 + 13) % land.length]; eng.spawnUnit(R.WOLF, (i % W) + 0.5, ((i / W) | 0) + 0.5, { civ: -1 }); }
   const ticks = 120 * 40; // 120 年
   for (let t = 0; t < ticks; t++) eng.tick();
   const cultures = tac.tacCultures();
@@ -149,15 +150,15 @@ console.log('[C] 远征授旗：规模达标的进取军团活动范围不受限
       const land2 = [];
       for (let i = 0; i < eng2.terrain.length; i++) if (eng2.terrain[i] === T.GRASS) land2.push(i);
       const ii = land2[500];
-      const civ = eng2.createCiv(R.HUMAN, (ii % 256) + 0.5, ((ii / 256) | 0) + 0.5);
+      const civ = eng2.createCiv(R.HUMAN, (ii % W) + 0.5, ((ii / W) | 0) + 0.5);
       const cv = eng2.civs[civ];
       cv.pop = 40;
       // 找距都城 40+ 格的可站立点
       const cap = cv.capital;
-      const capX = cap % 256, capY = (cap / 256) | 0;
+      const capX = cap % W, capY = (cap / W) | 0;
       let far = null;
       for (const j of land2) {
-        const x = j % 256, y = (j / 256) | 0;
+        const x = j % W, y = (j / W) | 0;
         if (Math.hypot(x - capX, y - capY) > 42) { far = { x: x + 0.5, y: y + 0.5 }; break; }
       }
       if (far) {
@@ -198,7 +199,7 @@ console.log('[D] 战创：重创幸存者的永久伤痕（岁月疗伤极慢）
   const land = [];
   for (let i = 0; i < eng.terrain.length; i++) if (eng.terrain[i] === T.GRASS) land.push(i);
   const i0 = land[100];
-  const u = eng.spawnUnit(R.HUMAN, (i0 % 256) + 0.5, ((i0 / 256) | 0) + 0.5, { civ: -1 });
+  const u = eng.spawnUnit(R.HUMAN, (i0 % W) + 0.5, ((i0 / W) | 0) + 0.5, { civ: -1 });
   const TYPES = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
   const base = TYPES.RACES[R.HUMAN].dmg;
   // 测试口径：不老受试者（maxAge 400 < 不朽线 500——scarTick/senescence 均受理；寿命内不会老死）

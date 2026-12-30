@@ -49,6 +49,7 @@ globalThis.fetch = async (url) => {
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
 
@@ -60,7 +61,7 @@ async function main() {
   const eng = new GameEngine(992211);
   // 平整草原世界（避免地形干扰位移观察）
   eng.terrain.fill(T.GRASS);
-  for (let i = 0; i < eng.terrain.length; i++) if ((i % 256) < 8 || (i % 256) >= 248 || (i / 256 | 0) < 8 || (i / 256 | 0) >= 248) eng.terrain[i] = T.WATER;
+  for (let i = 0; i < eng.terrain.length; i++) if ((i % W) < 8 || (i % W) >= 248 || (i / 256 | 0) < 8 || (i / 256 | 0) >= 248) eng.terrain[i] = T.WATER;
 
   const results = {};
   const mk = (id) => eng.units.find((u) => u.id === id);

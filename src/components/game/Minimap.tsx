@@ -3,6 +3,7 @@
 // Task 66 原版几何：贴左下角（left-4 + bottom-2），统计柱（WorldHud）叠在本图上方
 // 组成竖列：小地图（下，贴底）+ WorldHud（上， bottom-[130px]）+ 隙 10px
 import { useEffect, useRef } from 'react';
+import { W, H } from '@/lib/game/constants';
 import { renderMinimap } from '@/lib/game/render';
 import { getEngine, useGameStore } from '@/store/gameStore';
 
@@ -38,8 +39,8 @@ export function Minimap() {
   const jump = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const engine = getEngine();
-    engine.cam.x = ((e.clientX - rect.left) / rect.width) * 256;
-    engine.cam.y = ((e.clientY - rect.top) / rect.height) * 160;
+    engine.cam.x = ((e.clientX - rect.left) / rect.width) * W;
+    engine.cam.y = ((e.clientY - rect.top) / rect.height) * H;
     engine.followId = null;
   };
 

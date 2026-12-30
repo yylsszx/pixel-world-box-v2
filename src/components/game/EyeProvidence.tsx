@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from 'react';
 import { renderMinimap } from '@/lib/game/render';
 import { getEngine, useGameStore } from '@/store/gameStore';
 import { RACES } from '@/lib/game/types';
-import { RACE_DOT } from '@/lib/game/constants';
+import { RACE_DOT, W, H } from '@/lib/game/constants';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { SpeedDialContent, fmtSpeed } from './SpeedDial';
 import {
@@ -126,7 +126,7 @@ function GodViewOverlay({ onClose }: { onClose: () => void }) {
   const cvRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: 320, h: 200 });
 
-  // 大地图适配：世界 256×160 = 1.6 宽高比，宽受限取宽、高受限按 1.6 反推（ResizeObserver 跟随容器）
+  // 大地图适配：世界 W×H（512×320）= 1.6 宽高比，宽受限取宽、高受限按 1.6 反推（ResizeObserver 跟随容器）
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
@@ -171,8 +171,8 @@ function GodViewOverlay({ onClose }: { onClose: () => void }) {
   const jump = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const engine = getEngine();
-    engine.cam.x = ((e.clientX - rect.left) / rect.width) * 256;
-    engine.cam.y = ((e.clientY - rect.top) / rect.height) * 160;
+    engine.cam.x = ((e.clientX - rect.left) / rect.width) * W;
+    engine.cam.y = ((e.clientY - rect.top) / rect.height) * H;
     engine.followId = null;
     onClose();
   };

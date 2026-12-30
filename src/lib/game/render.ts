@@ -10,6 +10,8 @@ import { visCacheFor } from './emergence';
 import { BUILDING_DEFS, BUILD_KINDS } from './types';
 import { GameEngine } from './engine';
 import { AW, AH, CELL } from './nature';
+import { W, H } from './constants';
+import { UX as USTORE_X, UY as USTORE_Y, UCIV as USTORE_CIV, URACE as USTORE_RACE, UHURT as USTORE_HURT, UAGE as USTORE_UAGE, UBOATR as USTORE_BOATR, UCVN2 as USTORE_CVN2 } from '@/lib/wasm/unit-store';
 
 const DEEP_BG = '#0d1b2e';
 
@@ -316,8 +318,8 @@ function drawRiverFlow(engine: GameEngine, wc: CanvasRenderingContext2D, x0: num
   const fc = engine.frameCount;
   const shimmer = fc % 2 === 0; // 波光只在偶帧绘制 → 像素风的呼吸感，也省一半开销
   for (const i of engine.riverTiles) {
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < x0 - 1 || x > x1 + 1 || y < y0 - 1 || y > y1 + 1) continue;
     const dir = RIVER_DIRS[engine.riverDir[i] - 1];
     if (!dir) continue;
@@ -355,18 +357,22 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
   const fc = engine.frameCount;
   const terrain = engine.terrain;
   const tx0 = Math.max(0, Math.floor(x0));
-  const tx1 = Math.min(255, Math.ceil(x1));
+  const tx1 = Math.min(W - 1, Math.ceil(x1));
   const ty0 = Math.max(0, Math.floor(y0));
-  const ty1 = Math.min(159, Math.ceil(y1));
+  const ty1 = Math.min(H - 1, Math.ceil(y1));
   // —— Task 48-A2：稀疏候选遍历（原全窗逐格扫描在默认视野即 ~4 万格/帧）——
   // 候选表由引擎 setTerrain 增量维护；绘制端仅做可见窗剔除 + 哈希相位门控
 
+  // v1.16.2：低倍率（全图视野）氛围候选减半 —— 512×320 世界全图可见时氛围层 ~6.5ms/帧（软件光栅实测），
+  // 粒子在 1-2px 尺度下肉眼无法分辨密度差异
+  const thin = engine.cam.zoom < 1.6 ? 1 : 0;
   // 贴岸浅水：浪花（相位沿海岸滚动闪烁）+ 浅水波光（Task 48-B3：近岸微澜，与深海微澜同族但更亮）
   for (const i of engine.ambShore) {
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < tx0 || x > tx1 || y < ty0 || y > ty1) continue;
     const h = (i * 2654435761) >>> 0;
+    if (thin && (h & 1)) continue; // v1.16.2 低倍率稀释：全图视野下氛围粒子减半（亚像素级，肉眼无感）
     const px = x * 2;
     const py = y * 2;
     // 【闪烁根除 v1.17】拍岸浪改为连续脉动包络：旧版 (h+fc>>1)%44<9 硬开关 = 浪线 2 帧一跳的硬闪（VLM 判读为「频闪阈值效应」）；
@@ -375,8 +381,8 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
     if (wph < 22) {
       const wenv = wph < 8 ? wph / 8 : wph < 14 ? 1 : Math.max(0, 1 - (wph - 14) / 8);
       if (wenv > 0.04) {
-        const up = y > 0 && terrain[i - 256] >= T.SAND && terrain[i - 256] !== T.LAVA;
-        const dn = y < 159 && terrain[i + 256] >= T.SAND && terrain[i + 256] !== T.LAVA;
+        const up = y > 0 && terrain[i - W] >= T.SAND && terrain[i - W] !== T.LAVA;
+        const dn = y < H - 1 && terrain[i + W] >= T.SAND && terrain[i + W] !== T.LAVA;
         const lf = x > 0 && terrain[i - 1] >= T.SAND && terrain[i - 1] !== T.LAVA;
         const rt = x < 255 && terrain[i + 1] >= T.SAND && terrain[i + 1] !== T.LAVA;
         if (up || dn || lf || rt) {
@@ -401,9 +407,10 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
   }
   // 极地飘雪：每 3 格一片下落雪点（列固定、行随帧下移并回绕 6px 带）
   for (const i of engine.ambSnow) {
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < tx0 || x > tx1 || y < ty0 || y > ty1) continue;
+    if (thin && ((i * 2654435761) >>> 0 & 1)) continue;
     const h = (i * 2654435761) >>> 0;
     if (h % 3 !== 0) continue;
     const px = x * 2;
@@ -418,9 +425,10 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
   // 沙漠扬尘：偶发横向漂移的沙尘短线（顺真实风向漂移——西风带向东/信风向西）
   // 【闪烁根除 v1.17】硬开关改连续包络（旧 (h+fc>>2)%74<3 = 2 帧一跳硬闪）
   for (const i of engine.ambSand) {
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < tx0 || x > tx1 || y < ty0 || y > ty1) continue;
+    if (thin && ((i * 2654435761) >>> 0 & 1)) continue;
     const h = (i * 2654435761) >>> 0;
     const sph = (h + fc * 0.35) % 74;
     if (sph >= 12) continue;
@@ -437,9 +445,10 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
   // 岩浆气泡：亮橙亮黄点闪现后破灭（相位两段）
   // 【闪烁根除 v1.17】两段硬色改连续包络（旧 6/56 帧硬开关 = 气泡爆闪）
   for (const i of engine.ambLava) {
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < tx0 || x > tx1 || y < ty0 || y > ty1) continue;
+    if (thin && ((i * 2654435761) >>> 0 & 1)) continue;
     const h = (i * 2654435761) >>> 0;
     const ph = (h + fc * 0.5) % 56;
     if (ph >= 12) continue;
@@ -454,9 +463,10 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
   // 【闪烁根除 v1.17】硬闪烁改正弦脉动包络：旧版 3/91 帧硬开关 × 2 帧步进 = 冰盖上万点同步爆闪（用户主诉「雪盖一闪一闪」的视觉层主源）；
   // 新法：14 帧窗内正弦渐起渐落 —— 冰晶「呼吸式」闪烁，密度与频率不变，柔和度大幅提升。
   for (const i of engine.ambIce) {
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < tx0 || x > tx1 || y < ty0 || y > ty1) continue;
+    if (thin && ((i * 2654435761) >>> 0 & 1)) continue;
     const h = (i * 2654435761) >>> 0;
     const ph = (h + fc * 0.45) % 91;
     if (ph >= 14) continue;
@@ -479,7 +489,7 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
   const stride = area > 24000 ? 3 : area > 8000 ? 2 : 1;
   const gate = Math.max(6, 2 * stride); // 接受窗随步长放大（补偿抽样密度；包络渐隐后密度感知略降，窗放宽一档）
   for (let y = ty0; y <= ty1; y += stride) {
-    const row = y * 256;
+    const row = y * W;
     for (let x = tx0 + (y & 1); x <= tx1; x += stride) {
       const i = row + x;
       if (terrain[i] !== T.DEEP) continue;
@@ -518,7 +528,7 @@ function drawDeepWaves(engine: GameEngine, wc: CanvasRenderingContext2D, tx0: nu
       const yy = yBase + (x - tx0) * 0.42; // 斜向坡度（与微澜短横线取向区分）
       const ty = yy | 0;
       if (ty < ty0 || ty > ty1) continue;
-      if (terrain[ty * 256 + x] !== T.DEEP) continue; // 只画深海
+      if (terrain[ty * W + x] !== T.DEEP) continue; // 只画深海
       // 行进波：沿 x 的正弦，只取波峰尖（>0.8）画短促微光（加性淡白）
       const wave = Math.sin(x * 0.24 - phaseDrift);
       if (wave <= 0.8) continue;
@@ -584,7 +594,7 @@ function drawWeather(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numbe
           const rx = cx * CELL * 2 + (hsh % 14);
           const ry = cy * CELL * 2 + ((hsh >> 4) % 14);
           // Task 48-B3：雨落水面改画涟漪（扩散的同心环像素；雨丝落在水上不真实）
-          const rTile = engine.terrain[(((ry + 8) >> 1) | 0) * 256 + ((rx + 1) >> 1)];
+          const rTile = engine.terrain[(((ry + 8) >> 1) | 0) * W + ((rx + 1) >> 1)];
           const onWater = !winter && (rTile === T.WATER || rTile === T.DEEP);
           if (onWater) {
             const ph = ((hsh >> 3) + fc * 0.8) % 18;
@@ -634,7 +644,7 @@ function drawWeather(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numbe
         }
       } else if (winter && m <= 0.62) {
         // 寒风卷雪（季节 × 万物）：温带草地/森林上空随风斜掠的雪沫——与极地飘雪、春瓣秋叶构成四季天幕语言
-        const ti = (cy * CELL + 3) * 256 + (cx * CELL + 3);
+        const ti = (cy * CELL + 3) * W + (cx * CELL + 3);
         const tt = engine.terrain[ti];
         if (tt === T.GRASS || tt === T.FOREST) {
           // 【闪烁根除 v1.17】同极地飘雪：稳定身份 + 连续轨迹 + 渐隐包络（旧版哈希掺 fc>>1 = 雪沫每 2 帧重掷闪烁）
@@ -657,7 +667,7 @@ function drawWeather(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numbe
         }
       } else if (nat.season === 0 && m <= 0.62) {
         // 春日飘瓣（季节 × 万物）：草地/森林上空淡粉樱瓣随风缓舞——万物复苏的仪式感
-        const ti = (cy * CELL + 3) * 256 + (cx * CELL + 3);
+        const ti = (cy * CELL + 3) * W + (cx * CELL + 3);
         const tt = engine.terrain[ti];
         if (tt === T.GRASS || tt === T.FOREST) {
           // 【闪烁根除 v1.17】稳定身份 + 连续轨迹 + 渐隐包络（旧哈希掺 fc>>1 = 花瓣每 2 帧重掷闪烁）
@@ -679,7 +689,7 @@ function drawWeather(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numbe
         }
       } else if (nat.season === 2 && m <= 0.62) {
         // 秋叶辞树（季节 × 万物）：森林上空橙红金三色落叶打旋而下——金风扫林的落叶雨
-        const ti = (cy * CELL + 3) * 256 + (cx * CELL + 3);
+        const ti = (cy * CELL + 3) * W + (cx * CELL + 3);
         const tt = engine.terrain[ti];
         if (tt === T.FOREST) {
           // 【闪烁根除 v1.17】稳定身份 + 连续轨迹 + 渐隐包络（旧哈希掺 fc>>1 = 落叶每 2 帧重掷闪烁）
@@ -980,12 +990,12 @@ function ensureFx() {
 function ensureGlow() {
   if (glowCtx && blurCtx) return;
   glowCanvas = document.createElement('canvas');
-  glowCanvas.width = 512;
-  glowCanvas.height = 320;
+  glowCanvas.width = W * 2; // v1.16.2：随世界尺寸（2px/格）
+  glowCanvas.height = H * 2;
   glowCtx = glowCanvas.getContext('2d')!;
   blurCanvas = document.createElement('canvas');
-  blurCanvas.width = 256;
-  blurCanvas.height = 160;
+  blurCanvas.width = W; // v1.16.2：随世界尺寸（1px/格，世界坐标系整幅铺满）
+  blurCanvas.height = H;
   blurCtx = blurCanvas.getContext('2d')!;
 }
 
@@ -1039,7 +1049,7 @@ const nearTreeScratch: number[] = [];
 const farBucketScratch = new Map<string, number[]>();
 /** 近树 tile 标记：由可见单位/建筑反向盖章（O(主体×16)）—— 正向扫树×扫单位是 O(树×单位)，
  *  密林+大种群时 60 万次距离判定/帧。Uint8Array + 世代号免每帧清零免 Set 哈希。 */
-const nearTreeFlag = new Uint8Array(256 * 160);
+const nearTreeFlag = new Uint8Array(W * H);
 let nearTreeGen = 0;
 /** 盖章：把 (x,y) 半径 r 内的森林 tile 标记为近树（这些树需全精灵参与 y 排序）。
  *  世代号 0..255 循环；回卷时 40KB 清零一次（每 255 帧一次，均摊可忽略） */
@@ -1047,11 +1057,11 @@ function stampNearTrees(engine: GameEngine, x: number, y: number, r: number) {
   const terrain = engine.terrain;
   const FOREST = T.FOREST; // 热循环常量局部化（枚举命名空间属性访问不出循环）
   const tx0 = Math.max(0, Math.floor(x - r));
-  const tx1 = Math.min(255, Math.ceil(x + r));
+  const tx1 = Math.min(W - 1, Math.ceil(x + r));
   const ty0 = Math.max(0, Math.floor(y - r));
-  const ty1 = Math.min(159, Math.ceil(y + r));
+  const ty1 = Math.min(H - 1, Math.ceil(y + r));
   for (let ty = ty0; ty <= ty1; ty++) {
-    const row = ty * 256;
+    const row = ty * W;
     for (let tx = tx0; tx <= tx1; tx++) {
       const i = row + tx;
       if (terrain[i] === FOREST) nearTreeFlag[i] = nearTreeGen;
@@ -1098,7 +1108,7 @@ function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: Gam
   bySp.clear();
   for (let k = 0; k < tiles.length; k++) {
     const i = tiles[k];
-    const tr = treeAt(i % 256, (i / 256) | 0, season, fctx);
+    const tr = treeAt(i % W, (i / W) | 0, season, fctx);
     if (!tr) continue; // 林窗/空地 → 透出林床地面（旧版此处也被填满 = 糊层本体）
     let arr = bySp.get(tr.name);
     if (!arr) bySp.set(tr.name, arr = []);
@@ -1112,7 +1122,7 @@ function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: Gam
       if (name === 'shrub') continue;
       for (let k = 0; k < arr.length; k += 4) {
         const i = arr[k];
-        wc.fillRect((i % 256) * 4 + 1 + arr[k + 1], (((i / 256) | 0) * 4) + 1 + arr[k + 2], 1, 2);
+        wc.fillRect((i % W) * 4 + 1 + arr[k + 1], (((i / W) | 0) * 4) + 1 + arr[k + 2], 1, 2);
       }
     }
   }
@@ -1122,8 +1132,8 @@ function drawFarTrees(wc: CanvasRenderingContext2D, tiles: number[], engine: Gam
     wc.fillStyle = FAR_TREE_COL[name] ?? '#4f6838';
     for (let k = 0; k < arr.length; k += 4) {
       const i = arr[k];
-      const bx = (i % 256) * 4 + arr[k + 1];
-      const by = (((i / 256) | 0) * 4) + arr[k + 2];
+      const bx = (i % W) * 4 + arr[k + 1];
+      const by = (((i / W) | 0) * 4) + arr[k + 2];
       if (dotTier) {
         // v0.98：尺寸梯度撒点（2×2/2×1/1×1）—— 旧统一 2×2 在 2px/格下相邻
         // 冠点相连成实心色带，超远视角森林仍糊；小树退为 1×1 让林床透出
@@ -1152,7 +1162,7 @@ function applyLighting(engine: GameEngine, wc: CanvasRenderingContext2D, x0: num
   if (t.n < 0.18) return; // 天未黑透不点灯
   ensureGlow();
   const g = glowCtx!;
-  g.clearRect(0, 0, 512, 320);
+  g.clearRect(0, 0, W * 2, H * 2);
   const glow = Math.min(1, (t.n - 0.15) / 0.5); // 辉光强度随夜色攀升
   const fc = engine.frameCount;
   let budget = 170; // 光源预算：防大火灾/岩浆海拖帧
@@ -1188,8 +1198,8 @@ function applyLighting(engine: GameEngine, wc: CanvasRenderingContext2D, x0: num
   // —— 火焰光晕：燃烧处橘红摇曳（→ glowCanvas） ——
   for (const i of engine.fireSet) {
     if (budget <= 0) break;
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < x0 - 2 || x > x1 + 2 || y < y0 - 2 || y > y1 + 2) continue;
     const px = x * 2;
     const py = y * 2;
@@ -1205,11 +1215,11 @@ function applyLighting(engine: GameEngine, wc: CanvasRenderingContext2D, x0: num
   // —— 岩浆暖光：大地深处的赤色呼吸（哈希门控 1/3 采样；→ glowCanvas） ——
   const terrain = engine.terrain;
   const tx0 = Math.max(0, Math.floor(x0));
-  const tx1 = Math.min(255, Math.ceil(x1));
+  const tx1 = Math.min(W - 1, Math.ceil(x1));
   const ty0 = Math.max(0, Math.floor(y0));
-  const ty1 = Math.min(159, Math.ceil(y1));
+  const ty1 = Math.min(H - 1, Math.ceil(y1));
   for (let y = ty0; y <= ty1 && budget > 0; y++) {
-    const row = y * 256;
+    const row = y * W;
     for (let x = tx0; x <= tx1; x++) {
       const i = row + x;
       if (terrain[i] !== T.LAVA) continue;
@@ -1236,7 +1246,7 @@ function applyLighting(engine: GameEngine, wc: CanvasRenderingContext2D, x0: num
         const cx = bx * 8 + 4;
         const cy = by * 8 + 4;
         // 块中心须为草地/森林（萤火虫栖于植被）
-        const tt = terrain[(cy | 0) * 256 + (cx | 0)];
+        const tt = terrain[(cy | 0) * W + (cx | 0)];
         if (tt !== T.GRASS && tt !== T.FOREST) continue;
         // Lissajous 慢漂移（双频正交正弦 = 自然游走轨迹）
         const wx = cx + Math.sin(fc * 0.011 + bh % 10) * 2.8;
@@ -1296,8 +1306,8 @@ function drawFrontline(engine: GameEngine, wc: CanvasRenderingContext2D, x0: num
   if (engine.occSet.size === 0) return;
   const fc = engine.frameCount;
   for (const i of engine.occSet) {
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < x0 - 1 || x > x1 + 1 || y < y0 - 1 || y > y1 + 1) continue;
     const oc = engine.occCiv[i];
     if (oc < 0) continue;
@@ -1503,7 +1513,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   const { worldCtx: wc, cam, frameCount } = engine;
   const zoom = cam.zoom;
   // —— 帧首全局状态：LOD 迟滞档位 + 特效速度门迟滞（两处跨帧状态，根除边界抖闪） ——
-  const tier = lodTierOf(zoom);
+  const tierZoom = lodTierOf(zoom);
   const fxOn = fxOnOf(engine);
   // tick 回退 = 新世界/读档 → 清空精灵隔离表（旧世界的熔断记录不作数新世界的单位）
   if (engine.tickCount < _lastTickForQ) resetSpriteQuarantine();
@@ -1596,8 +1606,8 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   // 湿沙印记：海啸退潮后短暂留存的深色沙滩（原子级时间反馈）
   if (engine.wet.size > 0) {
     for (const i of engine.wet.keys()) {
-      const bx = i % 256;
-      const by = (i / 256) | 0;
+      const bx = i % W;
+      const by = (i / W) | 0;
       if (bx < x0 - 1 || bx > x1 + 1 || by < y0 - 1 || by > y1 + 1) continue;
       g.fillStyle = 'rgba(122,100,58,0.4)';
       g.fillRect(bx * 2, by * 2, 2, 2);
@@ -1638,8 +1648,8 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   }
   // fire
   for (const i of engine.fireSet) {
-    const x = i % 256;
-    const y = (i / 256) | 0;
+    const x = i % W;
+    const y = (i / W) | 0;
     if (x < x0 || x > x1 || y < y0 || y > y1) continue;
     drawFire(wc, x, y, i, frameCount);
   }
@@ -1649,7 +1659,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   //   （旧版全档画满细节艺术，远距 4-8px 细节在下采样带摩尔纹/不可读）；DOT 档 1px 稀有色点
   for (const it of engine.items) {
     if (it.x < x0 - 1 || it.x > x1 + 1 || it.y < y0 - 1 || it.y > y1 + 1) continue;
-    drawItem(wc, it, frameCount, tier);
+    drawItem(wc, it, frameCount, tierZoom);
   }
 
   // —— Task 48-B1：脚印（雪/沙/湿地渐消足迹；最底层的地面 decals） ——
@@ -1782,7 +1792,18 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   for (const u of engine.units) {
     if (u.x < x0 || u.x > x1 || u.y < y0 || u.y > y1) continue;
     visU.push(u);
-    drawUnitGroundShadow(engine, u, wc, raceDefOf(u.race));
+  }
+  // —— v1.16.2 万单位自适应 LOD：可见单位过多时精灵成本压倒一切（MINI 档 10k 单位实测 drawMs 239ms）
+  //    → 可见 >1500 强制色点档；>700 时精绘/全精灵降为迷你档（软件光栅实测：迷你精灵 ~24µs/只、色点 ~0.6µs/只）。拉近镜头可见数自然回落，精灵自动恢复。
+  //    （迟滞只管 zoom；人口规模是硬约束——同一画面 10k 个精灵没有任何档位画得动）
+  let tierAdapted = tierZoom;
+  if (visU.length > 1500) tierAdapted = LOD_TIER.DOT;
+  else if (visU.length > 700 && tierAdapted > LOD_TIER.MINI) tierAdapted = LOD_TIER.MINI;
+  if (tierAdapted !== _lodTier) _lodTier = tierAdapted;
+  const tier = tierAdapted;
+  const dotFast = tier === LOD_TIER.DOT && visU.length > 600;
+  if (!dotFast) {
+    for (let k = 0; k < visU.length; k++) drawUnitGroundShadow(engine, visU[k], wc, raceDefOf(visU[k].race));
   }
 
   // —— 2) 视口内森林 tile 扫描：近旁（主体 1.6~2.2 tile 内）全精灵入排序，远树简绘垫底 ——
@@ -1807,11 +1828,11 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
     const terrain = engine.terrain; // 热循环局部化（每帧 ≤41k 次读）
     const FOREST = T.FOREST;
     const tx0 = Math.max(0, Math.floor(x0));
-    const tx1 = Math.min(255, Math.ceil(x1));
+    const tx1 = Math.min(W - 1, Math.ceil(x1));
     const ty0 = Math.max(0, Math.floor(y0));
-    const ty1 = Math.min(159, Math.ceil(y1));
+    const ty1 = Math.min(H - 1, Math.ceil(y1));
     for (let ty = ty0; ty <= ty1; ty++) {
-      const row = ty * 256;
+      const row = ty * W;
       for (let tx = tx0; tx <= tx1; tx++) {
         const i = row + tx;
         if (terrain[i] !== FOREST) continue;
@@ -1847,8 +1868,8 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   }
   for (let k = 0; k < visD.length; k++) depthItem(visD[k].y + 0.9, undefined, undefined, undefined, visD[k]);
   for (let k = 0; k < visB.length; k++) depthItem(visB[k].y + 0.9, undefined, visB[k], undefined);
-  for (let k = 0; k < visU.length; k++) depthItem(visU[k].ry ?? visU[k].y, visU[k], undefined, undefined);
-  for (let k = 0; k < nearTreeScratch.length; k++) depthItem(((nearTreeScratch[k] / 256) | 0) + 0.85, undefined, undefined, nearTreeScratch[k]);
+  if (!dotFast) for (let k = 0; k < visU.length; k++) depthItem(visU[k].ry ?? visU[k].y, visU[k], undefined, undefined);
+  for (let k = 0; k < nearTreeScratch.length; k++) depthItem(((nearTreeScratch[k] / W) | 0) + 0.85, undefined, undefined, nearTreeScratch[k]);
   depthList.sort((a, b) => a.y - b.y); // Array#sort 稳定 → 同 y 保插入序（建筑→单位→树），逐帧确定性
   for (let k = 0; k < depthList.length; k++) {
     const it = depthList[k];
@@ -1878,7 +1899,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
       } else if (it.ti !== undefined) {
         wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 树在内部包 0.25 → 8px/格）
         const ti = it.ti;
-        const tx = ti % 256, ty = (ti / 256) | 0;
+        const tx = ti % W, ty = (ti / W) | 0;
         drawArtTree(wc, tx, ty, forestCtx, engine.nature.season); // THB 全精灵树（林相 + 抖动）
       }
     } catch (err) {
@@ -1887,6 +1908,9 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
     }
   }
   wc.setTransform(4, 0, 0, 4, 0, 0); // 排序 pass 结束回层 B
+  // v1.16.2 万单位色点快路：船/商队/抓取单位仍走完整精灵（数量稀少），其余按颜色分组一次 fillStyle 批量打点
+  // （旧版逐单位 drawUnitSprite：10k 单位 ≈ 8 次 SoA 访问器 + 隔离表/艺术单元判定 + 逐单位 fillStyle ≈ 47ms/帧）
+  if (dotFast) drawUnitsDotFast(engine, wc, visU);
 
   // —— 4) 单位头顶信息层（血条/恐慌/选中框）：永远在所有主体之上，不再被后绘单位遮挡 ——
   for (let k = 0; k < visU.length; k++) {
@@ -1942,8 +1966,8 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
     const pulse = Math.sin(frameCount * 0.35) * 0.5 + 0.5; // 0..1 脉冲
     const alpha = 0.35 + pulse * 0.45;
     for (const bi of engine.activeBattles.keys()) {
-      const bx = bi % 256;
-      const by = (bi / 256) | 0;
+      const bx = bi % W;
+      const by = (bi / W) | 0;
       if (bx < x0 - 1 || bx > x1 + 1 || by < y0 - 1 || by > y1 + 1) continue;
       const px = bx * 2 - 1;
       const py = by * 2 - 1;
@@ -2098,7 +2122,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
         ctx.globalCompositeOperation = 'source-over';
       }
     }
-    // —— 夜间辉光 bloom：glowCanvas(512²) → blurCanvas(256²) 降采样，
+    // —— 夜间辉光 bloom：glowCanvas(W×2 × H×2) → blurCanvas(W×H) 降采样，
     //    屏幕 lighter 加性合成 = 真·软渐变光晕（灯火/火焰/岩浆/萤火在黑夜里流淌）
     //    【性能 v75：≥8× 停绘 —— 降采样+lighter 全屏合成是夜间最贵单项，高速下辉光不可追】
     if (tint.n >= 0.18 && fxOn) { // 【v0.94：迟滞门 —— 夜辉光不再随速度滑杆整层闪烁】
@@ -2109,9 +2133,9 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
     ensureGlow();
     const bc = blurCanvas!;
     const bctx = blurCtx!;
-    bctx.clearRect(0, 0, 256, 160);
+    bctx.clearRect(0, 0, W, H);
     bctx.imageSmoothingEnabled = true;
-    bctx.drawImage(glowCanvas!, 0, 0, 256, 160);
+    bctx.drawImage(glowCanvas!, 0, 0, W, H);
     ctx.globalCompositeOperation = 'lighter';
     ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * ox, dpr * oy);
     ctx.imageSmoothingEnabled = true;
@@ -2417,6 +2441,25 @@ function drawArmyBanner(engine: GameEngine, a: Army, wc: CanvasRenderingContext2
     wc.fillRect(px - 1, py - 8, 1, 1); // 右剑尖
   }
 
+  // v1.16.2 战区指挥：中军将星（统帅部所在——金色星徽，其余军团向其靠拢）+ 整队等待标记（军旗原地等殿后）
+  if (a.command) {
+    const sg = Math.sin(engine.frameCount * 0.1) * 0.15 + 0.85;
+    wc.fillStyle = `rgba(255,236,140,${sg})`;
+    wc.fillRect(px - 6, py - 12, 1, 1);
+    wc.fillRect(px + 6, py - 12, 1, 1);
+    wc.fillRect(px - 5, py - 11, 1, 1);
+    wc.fillRect(px + 5, py - 11, 1, 1);
+    wc.fillRect(px - 4, py - 10, 9, 2);
+    wc.fillStyle = `rgba(120,90,20,${sg})`;
+    wc.fillRect(px - 1, py - 10, 3, 1); // 星心
+  }
+  if (a.halting && engine.frameCount % 30 < 15) {
+    wc.fillStyle = 'rgba(255,255,255,0.75)';
+    wc.fillRect(px - 3, py + 2, 1, 1);
+    wc.fillRect(px, py + 2, 1, 1);
+    wc.fillRect(px + 3, py + 2, 1, 1);
+  }
+
   // 旗杆（深色 1px）
   wc.fillStyle = '#241c12';
   wc.fillRect(px, py - 8, 1, 8);
@@ -2503,8 +2546,8 @@ function drawSupplyTrain(engine: GameEngine, a: Army, wc: CanvasRenderingContext
     dy /= dLen;
   } else if (civ.capital >= 0) {
     // 驻定（会战/围城）：车队靠本国一侧（从王都指向军旗 = 补给线来向）
-    const cx0 = (civ.capital % 256) + 0.5;
-    const cy0 = ((civ.capital / 256) | 0) + 0.5;
+    const cx0 = (civ.capital % W) + 0.5;
+    const cy0 = ((civ.capital / W) | 0) + 0.5;
     dx = a.x - cx0;
     dy = a.y - cy0;
     const l2 = Math.hypot(dx, dy);
@@ -2662,6 +2705,62 @@ function drawUnitGroundShadow(engine: GameEngine, u: Unit, wc: CanvasRenderingCo
   }
 }
 
+/** v1.16.2 万单位色点快路（DOT 档 · 可见 >600）：按颜色分组批量打点。
+ *  与 drawUnitBody 的 DOT 分支同色同尺寸（成人 2×2 / 幼体 1×1）；船/商队/抓取单位走完整精灵。
+ *  列直读写法（UX/UY/UCIV/URACE/UHURT/UAGE）替代逐单位 SoA 访问器；国王金冠/受伤红点保留（受伤整点变红）。 */
+let dotRaceVer = -1;
+const dotRaceColor: string[] = [];
+const dotRaceW: number[] = [];
+const dotRaceH: number[] = [];
+function drawUnitsDotFast(engine: GameEngine, wc: CanvasRenderingContext2D, visU: Unit[]): void {
+  const raceVer = Object.keys(RACES).length;
+  if (dotRaceVer !== raceVer) {
+    dotRaceVer = raceVer;
+    for (const k of Object.keys(RACES)) {
+      const id = +k;
+      const def = RACES[id];
+      if (!def) continue;
+      if (def.sprite === 'person') { dotRaceColor[id] = ''; dotRaceW[id] = 2; dotRaceH[id] = 2; continue; }
+      const lod = ANIMAL_LOD[def.sprite];
+      if (lod && !def.vis) { dotRaceColor[id] = lod[0]; dotRaceW[id] = lod[2]; dotRaceH[id] = lod[3]; }
+      else { dotRaceColor[id] = ''; dotRaceW[id] = 0; dotRaceH[id] = 0; } // 无表条目 → 完整精灵
+    }
+  }
+  const groups = new Map<string, number[]>();
+  const civs = engine.civs;
+  for (let k = 0; k < visU.length; k++) {
+    const u = visU[k];
+    const s = u.slot;
+    if (s === undefined) continue;
+    if (USTORE_BOATR[s] === 1 || USTORE_CVN2[s] > 0 || (u.grab ?? 0) > 0) { drawUnitSprite(engine, u, wc); continue; }
+    const race = USTORE_RACE[s];
+    const w0 = dotRaceW[race];
+    if (w0 === 0 || w0 === undefined) { drawUnitSprite(engine, u, wc); continue; } // 稀有物种：完整精灵
+    const px = u.dpx ?? (u.rx ?? USTORE_X[s]) * 2;
+    const py = u.dpy ?? (u.ry ?? USTORE_Y[s]) * 2;
+    const hurt = USTORE_HURT[s] > 0;
+    let color: string;
+    let w = w0;
+    let h = dotRaceH[race];
+    if (w0 === 2 && dotRaceColor[race] === '') {
+      // 人形：国色；幼年（<4 岁）半格点
+      const civ = USTORE_CIV[s] >= 0 ? civs[USTORE_CIV[s]] : null;
+      color = hurt ? '#ff6b5e' : civ && civ.alive ? civ.colorHex : '#9a8460';
+      if (USTORE_UAGE[s] < 4) { w = 1; h = 1; }
+    } else {
+      color = hurt ? '#ff6b5e' : dotRaceColor[race];
+    }
+    let arr = groups.get(color);
+    if (!arr) { arr = []; groups.set(color, arr); }
+    arr.push(px - (w >> 1), py - h, w, h);
+  }
+  wc.setTransform(4, 0, 0, 4, 0, 0);
+  for (const [color, arr] of groups) {
+    wc.fillStyle = color;
+    for (let i = 0; i < arr.length; i += 4) wc.fillRect(arr[i], arr[i + 1], arr[i + 2], arr[i + 3]);
+  }
+}
+
 function drawUnitSprite(engine: GameEngine, u: Unit, wc: CanvasRenderingContext2D) {
   // —— v0.95 美术新管线：THB 密度（8px/格）统一绘制 ——
   //   人形/动物/怪物/载具全部走 art 空间（含幼年/巨躯/侏儒/受击形变，内嵌处理）
@@ -2793,7 +2892,7 @@ const QUAD_FINE: Record<string, 'wolf' | 'snowwolf' | 'sheep' | 'bear' | 'deer'>
 
 /** P2：水生精灵水面门控（离水不画；crab 凭 beach 特质可上滩） */
 function onWaterTile(engine: GameEngine, u: Unit, beachOk: boolean): boolean {
-  const t = engine.terrain[(u.y | 0) * 256 + (u.x | 0)];
+  const t = engine.terrain[(u.y | 0) * W + (u.x | 0)];
   if (t === T.WATER || t === T.DEEP) return true;
   return beachOk && t === T.SAND;
 }
@@ -2805,10 +2904,11 @@ function onWaterTile(engine: GameEngine, u: Unit, beachOk: boolean): boolean {
 let _armFrame = -1;
 const _armCache = new Map<number, number>();
 function armLvOf(engine: GameEngine, civId: number): number {
-  if (civId < 0) return 0;
+  // v1.16.2：|civId| 钳制（-0 与越界/已亡国的陈旧文明号一律视为无国——渲染层不得因文明表变化击穿精灵绘制）
+  if (!(civId >= 0)) return 0;
   if (_armFrame !== engine.frameCount) { _armFrame = engine.frameCount; _armCache.clear(); }
   let lv = _armCache.get(civId);
-  if (lv === undefined) { lv = engine.armamentOf(engine.civs[civId]); _armCache.set(civId, lv); }
+  if (lv === undefined) { const c = engine.civs[civId]; lv = c ? engine.armamentOf(c) : 0; _armCache.set(civId, lv); }
   return lv;
 }
 
@@ -4545,6 +4645,12 @@ function drawWorldEffect(engine: GameEngine, e: Effect, wc: CanvasRenderingConte
 }
 
 // minimap
+/** 小地图单位层像素缓冲（v1.16.2：按尺寸缓存；国色 ABGR 预打包） */
+let mmCanvas: HTMLCanvasElement | null = null;
+let mmCtx: CanvasRenderingContext2D | null = null;
+let mmImg: ImageData | null = null;
+let mmPx: Uint32Array = new Uint32Array(0);
+const mmCivAbgr: number[] = [];
 export function renderMinimap(engine: GameEngine, ctx: CanvasRenderingContext2D, mw: number, mh: number, view: { w: number; h: number }) {
   ctx.imageSmoothingEnabled = false;
   ctx.fillStyle = DEEP_BG;
@@ -4557,35 +4663,63 @@ export function renderMinimap(engine: GameEngine, ctx: CanvasRenderingContext2D,
     ctx.drawImage(engine.overlayCanvas, 0, 0, mw, mh);
     ctx.globalAlpha = 1;
   }
-  // units as dots
-  for (const u of engine.units) {
-    const c = RACES[u.race];
-    let col: string;
-    if (c.isCiv && u.civ >= 0 && engine.civs[u.civ]?.alive) col = engine.civs[u.civ].colorHex;
-    else col = u.race === R.ZOMBIE ? '#64c95d' : u.race === R.DRAGON ? '#cf3f2e' : '#f2ead8';
-    ctx.fillStyle = col;
-    // 殖民船在小地图上画稍大的 2x2 点，更易追踪
-    if (u.boat) ctx.fillRect((u.x / 256) * mw - 1, (u.y / 160) * mh - 1, 2, 2);
-    else ctx.fillRect((u.x / 256) * mw, (u.y / 160) * mh, 1, 1);
+  // units as dots —— v1.16.2 万单位：像素缓冲直写 + 一次 drawImage（旧版逐单位 fillStyle/fillRect：
+  // 10000 单位 ≈ 15ms，每 400ms 一次的周期性卡顿）
+  {
+    if (!mmCanvas || mmCanvas.width !== mw || mmCanvas.height !== mh) {
+      mmCanvas = document.createElement('canvas');
+      mmCanvas.width = Math.max(1, mw);
+      mmCanvas.height = Math.max(1, mh);
+      mmCtx = mmCanvas.getContext('2d');
+      mmImg = mmCtx!.createImageData(Math.max(1, mw), Math.max(1, mh));
+      mmPx = new Uint32Array(mmImg.data.buffer);
+    }
+    mmPx.fill(0);
+    const civAbgr: number[] = mmCivAbgr;
+    const pack = (r: number, g: number, b: number) => (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+    for (const u of engine.units) {
+      if (u.dead) continue;
+      const c = RACES[u.race];
+      let abgr: number;
+      if (c?.isCiv && u.civ >= 0) {
+        const cv = engine.civs[u.civ];
+        if (!cv?.alive) continue;
+        abgr = civAbgr[u.civ] ?? (civAbgr[u.civ] = cv.color ? pack(cv.color[0], cv.color[1], cv.color[2]) : pack(242, 234, 216));
+      } else {
+        abgr = u.race === R.ZOMBIE ? pack(100, 201, 93) : u.race === R.DRAGON ? pack(207, 63, 46) : pack(242, 234, 216);
+      }
+      const px = (u.x / W) * mw | 0;
+      const py = (u.y / H) * mh | 0;
+      if (px < 0 || py < 0 || px >= mw || py >= mh) continue;
+      mmPx[py * mw + px] = abgr;
+      // 殖民船在小地图上画稍大的 2x2 点，更易追踪
+      if (u.boat) {
+        if (px + 1 < mw) mmPx[py * mw + px + 1] = abgr;
+        if (py + 1 < mh) mmPx[(py + 1) * mw + px] = abgr;
+        if (px + 1 < mw && py + 1 < mh) mmPx[(py + 1) * mw + px + 1] = abgr;
+      }
+    }
+    mmCtx!.putImageData(mmImg!, 0, 0);
+    ctx.drawImage(mmCanvas, 0, 0);
   }
   // —— P1：小地图战略层 —— 建筑（金点）/ 燃烧格（橙点）/ 活跃战线（红点）
   ctx.fillStyle = '#ffd93d';
   for (const b of engine.buildings) {
-    ctx.fillRect((b.x / 256) * mw, (b.y / 160) * mh, 1, 1);
+    ctx.fillRect((b.x / W) * mw, (b.y / H) * mh, 1, 1);
   }
   ctx.fillStyle = '#ff9b2d';
   for (const fi of engine.fireSet) {
-    ctx.fillRect(((fi % 256) / 256) * mw, (((fi / 256) | 0) / 160) * mh, 1, 1);
+    ctx.fillRect(((fi % W) / W) * mw, (((fi / W) | 0) / H) * mh, 1, 1);
   }
   ctx.fillStyle = '#ff4030';
   for (const bi of engine.activeBattles.keys()) {
-    ctx.fillRect(((bi % 256) / 256) * mw, (((bi / 256) | 0) / 160) * mh, 1, 1);
+    ctx.fillRect(((bi % W) / W) * mw, (((bi / W) | 0) / H) * mh, 1, 1);
   }
   // viewport rect
-  const zx = (engine.cam.x / 256) * mw;
-  const zy = (engine.cam.y / 160) * mh;
-  const zw = (view.w / engine.cam.zoom / 256) * mw;
-  const zh = (view.h / engine.cam.zoom / 160) * mh;
+  const zx = (engine.cam.x / W) * mw;
+  const zy = (engine.cam.y / H) * mh;
+  const zw = (view.w / engine.cam.zoom / W) * mw;
+  const zh = (view.h / engine.cam.zoom / H) * mh;
   ctx.strokeStyle = 'rgba(255,255,255,0.8)';
   ctx.lineWidth = 1;
   ctx.strokeRect(zx - zw / 2, zy - zh / 2, zw, zh);

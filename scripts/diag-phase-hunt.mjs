@@ -45,6 +45,7 @@ globalThis.fetch = async (url) => {
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R, T } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const wasmMod = await jiti.import(path.join(ROOT, 'src/lib/wasm/wbspatial.ts'));
 if (USE_WASM) {
@@ -58,7 +59,7 @@ for (let i = 0; i < eng.terrain.length; i++) if (eng.terrain[i] === T.DEEP || en
 const rng = (() => { let s = 8888; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; })();
 for (let k = 0; k < 260 && waterCells.length > 0; k++) {
   const i = waterCells[(rng() * waterCells.length) | 0];
-  const x = (i % 256) + 0.5, y = ((i / 256) | 0) + 0.5;
+  const x = (i % W) + 0.5, y = ((i / W) | 0) + 0.5;
   const roll = rng();
   const race = roll < 0.55 ? R.FISH : roll < 0.70 ? R.SHARK : roll < 0.80 ? (R.TURTLE ?? 44) : roll < 0.90 ? (R.CRAB ?? 43) : roll < 0.95 ? (R.CROCODILE ?? 47) : R.HUMAN;
   eng.spawnUnit(race, x, y, { civ: -1 });

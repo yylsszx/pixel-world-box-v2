@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { useGameStore } from '@/store/gameStore';
 import { RACES, COND_KINDS, describeCond } from '@/lib/game/types';
 import type { TriggerCond, TriggerDef } from '@/lib/game/types';
-import { TOOLS, TOOL_BY_ID, TAB_META } from '@/lib/game/constants';
+import { TOOLS, TOOL_BY_ID, TAB_META, W, H } from '@/lib/game/constants';
 import type { ToolTab } from '@/lib/game/constants';
 import { PixelIcon } from './PixelIcon';
 import { InlineNote } from './InlineNote';
@@ -254,14 +254,14 @@ function NewTriggerForm({ onClose }: { onClose: () => void }) {
           <div className="flex flex-wrap items-center gap-1 text-[10px] text-zinc-400">
             <span>X</span>
             <input
-              type="number" inputMode="numeric" min={0} max={255} value={x}
-              onChange={(e) => { const n = Math.floor(Number(e.target.value)); setX(Number.isFinite(n) ? Math.max(0, Math.min(255, n)) : 128); }}
+              type="number" inputMode="numeric" min={0} max={W - 1} value={x}
+              onChange={(e) => { const n = Math.floor(Number(e.target.value)); setX(Number.isFinite(n) ? Math.max(0, Math.min(W - 1, n)) : W / 2); }}
               className={inputCls} aria-label="X 坐标"
             />
             <span>Y</span>
             <input
-              type="number" inputMode="numeric" min={0} max={159} value={y}
-              onChange={(e) => { const n = Math.floor(Number(e.target.value)); setY(Number.isFinite(n) ? Math.max(0, Math.min(159, n)) : 80); }}
+              type="number" inputMode="numeric" min={0} max={H - 1} value={y}
+              onChange={(e) => { const n = Math.floor(Number(e.target.value)); setY(Number.isFinite(n) ? Math.max(0, Math.min(H - 1, n)) : H / 2); }}
               className={inputCls} aria-label="Y 坐标"
             />
             <Button

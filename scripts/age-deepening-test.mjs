@@ -18,6 +18,7 @@ globalThis.localStorage = { getItem: () => null, setItem: noop, removeItem: noop
 globalThis.requestAnimationFrame = noop;
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { T, BUILD_KINDS } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const { R } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const { modsOfTechs } = await jiti.import(path.join(ROOT, 'src/lib/game/tech.ts'));
@@ -171,7 +172,7 @@ console.log('[6] 矿井（矿脉经济）');
   for (let i = 0; i < eng.ore.length && mineTile < 0; i++) {
     const v = eng.ore[i];
     if (v >= 1 && v <= 3 && eng.owner[i] === -1) {
-      const x = i % 256, y = (i / 256) | 0;
+      const x = i % W, y = (i / W) | 0;
       if (eng.terrain[i] !== T.MOUNTAIN) { mineTile = i; }
     }
   }
@@ -225,12 +226,12 @@ console.log('[8] 攻城营械（战争机械）');
   civB.pop = Math.max(civB.pop, 30);
   // 给攻方塞几格前线领土（部署常瞄 5-12 格带）
   const capB = civB.capital;
-  const bx0 = capB % 256, by0 = (capB / 256) | 0;
+  const bx0 = capB % W, by0 = (capB / W) | 0;
   let added = 0;
   for (let dy = -11; dy <= 11 && added < 24; dy++) for (let dx = -11; dx <= 11 && added < 24; dx++) {
     const xx = bx0 + dx, yy = by0 + dy;
     if (xx < 1 || yy < 1 || xx >= 255 || yy >= 159) continue;
-    const ii = yy * 256 + xx;
+    const ii = yy * W + xx;
     if (eng.owner[ii] !== -1 || eng.building[ii] > 0) continue;
     const tI = eng.terrain[ii];
     if (tI !== 0 && tI !== 1 && tI !== 3 && tI !== 4 && tI !== 5 && tI !== 8) continue; // GRASS/FOREST/SAND/HILL/SNOW/BURNT 可建

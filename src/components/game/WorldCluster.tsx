@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from 'react';
 import { renderMinimap } from '@/lib/game/render';
 import { getEngine, useGameStore } from '@/store/gameStore';
 import { RACES } from '@/lib/game/types';
-import { RACE_DOT } from '@/lib/game/constants';
+import { RACE_DOT, W, H } from '@/lib/game/constants';
 import { Clock, Users, Swords, Tornado, CloudRain, Flower2, Sun, Leaf, CloudSnow, PawPrint, Sailboat, Flame, ChevronDown } from 'lucide-react';
 
 const MW = 160;
@@ -164,8 +164,8 @@ export function WorldCluster() {
   const jump = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const engine = getEngine();
-    engine.cam.x = ((e.clientX - rect.left) / rect.width) * 256;
-    engine.cam.y = ((e.clientY - rect.top) / rect.height) * 160;
+    engine.cam.x = ((e.clientX - rect.left) / rect.width) * W;
+    engine.cam.y = ((e.clientY - rect.top) / rect.height) * H;
     engine.followId = null;
   };
 

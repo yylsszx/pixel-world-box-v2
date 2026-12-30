@@ -18,6 +18,7 @@ globalThis.localStorage = { getItem: () => null, setItem: noop, removeItem: noop
 globalThis.requestAnimationFrame = noop;
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { BUILD_KINDS, R } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const { drawBuilding, drawBoat } = await jiti.import(path.join(ROOT, 'src/lib/game/sprites.ts'));
 const { TECHS } = await jiti.import(path.join(ROOT, 'src/lib/game/tech.ts'));
@@ -126,7 +127,7 @@ console.log('[3] 矿脉枯竭速率：0 永不 / 1 正常 / 2 快速 + 存档兼
   let mineI = -1;
   for (let i = 0; i < eng.ore.length; i++) { if (eng.ore[i] >= 1 && !eng.oreOut.has(i)) { mineI = i; break; } }
   ok(mineI >= 0, `找到矿脉格（idx ${mineI}）`);
-  const bx = mineI % 256, by = Math.floor(mineI / 256);
+  const bx = mineI % W, by = Math.floor(mineI / W);
   const mineCiv = eng.civs[civB.id]; // 精灵国：无科技无超限 → 矿井 tier 0（无塌方通道，纯测枯竭闸）
   const placeMine = () => {
     eng.buildings.push({ i: mineI, x: bx, y: by, y0: 0, kind: BUILD_KINDS.MINE, civ: mineCiv.id, builtTick: eng.tickCount });

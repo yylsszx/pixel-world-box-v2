@@ -4,7 +4,8 @@
 // 用法：node scripts/v094-stability-test.mjs
 import { createJiti } from 'jiti';
 import path from 'node:path';
-const ROOT = '/home/z/my-project/pixel-world-box';
+import { fileURLToPath } from 'node:url';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // ============ 录制型 canvas stub（记录 fillRect 调用序 + 当前变换） ============
 const noop = () => {};
@@ -50,6 +51,7 @@ globalThis.performance = globalThis.performance ?? { now: () => Date.now() };
 
 const jiti = createJiti(import.meta.url, { alias: { '@': path.join(ROOT, 'src') } });
 const { GameEngine } = await jiti.import(path.join(ROOT, 'src/lib/game/engine.ts'));
+const { W, H } = await jiti.import(path.join(ROOT, 'src/lib/game/worldSize.ts'));
 const { R } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
 const { render, currentLodTier, LOD_TIER, resetSpriteQuarantine } = await jiti.import(path.join(ROOT, 'src/lib/game/render.ts'));
 const { BUILD_KINDS } = await jiti.import(path.join(ROOT, 'src/lib/game/types.ts'));
@@ -116,15 +118,16 @@ ok(!threw2, `脏 def 不再击穿整帧${threw2 ? `（${String(threw2).slice(0, 
 console.log('[3] 统一深度排序（旧版：建筑永远垫底 → 站房后的单位盖在房顶上）');
 {
   const eng2 = new GameEngine(88009412);
-  const civ = eng2.civs[eng2.spawnUnit(R.HUMAN, 120, 120).civ];
+  const civ = eng2.civs[eng2.createCiv(R.HUMAN, 120.5, 120.5)]; // v1.16.2：显式建国（旧版依赖随机世界在该点恰有聚落）
   const bx = 120, by = 100;
-  eng2.buildBuilding(by * 256 + bx, BUILD_KINDS.HOUSE, civ.id);
+  eng2.buildBuilding(by * W + bx, BUILD_KINDS.HOUSE, civ.id);
   const north = eng2.spawnUnit(R.HUMAN, bx + 0.5, by - 0.6, { civ: civ.id }); north.age = 10; // 建筑北侧
   const south = eng2.spawnUnit(R.HUMAN, bx + 3.5, by + 1.4, { civ: civ.id }); south.age = 10; // 建筑南侧（横向错开 —— 避开北单位的断言窗口）
   eng2.effects.length = 0; // 清出生闪光（特效画在排序 pass 之后，会污染调用序断言）
   const savedEng = eng; // 复用 renderFrame 需换 engine —— 手动内联
   const scr = makeRecordingCtx('screen');
   callSeq = 0; eng2.cam.zoom = 6.5;
+  eng2.cam.x = bx; eng2.cam.y = by; eng2.zoomAnim = null; // v1.16.2：镜头对准建筑（默认镜头在世界中心，扩容后 (120,100) 不在视口）
   render(eng2, scr, 1024, 640);
   const rec = eng2.worldCtx._rec;
   const bldCalls = rec.calls.filter((c) => c.m[0] === 2 && Math.abs(c.x - bx * 4) < 10 && Math.abs(c.y - by * 4) < 10);

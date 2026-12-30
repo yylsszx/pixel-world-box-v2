@@ -29,10 +29,10 @@ pub const MAX_RACES: usize = 512;
 pub const MAX_CIVS: usize = 64;
 pub const PANIC_CAP: usize = 32;
 pub const GRUDGE_CAP: usize = 32;
-pub const MAX_UNITS: usize = 4096;
-pub const TILES: usize = 40960;
+pub const MAX_UNITS: usize = 16384; // v1.16.2：4096 → 16384（文明 10000 + 野生 2000 + 水生 1000 的行位上限）
+pub const TILES: usize = W as usize * H as usize; // v1.16.2：随 W×H（512×320 = 163840）
 pub const MAX_FAM: usize = 4096;
-pub const MAX_BLD: usize = 1024;
+pub const MAX_BLD: usize = 4096; // v1.16.2：万人口世界房屋可达 2500+（10000/4）
 pub const MAX_ITEMS: usize = 256;
 pub const MAX_TRAITS: usize = 32;
 pub const MAX_ITEMDEFS: usize = 128;
@@ -92,8 +92,8 @@ pub const T_BURNT: u8 = 9;
 pub const T_ICE: u8 = 10;
 pub const T_SWAMP: u8 = 11; // v1.5 parity 根因十号：沼泽（types.ts T.SWAMP——旧 TBT 表漏注册）
 
-pub const W: i32 = 256;
-pub const H: i32 = 160;
+pub const W: i32 = 512; // v1.16.2：世界扩容 256×160 → 512×320（与 constants.ts 成对）
+pub const H: i32 = 320;
 
 // ---------------- Stage 1 结果结构（兼容保留） ----------------
 #[repr(C)]
@@ -231,7 +231,9 @@ pub const OFF_WILD: u32 = 106;
 pub const OFF_GRASS: u32 = 107;
 pub const OFF_DAYPH: u32 = 108;
 pub const OFF_REPRM: u32 = 109;
-pub const OFF_PREY: u32 = 110; // u16 × 640
+pub const OFF_PREY: u32 = 110; // u16 × (W/8)×(H/8)（v1.16.2：640 → 2560，随世界尺寸）
+pub const PREY_W: i32 = W / 8;
+pub const PREY_H: i32 = H / 8;
 pub const OFF_SPB: u32 = 111; // f64 × 4/race
 pub const OFF_SPBH: u32 = 112;
 pub const OFF_TRN: u32 = 113;
@@ -403,7 +405,7 @@ pub const OFF_CELLCNT: u32 = 167;
 /** 大气格上限（AW×AH = 32×20 = 640；留裕量） */
 pub const MAX_ATM_CELLS: usize = 4096;
 /** 软分离移动清单容量（互推对数远小于单位数；溢出退化全量同步） */
-pub const MAX_PHY_LIST: usize = 8192;
+pub const MAX_PHY_LIST: usize = 16384; // v1.16.2：万单位密集阵的软分离移动清单容量
 /** 追踪容量：draw 流 128K / 标记流 16K（诊断小世界一 tick 足量；满则停记 —— 容量护栏） */
 pub const TRACE_CAP: usize = 131072;
 pub const TRACEM_CAP: usize = 16384;
@@ -765,7 +767,19 @@ pub fn is_enemy_full(a: usize, b: usize) -> bool {
 }
 
 pub fn is_enemy_slot(a: usize, b: usize) -> bool {
-    if i32_at(OFF_UCIV, a) < 0 && i32_at(OFF_UCIV, b) < 0 {
+    // v1.16.2 万单位快路：同国同种族邻里（村落中的绝大多数邻候选）—— 与 is_enemy_full 逐分支等价：
+    // 同种族 ⇒ 亡灵/僵尸/骷髅/巨龙…「ra != rb」分支恒 false、鲨/鳄/猫头鹰等菜单分支恒 false；
+    // 无敌对/捕食旗 ⇒ HOSTILE×CIV 与捕食链分支恒 false；同国 ⇒ 战争位图分支不触发 → 恒 false。
+    // 旧版每对候选走完 ~15 次种族比较才落到「同国 → false」（万单位压测 is_enemy_full 占内核 14%）。
+    let ca0 = i32_at(OFF_UCIV, a);
+    let cb0 = i32_at(OFF_UCIV, b);
+    if ca0 >= 0 && ca0 == cb0 {
+        let ra0 = u32_at(OFF_URACE, a);
+        if ra0 == u32_at(OFF_URACE, b) && u8_at(OFF_RACE_FLAGS, ra0 as usize) & (F_HOSTILE | F_PREDATOR) == 0 {
+            return false;
+        }
+    }
+    if ca0 < 0 && cb0 < 0 {
         let ra = u32_at(OFF_URACE, a) as usize;
         let rb = u32_at(OFF_URACE, b) as usize;
         // v1.9.0：位置依赖对不进 LUT——鲨/鳄对「陆行非飞行」的敌意取决于 b 是否落水
@@ -823,7 +837,8 @@ fn lut_set(key: usize, v: u8) {
 
 #[no_mangle]
 pub extern "C" fn wb_version() -> u32 {
-    16 // v1.14.0【神经智能体超级升级】：NeuroCore-2 双隐层——NEUW 段 2048→6144 f64
+    17 // v1.16.2【世界扩容 + 万单位容量】：W/H 512×320、TILES 随 W×H、MAX_UNITS 16384、MAX_BLD 4096、MAX_PHY_LIST 16384
+       // v1.14.0【神经智能体超级升级】：NeuroCore-2 双隐层——NEUW 段 2048→6144 f64
     //        （ACC@0 STANCE@1408 FBC@2816 FRL@4096；units.rs fwd2 双隐层前向与 neuro.ts fwd2 位等）。
     // v1.13.0【机制内核化 + 战术演化核】：emerge.rs 三通道（wb_senescence_tick / wb_range_tick /
     //        wb_band_scan）+ TACW 战术权重段（flight/stance 头输入调制）+ USCAR/UEXIL 真相列。
@@ -1216,7 +1231,7 @@ pub extern "C" fn wb_init(bw: u32, bh: u32, max_units: u32) -> u32 {
     align8!();
     place!(OFF_REPRM, 8);
     align8!();
-    place!(OFF_PREY, 640 * 2);
+    place!(OFF_PREY, (PREY_W * PREY_H * 2) as usize);
     align8!();
     place!(OFF_SPB, MAX_RACES * 4 * 8);
     align8!();
