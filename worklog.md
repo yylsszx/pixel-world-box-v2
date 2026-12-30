@@ -30,9 +30,11 @@
 - 纵队整队：殿后落后超过「纵队本长（0.9+行数×1.15）+4 格」→ 军旗 halting 原地等殿后
 - 节奏随世界缩放：ARMY_SPEED 0.05→0.1、集结半径 24→40、驰援 30→50、饱和圈 14→22、解围 60→100/20、远征渡海 12→20
 
-**QA**：tsc 零错误 / eslint 零告警 / flicker-fix 10 断言（两处断言改全图口径 + 行扫驱动）/ emergence / bootorder / warfront 12 断言全绿；parity-run 800 tick 为已知 v0.98 台账分歧（未扩大口径）；save-roundtrip 见下
+**QA**：tsc 零错误 / eslint 零告警 / flicker-fix 10 断言（两处断言改全图口径 + 行扫驱动）/ emergence / bootorder / warfront 12 断言 / save-roundtrip（幂等/确定/健康）全绿
 
-**遗留（下轮池）**：①Rust 批内核单位成本 ~1.4µs/更新（fwd2 神经前向仅接战触发）——万单位均值进一步下探需内核级优化；②近景全精灵档在 >700 可见时降迷你，极高密度的近景仍是色点；③iceTick 冬季全量冰格遍历（16ms/40 tick）；④coastTick/biomeTick/glacierTick 仍为全图瞬时（600/240 tick 周期）
+**跨路径 parity 排障（重要发现）**：parity-run 在 512×320 上 40 tick 即分歧，而同套 TS 改动在 256×160 旧图 800 tick 逐字节一致 → 内核残留旧图常量。定位：emerge.rs `WF/HF = 256/160`（游群越界回拉的坐标钳制）——扩容后右/下半图单位被错误钳回 x≤255.5/y≤159.5，JS 孪生用 W/H → 分歧（也是真实玩法 bug：新图右下象限的物种回拉失效）。修正为 `W as f64 / H as f64` 后 40/150/300/500 tick 位等全绿。**残留**：800 tick 门在 ~774 tick 出现第二处分歧（JS 路径多出生 2 只野生幼兽、33 只野生动物目标重定；旧图 800 tick 同套 TS 全绿）——疑似内核某处与地图尺寸相关的扫描/出生判定，需内核级 trace（crate::trace_enabled）逐 draw 对账，列入下轮池；生产路径为 wasm 内核，分歧仅影响 wasm 不可用时的 JS 回退位等
+
+**遗留（下轮池）**：⓪parity 800 tick 门：512×320 图 ~774 tick 第二处跨路径分歧（见上）；①Rust 批内核单位成本 ~1.4µs/更新（fwd2 神经前向仅接战触发）——万单位均值进一步下探需内核级优化；②近景全精灵档在 >700 可见时降迷你，极高密度的近景仍是色点；③iceTick 冬季全量冰格遍历（16ms/40 tick）；④coastTick/biomeTick/glacierTick 仍为全图瞬时（600/240 tick 周期）
 
 **推送**：Git Data API（push-v117.py）→ GitHub main 自动触发 GH Pages / CF Pages / CF Worker / CI
 

@@ -5843,12 +5843,16 @@ export class GameEngine {
           // —— 战争劫掠：兵锋所指货袋散落——尸身旁交战国单位所属文明顺手劫走散碎货财 ——
           //    陆上劫掠动机链补全（海上私掠满船入账的陆上对称）：近战/会战 AoE/野兽围杀统一收敛于死亡结算
           //    （单位近战主路径在 WASM 内核——JS 命中点只覆盖 bail 单位，死亡点劫掠才是唯一公共汇聚处）
+          // 邻域遍历的桶序在内核/JS 两路径可能不同（桶成员随路径内的重建时点而变）——
+          // 平局按单位 id 定序，保证劫掠者选取与遍历顺序无关（跨路径位等的前提）
           const robHit: Unit[] = [];
           let robD = 2.5;
           this.forEachNearbyUnit(u.x, u.y, 2.5, (w) => {
             if (w.dead || w.civ < 0 || w.civ === u.civ || !this.atWar(w.civ, u.civ)) return;
             const d = Math.hypot(w.x - u.x, w.y - u.y);
-            if (d < robD) { robD = d; robHit[0] = w; }
+            const cur = robHit[0];
+            if (d < robD - 1e-9 || (cur && Math.abs(d - robD) <= 1e-9 && w.id < cur.id)) { robD = Math.min(robD, d); robHit[0] = w; }
+            else if (!cur && d <= robD) { robD = d; robHit[0] = w; }
           });
           const robber = robHit[0];
           if (robber) {
@@ -5887,7 +5891,9 @@ export class GameEngine {
           const pd = RACES[p.race];
           if (!pd.predator || pd.undead || pd.isCiv) return;
           const hunger = 80 - (p.food ?? 0);
-          if (hunger <= bestHunger) return; // 只喂最饥饿者（食物 <80 才进食）
+          // 只喂最饥饿者（食物 <80 才进食）；饥饿度平局按 id 定序（桶序跨路径不定，位等前提）
+          if (hunger < bestHunger || (Math.abs(hunger - bestHunger) <= 1e-9 && fed[0] && p.id >= fed[0].id)) return;
+          if (hunger <= 0) return;
           bestHunger = hunger;
           fed[0] = p;
         });
@@ -18805,6 +18811,7 @@ export class GameEngine {
       for (const u of hu) {
         const reach2 = u.job === 3 ? 144 : 64;
         for (const q of pr) {
+          if (q.dead) continue; // 本轮已被前一国猎杀的猎物不再入配（单趟普查的清单在猎杀前建立——与逐国扫描语义一致）
           const dx = q.x - u.x, dy = q.y - u.y;
           const d2 = dx * dx + dy * dy;
           if (d2 < reach2 && d2 < bd2) { bd2 = d2; bu = u; bp = q; }

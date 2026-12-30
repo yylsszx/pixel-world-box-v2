@@ -40,8 +40,8 @@ use crate::jsmath::{fd_atan2, fd_cos, fd_sin, js_max, js_min};
 use crate::units::{rng_next, RB_DMG, RB_HP, RB_SPEED};
 use crate::*;
 
-pub const WF: f64 = 256.0;
-pub const HF: f64 = 160.0;
+pub const WF: f64 = W as f64; // v1.17.0：随世界尺寸（旧 256/160 字面量——扩容后右/下半图的越界回拉被错误钳制，JS 孪生用 W/H → 跨路径分歧）
+pub const HF: f64 = H as f64;
 
 const SCR_HASH: usize = 16384;
 const SCR_CAP: usize = 4096; // = MAX_UNITS
