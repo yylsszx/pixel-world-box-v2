@@ -20,7 +20,7 @@ const WASM_PATH = path.join(ROOT, 'public/wasm/wbcore.wasm');
 const REBUILD = process.argv.includes('--rebuild');
 
 /** TS 侧期望的 wb_version（与 src/lib/wasm/wbspatial.ts boot 校验成对——升版必同步） */
-const EXPECT_WB_VERSION = 16; // v1.14.0：NeuroCore-2 双隐层（NEUW 段 2048→6144）；v1.13.0：emerge.rs 三通道 + TACW；v1.10.0：网格改读 BKLX/BKLY tick 顶快照（根因十三）
+const EXPECT_WB_VERSION = 17; // v1.16.2/1.17.0：世界扩容 + 万单位容量（W/H·TILES·MAX_UNITS·MAX_BLD·PHY·PREY 成对）；v1.14.0：NeuroCore-2 双隐层（NEUW 段 2048→6144）；v1.13.0：emerge.rs 三通道 + TACW；v1.10.0：网格改读 BKLX/BKLY tick 顶快照（根因十三） // v1.14.0：NeuroCore-2 双隐层（NEUW 段 2048→6144）；v1.13.0：emerge.rs 三通道 + TACW；v1.10.0：网格改读 BKLX/BKLY tick 顶快照（根因十三）
 
 const REQUIRED_EXPORTS = [
   'wb_version', 'wb_init', 'wb_reset', 'wb_off', 'wb_arena_ptr', 'wb_max_units',
