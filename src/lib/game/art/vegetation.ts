@@ -418,6 +418,25 @@ export function drawArtTree(
   wc.restore()
 }
 
+/** v1.17.2 近树零变换快路（MINI 档）：精灵已按 art 分辨率烘焙，直接在层 B 坐标按目标尺寸 blit
+ *  （÷4），落影同坐标——免逐树 save/scale/restore（Chrome 实测 restore≈2.6µs：300 棵近树 ≈ 1.5ms/帧）。 */
+export function drawArtTreeLayerB(
+  wc: CanvasRenderingContext2D,
+  tx: number, ty: number,
+  fctx: ForestCtx, season: number,
+): void {
+  const tr = treeAt(tx, ty, season, fctx)
+  if (!tr) return
+  const cv = speciesCanvas(tr.name, tr.size)
+  if (!cv) return
+  const cx = tx * 8 + 4 + tr.ox
+  const feet = ty * 8 + 8 + tr.oy
+  wc.fillStyle = TREE_SHADOW_STYLE
+  wc.fillRect((cx - 3) / 4, (feet - 2) / 4, 7 / 4, 2 / 4)
+  wc.drawImage(cv, (cx - (cv.width >> 1)) / 4, (feet - cv.height) / 4, cv.width / 4, cv.height / 4)
+}
+const TREE_SHADOW_STYLE = 'rgba(28,20,12,0.30)'
+
 /** 远树批量（FULL/FINE 档）：整批一次 art 变换 + 每树 1 次 blit（免逐树 save/restore）。
  *  调用方已在层 B；不画落影、不参与深度排序（距主体 ≥1.6 tile）。 */
 export function drawFarTreesArt(

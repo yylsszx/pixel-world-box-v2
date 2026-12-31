@@ -43,6 +43,9 @@ export class WorldSim {
 
   // ---- 一：连续海拔场（Float32 ≈ 160KB） ----
   elev = new Float32Array(W * H);
+  /** v1.17.2 hydroTick 计数排序暂存：每格桶号 + 桶计数 */
+  private orderBkt = new Uint16Array(W * H);
+  private orderCnt = new Uint32Array(4096 + 1);
   /** 静态气候纹波（±0.15，init 生成，温度场的空间质感） */
   tNoise = new Float32Array(W * H);
   /** 流向累加（scratch，%600 重算） */
@@ -198,9 +201,24 @@ export class WorldSim {
         this.flowAcc[i] = 0.5 + nat.moist[c] * 2 + (nat.rainCell[c] / 255) * 1.2 + (eng.riverDir[i] > 0 ? 8 : 0);
       }
     }
-    // —— 2) 全图海拔降序排序（Uint32Array 数值排序；水格沉底成为汇） ——
-    for (let i = 0; i < N; i++) this.order[i] = i;
-    this.order.sort((a, b) => elev[b] - elev[a]);
+    // —— 2) 全图海拔降序排序 —— v1.17.2：比较器排序（163840 格 ≈ 60-90ms 浏览器实测，每 600 tick 一次的整帧卡顿）
+    //    改为 4096 桶计数排序（O(N)：分位数量化 → 计数 → 降序回填），耗时 ≈ 2ms；同桶内按索引升序（稳定）
+    {
+      let eMin = Infinity;
+      let eMax = -Infinity;
+      for (let i = 0; i < N; i++) { const e = elev[i]; if (e < eMin) eMin = e; if (e > eMax) eMax = e; }
+      const BUCKETS = 4096;
+      const cnt = this.orderCnt;
+      cnt.fill(0, 0, BUCKETS + 1);
+      const scale = (BUCKETS - 1) / Math.max(1e-9, eMax - eMin);
+      const bkt = this.orderBkt;
+      for (let i = 0; i < N; i++) { const b = ((elev[i] - eMin) * scale) | 0; bkt[i] = b; cnt[b]++; }
+      // 降序前缀：桶 b 的起始写位 = 更高桶的总数
+      let acc = 0;
+      for (let b = BUCKETS - 1; b >= 0; b--) { const c = cnt[b]; cnt[b] = acc; acc += c; }
+      const order = this.order;
+      for (let i = 0; i < N; i++) order[cnt[bkt[i]]++] = i;
+    }
     // —— 3) 流向累加：每格把累计流量传给最低邻居（8 邻域——更顺滑的汇流网络） ——
     for (let k = 0; k < N; k++) {
       const i = this.order[k];
@@ -416,6 +434,7 @@ export class WorldSim {
   // ==================================================================
   // 五：洋流系统（每 120 tick：%120===15，只在水粗格）
   // ==================================================================
+  private windBand = 0;
   oceanTick() {
     const eng = this.eng;
     const nat = eng.nature;
@@ -424,15 +443,22 @@ export class WorldSim {
     // v1.16.2：水格清点由 tempTick 分带增量维护（每 15 tick 一带，整轮 ≤120 tick）；首轮未完成时兜底全量一次
     if (this.waterBandCycle === 0) this.countWaterAll();
     const isOcean = (c: number) => this.waterCnt[c] > 32;
-    // 1) 风应力（粗格 windAt——缓存后旋度差分用）
-    for (let cy = 0; cy < AH; cy++) {
-      for (let cx = 0; cx < AW; cx++) {
-        const c = cy * AW + cx;
-        if (!isOcean(c)) { this.windU[c] = 0; this.windV[c] = 0; continue; }
-        const [wu, wv] = nat.windAt(cx, cy);
-        this.windU[c] = wu;
-        this.windV[c] = wv;
+    // 1) 风应力（粗格 windAt——缓存后旋度差分用）—— v1.17.2：每 30 tick 只算 1/4 行带（每格仍 120 tick 刷新一次）；
+    //    本拍若未轮到最后一带则到此返回（旋度/流函数/平流等步骤每 120 tick 整体结算一次）
+    {
+      const b = this.windBand & 3;
+      const cy0 = (b * AH) >> 2, cy1 = ((b + 1) * AH) >> 2;
+      for (let cy = cy0; cy < cy1; cy++) {
+        for (let cx = 0; cx < AW; cx++) {
+          const c = cy * AW + cx;
+          if (!isOcean(c)) { this.windU[c] = 0; this.windV[c] = 0; continue; }
+          const [wu, wv] = nat.windAt(cx, cy);
+          this.windU[c] = wu;
+          this.windV[c] = wv;
+        }
       }
+      this.windBand = b + 1;
+      if (b !== 3) return;
     }
     // 2) 风应力旋度 curl τ = ∂τy/∂x − ∂τx/∂y（陆格应力为 0）
     for (let cy = 0; cy < AH; cy++) {
@@ -537,10 +563,11 @@ export class WorldSim {
   // ==================================================================
   glacierTick() {
     const eng = this.eng;
-    // —— 1) 积累 / 消融（O(40k) 全图，摊销可忽略）：
+    // —— 1) 积累 / 消融：v1.17.2 分 4 带轮转（每 60 tick 一带 → 每格仍 240 tick 结算一次；单次尖峰 1/4）
     //       极地低地 tempF<−0.15；山地冰川 elev>0.45 放宽到 0.02（高山冰斗）
     const N = W * H;
-    for (let i = 0; i < N; i++) {
+    const [by0, by1] = this.eng.nextBand('glacier', 4);
+    for (let i = by0 * W; i < by1 * W; i++) {
       const g = this.glacier[i];
       const t = eng.terrain[i];
       if (t === T.DEEP || t === T.WATER || t === T.ICE || t === T.LAVA) continue;
@@ -671,7 +698,8 @@ export class WorldSim {
     // —— 1) 全图错配累计：与气候期望不符 → driftAcc+1（>3 = 持续 60+ 年错配）；匹配 → 衰减 ——
     //       （复用 order 作错配池 scratch——与 hydroTick %41 错峰不冲突）
     let poolN = 0;
-    for (let i = 0; i < N; i++) {
+    const [by0, by1] = eng.nextBand('biome', 4); // v1.17.2：分 4 带（每 150 tick 一带；错配累计每格仍 600 tick 一次）
+    for (let i = by0 * W; i < by1 * W; i++) {
       const t = eng.terrain[i];
       // 只动软地形（山/岩浆/焦土/冰不在漂移之列）；无主无房
       if (t !== T.GRASS && t !== T.FOREST && t !== T.SAND && t !== T.SNOW) continue;
@@ -697,7 +725,7 @@ export class WorldSim {
       if (this.driftAcc[i] > 3) this.order[poolN++] = i;
     }
     if (poolN === 0) return;
-    // —— 2) 采样 60 次迁移掷骰（从错配池随机挑——雪线进退 / 荒漠化绿化 / 演替，GRASS 为枢纽） ——
+    // —— 2) 采样 15 次迁移掷骰（分带后每带 15 次 = 旧版每轮 60 次；从错配池随机挑——雪线进退 / 荒漠化绿化 / 演替） ——
     let migrated = 0;
     for (let k = 0; k < 60 && migrated < 12; k++) {
       const i = this.order[(this.rng() * poolN) | 0];

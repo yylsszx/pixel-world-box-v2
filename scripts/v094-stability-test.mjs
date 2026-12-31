@@ -10,12 +10,15 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // ============ 录制型 canvas stub（记录 fillRect 调用序 + 当前变换） ============
 const noop = () => {};
 let callSeq = 0;
+// v1.17.2：世界动态层改为视口画布，层 B 变换 = 2·S（S = zoom·dpr/4）；art 绘制器内部再 scale(0.25) → m[0] = zoom·dpr/8
+const ART_T = 6.5 / 8;
+const isArtT = (c) => c.m && Math.abs(c.m[0] - ART_T) < 1e-6;
 const makeRecordingCtx = (tag) => {
   let m = [1, 0, 0, 1, 0, 0]; // 当前变换
   const stack = [];
   const rec = { tag, calls: [] };
   const ctx = {
-    canvas: { width: 0, height: 0 },
+    canvas: { width: 1024, height: 640 }, // v1.17.2：视口合成层的 dpr = canvas.width/cw → 测试屏幕 1024×640 ⇒ dpr=1
     _rec: rec,
     save: () => { stack.push([...m]); },
     restore: () => { if (stack.length) m = stack.pop(); },
@@ -26,7 +29,7 @@ const makeRecordingCtx = (tag) => {
     clearRect: noop, beginPath: noop, closePath: noop, arc: noop, fill: noop, stroke: noop,
     moveTo: noop, lineTo: noop, ellipse: noop, quadraticCurveTo: noop, bezierCurveTo: noop,
     setLineDash: noop, clip: noop, rect: noop, strokeRect: noop,
-    drawImage: (...a) => { rec.calls.push({ i: callSeq++, m: [...m], img: true, x: a[1] ?? 0, y: a[2] ?? 0 }); },
+    drawImage: (...a) => { rec.calls.push({ i: callSeq++, m: [...m], img: true, x: a[1] ?? 0, y: a[2] ?? 0, dx: a.length >= 9 ? a[5] : a[1] ?? 0, dy: a.length >= 9 ? a[6] : a[2] ?? 0 }); },
     createImageData: (w, h) => ({ data: new Uint8ClampedArray(Math.max(4, (w | 0) * (h | 0) * 4)), width: w | 0, height: h | 0 }),
     getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(Math.max(4, (w | 0) * (h | 0) * 4)), width: w | 0, height: h | 0 }),
     putImageData: noop,
@@ -91,6 +94,7 @@ ok(!threw, `全 ${placed.length} 种族 × ${zooms.length} 档渲染零异常${t
 // ============ ② 脏种族 def 兜底 + 逐单位隔离 ============
 console.log('[2] 脏种族 def（动态种窗口期）→ 兜底定义 + 隔离（旧版：RACES[id] 缺失 → TypeError 击穿整帧）');
 resetSpriteQuarantine();
+eng.cam.x = 100.5; eng.cam.y = 81.5; eng.zoomAnim = null; // v1.17.2：镜头对准测试单位（世界中心已不在 (128,80)）
 const bogus = eng.spawnUnit(R.HUMAN, 100.5, 80.5, { civ: -1 });
 bogus.race = 9999; // 不存在的种族 id（模拟重置/读档窗口期的动态种悬空引用）
 const after = eng.spawnUnit(R.HUMAN, 100.5, 81.5, { civ: -1 }); // 排在坏单位之后的合法单位
@@ -104,13 +108,19 @@ ok(!threw2, `脏 def 不再击穿整帧${threw2 ? `（${String(threw2).slice(0, 
 // 坏单位走兑底 def（FALLBACK_RACE_DEF）优雅降级为普通绘制 —— 根本不抛（比隔离更早一层）
 // 合法单位（y=81.5 > 坏单位 80.5 → 排序后画在坏单位之后）仍产出主体像素（排除阴影行：躯干区 y ≤ py）
 {
+  // v1.17.2：art 路径记录 art 坐标（8px/格，脚底 ry*8+7）；应急块/快路在层 B 坐标（4px/格）——两种变换都认
   const rec = worldRec();
-  const px = (after.rx ?? after.x) * 2, py = (after.ry ?? after.y) * 2;
-  const has = rec.calls.some((c) => c.m && c.m[0] === 4 && Math.abs(c.x - px) < 6 && c.y <= py + 1 && c.y > py - 8);
+  const nearBody = (u) => {
+    // 人形图集 blit 的调用参数 = art 坐标单元左上 (artX-16, artFeet-25)；应急块/动物简绘在层 B 坐标（4px/格）——按位置匹配，不看变换倍率
+    const ax = (u.rx ?? u.x) * 8, ay = (u.ry ?? u.y) * 8 + 7;
+    const bx2 = (u.rx ?? u.x) * 4, by2 = (u.ry ?? u.y) * 4 + 3.5;
+    return rec.calls.some((c) => c.m && ((c.img && Math.abs(c.dx - (ax - 16)) < 1.5 && Math.abs(c.dy - (ay - 25)) < 1.5)
+      || (!c.img && Math.abs(c.x - bx2) < 8 && c.y <= by2 + 1 && c.y > by2 - 16)));
+  };
+  const has = nearBody(after);
   ok(has, '坏单位之后的合法单位正常绘制（旧版会整帧消失）');
-  // 坏单位本身：兑底 def 也可绘（不再只剩阴影 —— 阴影在 py+2，本体断言限定躯干区）
-  const bpx = (bogus.rx ?? bogus.x) * 2, bpy = (bogus.ry ?? bogus.y) * 2;
-  const hasEmg = rec.calls.some((c) => c.m && c.m[0] === 4 && Math.abs(c.x - bpx) < 6 && c.y <= bpy + 1 && c.y > bpy - 8);
+  // 坏单位本身：兑底 def 也可绘（不再只剩阴影 —— 阴影在脚底 +1/+2 行，本体断言限定躯干区）
+  const hasEmg = nearBody(bogus);
   ok(hasEmg, '脏 def 单位本体有像素（兑底/应急，不再只剩脚下阴影）');
 }
 
@@ -130,20 +140,26 @@ console.log('[3] 统一深度排序（旧版：建筑永远垫底 → 站房后�
   eng2.cam.x = bx; eng2.cam.y = by; eng2.zoomAnim = null; // v1.16.2：镜头对准建筑（默认镜头在世界中心，扩容后 (120,100) 不在视口）
   render(eng2, scr, 1024, 640);
   const rec = eng2.worldCtx._rec;
-  const bldCalls = rec.calls.filter((c) => c.m[0] === 2 && Math.abs(c.x - bx * 4) < 10 && Math.abs(c.y - by * 4) < 10);
-  const unitCalls = (u) => {
-    const px = (u.rx ?? u.x) * 2, py = (u.ry ?? u.y) * 2;
-    return rec.calls.filter((c) => c.m[0] === 4 && Math.abs(c.x - px) < 5 && Math.abs(c.y - py) < 7);
+  // v1.17.2：art 绘制调用记录的是 art 空间坐标（8px/格；脚底 = ry*8+7）——按 art 坐标圈定主体像素
+  // v1.17.2 口径：人形 = 图集 blit（drawImage，m[0]=art×k）；建筑 = 非图像像素调用 —— 按类型天然不相交
+  const bldCalls = rec.calls.filter((c) => !c.img && isArtT(c) && Math.abs(c.x - bx * 8) < 20 && Math.abs(c.y - by * 8) < 20);
+  const blitOf = (u) => {
+    const ax = (u.rx ?? u.x) * 8, ay = (u.ry ?? u.y) * 8 + 7;
+    // 记录的是 drawImage 调用参数（变换前的 art 坐标）：单元左上 (artX-16, artFeet-FEET_ROW)，k 缩放在变换里
+    return rec.calls.filter((c) => c.img && Math.abs(c.dx - (ax - 16)) < 1.5 && Math.abs(c.dy - (ay - 25)) < 1.5);
   };
-  const nCalls = unitCalls(north), sCalls = unitCalls(south);
-  const nBody = nCalls.filter((c) => c.y <= ((north.ry ?? north.y) * 2) + 1);
-  const sBody = sCalls.filter((c) => c.y <= ((south.ry ?? south.y) * 2) + 1);
-  ok(bldCalls.length >= 3 && nBody.length >= 3 && sBody.length >= 3, `三者均有主体绘制（建筑${bldCalls.length}/北${nBody.length}/南${sBody.length}）`);
-  const bldLast = Math.max(...bldCalls.map((c) => c.i));
+  const nBody = blitOf(north), sBody = blitOf(south);
+  ok(bldCalls.length >= 3 && nBody.length >= 1 && sBody.length >= 1, `三者均有主体绘制（建筑${bldCalls.length}/北${nBody.length}/南${sBody.length}）`);
+  // 建筑区域内的调用含「投影预 pass」（先于一切主体）与「本体」两段：按索引间隔切成连续段，取最长段为本体
+  const bldIdx = bldCalls.map((c) => c.i).sort((a, b) => a - b);
+  const runs = [];
+  for (const i of bldIdx) { const r = runs[runs.length - 1]; if (r && i - r[1] <= 30) r[1] = i; else runs.push([i, i]); }
+  runs.sort((a, b) => (b[1] - b[0]) - (a[1] - a[0]));
+  const [bldFirst, bldLast] = runs[0];
   const nLast = Math.max(...nBody.map((c) => c.i));
-  const sLast = Math.max(...sBody.map((c) => c.i));
-  ok(nLast < bldLast, `北侧单位先于建筑绘制（被房遮挡）: 北#${nLast} < 房#${bldLast}`);
-  ok(sLast > bldLast, `南侧单位后于建筑绘制（盖住房前）: 南#${sLast} > 房#${bldLast}`);
+  const sFirst = Math.min(...sBody.map((c) => c.i));
+  ok(nLast < bldFirst, `北侧单位先于建筑绘制（被房遮挡）: 北#${nLast} < 房首#${bldFirst}`);
+  ok(sFirst > bldLast, `南侧单位后于建筑绘制（盖住房前）: 南首#${sFirst} > 房末#${bldLast}`);
 }
 
 // ============ ④ LOD 迟滞：边界 zoom 不抖档 ============

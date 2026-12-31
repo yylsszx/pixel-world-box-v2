@@ -1,5 +1,36 @@
 # Pixel World Box — 工作日志
 
+## 2026-12-30 #121（仅渲染视窗 · 动态层视口化轮·v1.17.2）：世界动态层改视口画布 1:1 写屏 + 近树零变换 + 自适应分辨率/低配模式 + 模拟尖峰摊平
+
+**用户指令**：「性能还是奇差无比，根本无法正常流畅游玩，看看能否增加一个系统，仅渲染视窗内的部分（动态的）。或用其他各种方法（要稳，要精细，不求快），push到github并和同步部署cloudflare」
+
+**取证（无头 Chromium，默认世界 ~1000 单位，zoom 4.5）**：#120 后每帧仍有 save 396 / drawImage 894；归因：save 298/帧来自**近树**（drawArtTree 每棵 save+scale(0.25)+restore）；世界动态层仍是全图 4096×2560（42MB）超采样画布——zoom 4.5 下光栅量是屏幕像素的 3.2×、zoom 1.5 下 50×，且每帧清「视口∪上帧视口」大矩形 + 缩放 blit。
+
+**① 动态层视口化（用户主诉「仅渲染视窗内的部分」的落点）**
+- worldCanvas 改为「仅视口大小」（cw·dpr × ch·dpr），每帧按屏幕重分配/整幅清屏；基变换 S = zoom·dpr/4（用户空间 4px/格 → 视口设备像素），层 B = 2S（`setLayerB` 模块函数供深度 pass/色点快路复位），平移 = dpr·(ox,oy)（含震屏）
+- 写屏改 1:1 `drawImage(worldCanvas, 0,0,cw,ch)`，零缩放采样；旧版「视口裁剪 blit」只保留给静态地形层
+- 验证：Chrome 实测同场景 drawMs 18.7→13.5（-28%）、p50 18→17ms（= 60Hz 垂直同步间隔）；stability 测试 22/22（断言按视口画布坐标口径重写：art 调用记录的是变换前 art 坐标、人形 blit 记录的是图集源坐标——补记 dx/dy）
+
+**② 近树零变换**：`drawArtTreeLayerB`（MINI 档）按目标尺寸直接 blit + 落影 fillRect，免逐树 save/scale/restore → save/restore 298→1 / 帧
+
+**③ 自适应分辨率与低配模式**（针对「整个操作系统卡顿」= 内存/GPU 压力假说）
+- GameCanvas resize：dpr 上限 2；`deviceMemory≤4 || hardwareConcurrency≤4` → 1.5；屏幕设备像素总量 >600 万时逐级降 dpr（4K/retina dpr 2 可达 1400 万+）
+- `LOW_POWER`（模块级）：远树上限 4000→2000、氛围粒子强制减半。
+  曾尝试「低配跳过 staticCanvas 42MB 合成副本（地形/道具分两次缩放 blit）」——无头软件光栅实测**反而 +10ms/帧**（软件渲染下多一次 2.3MP 缩放 blit 远贵于内存），已回退；软件渲染的低配机最需要的是少光栅而非少内存
+- 残留：terrainCanvas/propsCanvas/staticCanvas 仍为 8px/格 42MB ×3（低配机下一步：4px/格烘焙，或分块驻留）
+
+**④ 模拟尖峰摊平**（浏览器 3× 实测 avg tick 2.7ms，但 ws.hydroTick 93ms 一次/600 tick）
+- hydroTick：全图海拔比较器排序（163840 格 ≈ 60-90ms）→ 4096 桶计数排序 O(N)（≈2ms）
+- glacierTick：每 240 tick 全图 → 每 60 tick 一带（4 带），每格仍 240 tick 结算一次
+- biomeTick：每 600 tick 全图 → 每 150 tick 一带（4 带），迁移掷骰 60→15/带
+- oceanTick：风应力每 30 tick 算 1/4 行带（每格仍 120 tick 刷新），旋度/流函数/平流每 120 tick 整体结算
+- ecoTick：植被底座改 setTerrain 增量记账（初值在 generate/applySave 重算），不再每 120 tick 全图重数
+- 浏览器实测首次调用尖峰（JIT 预热：atmTick 23ms / predatorHunt 27ms / effects 24ms 各一次）属一次性，不处理
+
+**QA**：tsc 0 / eslint 0 / stability 22 / warfront 16 / flicker-fix / save-roundtrip / parity 300 全绿
+
+**改动文件**：render.ts（视口画布 + setLayerB + 低配模式 + 近树分派）、engine.ts（worldCanvas 1×1 初值、nextBand、grassTiles 增量、调度周期）、worldsim.ts（hydro 计数排序、glacier/biome 分带、ocean 风应力分带）、art/vegetation.ts（drawArtTreeLayerB）、GameCanvas.tsx（自适应 dpr）、version.ts
+
 ## 2026-12-30 #120（外框截断 · 流畅度 · 指挥神经网络轮·v1.17.1）：地图 blit 截断根治 + 渲染状态变更 -96% + 文明统帅网络 × 军团战术网络在线强化学习
 
 **用户指令**：「目前地图的外框会把地图截断，另外，整个操作系统非常卡顿不流畅，文明和军队都没有各自的经过强化学习的中央神经网络。（要稳，要精细，不求快），push到github并和同步部署cloudflare」
@@ -22,7 +53,9 @@
 - 可见面板：CivPanel「统帅 学习 N 次 ±均回报 · 军制 N 代」芯片；KingdomsPanel 军团条「压进/接敌/整队/迂回/脱离 · N习」
 - warfront-test 新 4 断言（统帅已学习 / 军团学习记录 / 动作域 / 军制传承 ≥1 代），全套 16/16 绿
 
-**QA**：tsc 0 / eslint 0 / command-net 7 / warfront 16 / save-roundtrip（stratW·milW·tacW 随档往返）/ parity 300 tick 位等
+**QA**：tsc 0 / eslint 0 / command-net 7 / warfront 16 / flicker-fix / emergence / bootorder / save-roundtrip（stratW·milW·tacW 随档往返）/ parity 300 tick 位等全绿；CI 门 1（800 tick）仍为 #119 记录的 ~774 tick 残留分歧（门 2a/2b 绿；三端部署成功）
+
+**推送**：Git Data API → main `9fccfb5`；GH Pages / CF Pages / CF Worker 部署 success，线上 wasm 与引擎块（含「统帅网络/军制网络」）已核验
 
 **改动文件**：render.ts（W2/H2、MINI 快路分派、阴影批、排序 pass 变换、远树路径化）、art/draw.ts（drawArtPersonMiniFast / drawGridUnitMiniFast / collectArtShadowRects）、art/peoplecache.ts（blitPersonScaled）、commandNet.ts（新）、engine.ts（统帅/战术网络 + warFront 接线 + 快照）、types.ts（Civ/Army/WarFront/快照字段）、KingdomsPanel/CivPanel、version.ts
 

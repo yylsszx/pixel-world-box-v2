@@ -4,7 +4,7 @@ import { T, R, RACES } from './types';
 import { drawArtUnit, drawArtShadow, isArtUnit, drawArtPersonMiniFast, drawGridUnitMiniFast, collectArtShadowRects } from './art/draw';
 import { drawArtBuilding } from './art/structures';
 import { drawApolloDecor } from './art/apollo-draw';
-import { drawArtTree, drawFarTreesArt, treeAt, type ForestCtx } from './art/vegetation';
+import { drawArtTree, drawArtTreeLayerB, drawFarTreesArt, treeAt, type ForestCtx } from './art/vegetation';
 import { drawDragon, drawFire, drawPerson, drawSheep, drawTornado, drawWolf, drawBear, drawDeer, drawPenguin, drawCamel, drawScorpion, drawSnake, drawSnowWolf, drawBoat, drawSkeleton, drawDemon, drawAngel, drawPhoenix, drawEnt, drawLich, drawHydra, drawMage, drawItem, drawTroll, drawOgre, drawWhiteWalker, drawVampire, drawKraken, drawSandworm, drawBasilisk, drawCaravan, drawEmergentCreature, drawEmergentMonster, drawPersonFine, drawQuadFine, drawChicken, drawPig, drawRabbit, drawFox, drawFish, drawCrab, drawTurtle, drawShark, drawHorse, drawEagle, drawPlane } from './sprites';
 import { visCacheFor } from './emergence';
 import { BUILDING_DEFS, BUILD_KINDS } from './types';
@@ -365,7 +365,7 @@ function drawAmbience(engine: GameEngine, wc: CanvasRenderingContext2D, x0: numb
 
   // v1.16.2：低倍率（全图视野）氛围候选减半 —— 512×320 世界全图可见时氛围层 ~6.5ms/帧（软件光栅实测），
   // 粒子在 1-2px 尺度下肉眼无法分辨密度差异
-  const thin = engine.cam.zoom < 1.6 ? 1 : 0;
+  const thin = engine.cam.zoom < 1.6 || LOW_POWER ? 1 : 0;
   // 贴岸浅水：浪花（相位沿海岸滚动闪烁）+ 浅水波光（Task 48-B3：近岸微澜，与深海微澜同族但更亮）
   for (const i of engine.ambShore) {
     const x = i % W;
@@ -1033,10 +1033,20 @@ function syncStatic(engine: GameEngine) {
   if (pb) sc.drawImage(engine.propsCanvas, pb.x, pb.y, pb.w, pb.h, pb.x, pb.y, pb.w, pb.h);
 }
 
+/** v1.17.2 低配模式（模块级常量：低内存/少核设备）：远树上限减半、氛围粒子减半——用观感余量换流畅度。
+ *  （静态合成层保留：无头软件光栅实测「地形/道具分两次缩放 blit」比单次合成 blit 多 ≈10ms/帧，
+ *  软件渲染的低配机反而更慢；42MB 副本的内存压力留给下一代 4px/格烘焙解决） */
+export const LOW_POWER: boolean = (() => {
+  if (typeof navigator === 'undefined') return false;
+  const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
+  const cores = navigator.hardwareConcurrency ?? 8;
+  return mem <= 4 || cores <= 4;
+})();
+
 /** —— Task 71 性能：视口联合清屏状态（用户空间坐标，1024²） ——
  *  worldCanvas 所有绘制均视口剔除（特效最大 ±20 tile）；只需清「当前∪上一帧」视口
  *  （含 22 tile 余量）即可保证视口外永远无残影。默认 zoom 下清屏面积从 100% 降至 ~15%。 */
-let lastWcClear: { x0: number; y0: number; x1: number; y1: number } | null = null;
+let lastWcClear: { x0: number; y0: number; x1: number; y1: number } | null = null; // v1.17.2 退役（视口画布整幅清屏），保留重置钩子
 
 // ============ v0.94 深度排序基础设施（建筑/树/单位统一 y 序 —— 根除重叠错序） ============
 /** 帧级复用集合/数组（免每帧分配；length=0 / clear() 复位） */
@@ -1073,6 +1083,14 @@ const depthPool: DepthItem[] = [];
 const depthList: DepthItem[] = [];
 /** 人形系种族精灵名（与 art/draw.ts PERSON_RACE_LOOKUP 同集合——快路分派用） */
 const PERSON_RACE_LOOKUP_SET = new Set(['mage', 'skeleton', 'whitewalker', 'vampire']);
+/** v1.17.2 视口合成层变换（每帧由 render 设定）：用户空间（4px/格）→ 视口画布设备像素。
+ *  layerBS = 2*S（层 B = ×2 精灵坐标系）；layerBT = 平移。供深度 pass / 色点快路等需要「回到层 B」的辅助函数使用。 */
+let layerBS = 4;
+let layerBTx = 0;
+let layerBTy = 0;
+function setLayerB(wc: CanvasRenderingContext2D): void {
+  wc.setTransform(layerBS, 0, 0, layerBS, layerBTx, layerBTy);
+}
 /** v1.17.1：全帧阴影矩形批（层 B 坐标，[x,y,w,h]×N） */
 const shadowRectScratch: number[] = [];
 function depthItem(y: number, u?: Unit, b?: Building, ti?: number, d?: DecorBuilding): DepthItem {
@@ -1521,6 +1539,21 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
 
   const { worldCtx: wc, cam, frameCount } = engine;
   const zoom = cam.zoom;
+  // —— v1.17.2 视口合成层：世界动态层不再使用全图 4096×2560 超采样画布（10.5M 像素 / 42MB），
+  //    改为「仅视口大小」的画布：用户空间（4px/格）→ 视口设备像素的变换由 zoom/dpr/镜头偏移决定，
+  //    光栅量 = 屏幕实际像素（旧版在默认 zoom 4.5 下多光栅 3.2×，全图视角多光栅 50×）；每帧整画布清屏
+  //    （屏幕级面积）替代旧版「视口 ∪ 上帧视口」的大矩形清除；写屏 1:1 blit 无缩放采样 ——
+  //    用户主诉「仅渲染视窗内的部分（动态的）」的落点。
+  const dpr = ctx.canvas.width / cw;
+  const shakeAmp0 = engine.shake;
+  const shX = shakeAmp0 > 0.3 ? Math.sin(frameCount * 2.1) * shakeAmp0 : 0;
+  const shY = shakeAmp0 > 0.3 ? Math.cos(frameCount * 2.7) * shakeAmp0 : 0;
+  const ox = cw / 2 - cam.x * zoom + shX;
+  const oy = ch / 2 - cam.y * zoom + shY;
+  const S = (zoom * dpr) / 4; // 用户空间（4px/格）→ 视口画布设备像素
+  layerBS = 2 * S;
+  layerBTx = dpr * ox;
+  layerBTy = dpr * oy;
   // —— 帧首全局状态：LOD 迟滞档位 + 特效速度门迟滞（两处跨帧状态，根除边界抖闪） ——
   const tierZoom = lodTierOf(zoom);
   const fxOn = fxOnOf(engine);
@@ -1538,28 +1571,17 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
 
   // ---- 1. compose the dynamic world canvas（质感工程 v3：×2 超采样，用户空间仍 1024²） ----
   // 地形/道具层移出合成 → 直绘屏幕；合成画布只承载动态内容。
-  wc.setTransform(2, 0, 0, 2, 0, 0); // 基变换：既有绘制坐标零改动（1024 用户空间 → 2048 设备）
-  // —— Task 71 性能：视口联合清屏（当前 ∪ 上一帧视口 + 22 tile 余量，用户空间 4px/tile） ——
-  // 旧版每帧全清 2048×1280（2.6M 像素）；默认 zoom 4.5 视口仅占 ~15%，暂停/漫游时清屏
-  // 开销大幅下降。首帧（无上帧记录）保守全清。注：覆盖层为全幅重绘，不受部分清屏影响。
+  // 视口画布尺寸随屏幕（设备像素）；尺寸变化时重分配（重分配即清屏），否则整画布清屏
   {
-    const m = 22 * 4;
-    const vx0 = Math.max(0, Math.floor(x0 * 4) - m);
-    const vy0 = Math.max(0, Math.floor(y0 * 4) - m);
-    const vx1 = Math.min(W2, Math.ceil(x1 * 4) + m);
-    const vy1 = Math.min(H2, Math.ceil(y1 * 4) + m);
-    const pv = lastWcClear;
-    if (pv) {
-      wc.clearRect(
-        Math.min(vx0, pv.x0), Math.min(vy0, pv.y0),
-        Math.max(vx1, pv.x1) - Math.min(vx0, pv.x0), Math.max(vy1, pv.y1) - Math.min(vy0, pv.y0),
-      );
-    } else {
-      wc.clearRect(0, 0, W2, H2);
-    }
-    lastWcClear = { x0: vx0, y0: vy0, x1: vx1, y1: vy1 };
+    const wcw = Math.max(1, Math.round(cw * dpr));
+    const wch = Math.max(1, Math.round(ch * dpr));
+    const wcv = wc.canvas;
+    if (wcv.width !== wcw || wcv.height !== wch) { wcv.width = wcw; wcv.height = wch; }
+    else { wc.setTransform(1, 0, 0, 1, 0, 0); wc.clearRect(0, 0, wcw, wch); }
   }
-  wc.imageSmoothingEnabled = false;
+  wc.setTransform(S, 0, 0, S, dpr * ox, dpr * oy); // 基变换：用户空间（4px/格）→ 视口设备像素
+  // 缩放动画 / FULL 档 <8 与旧版写屏口径一致：临时双线性（精灵 drawImage 采样），静止 MINI 维持最近邻
+  wc.imageSmoothingEnabled = engine.zoomAnim != null || (tierZoom >= LOD_TIER.FULL && zoom < 8);
 
   // —— Task 71 性能：静态地形/道具合成层增量同步（消费引擎脏盒） ——
   syncStatic(engine);
@@ -1866,7 +1888,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
         if (terrain[i] !== FOREST) continue;
         if (wantNearTrees && nearTreeFlag[i] === gen && nearTreeScratch.length < 700) {
           nearTreeScratch.push(i);
-        } else if (farTreeScratch.length < 4000) {
+        } else if (farTreeScratch.length < (LOW_POWER ? 2000 : 4000)) {
           farTreeScratch.push(i);
         }
       }
@@ -1876,12 +1898,12 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   //（距离主体 ≥1.6 tile，不可能错误遮挡）
   if (farTreeScratch.length > 0) {
     if (tier >= LOD_TIER.FULL) {
-      wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（art 树内部包 0.25）
+      setLayerB(wc); // 层 B（art 树内部包 0.25）
     } else {
-      wc.setTransform(2, 0, 0, 2, 0, 0); // 基变换坐标（4px/格）
+      wc.setTransform(S, 0, 0, S, dpr * ox, dpr * oy); // 基变换坐标（4px/格）
     }
     drawFarTrees(wc, farTreeScratch, engine, tier);
-    wc.setTransform(4, 0, 0, 4, 0, 0); // 回层 B
+    setLayerB(wc); // 回层 B
   }
 
   // —— 3) 深度合绘：建筑本体（含受损冒烟）/ 近树全精灵 / 单位 —— 按 y 稳定排序 ——
@@ -1901,7 +1923,7 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   depthList.sort((a, b) => a.y - b.y); // Array#sort 稳定 → 同 y 保插入序（建筑→单位→树），逐帧确定性
   // v1.17.1 性能：层 B 基变换只设一次——排序 pass 内各绘制器以 save/restore 自管变换，
   // 旧版逐项重设 setTransform（Chrome 实测 ≈2µs/次，900 项/帧 ≈ 1.9ms）；异常路径在 catch 内复位
-  wc.setTransform(4, 0, 0, 4, 0, 0); // 层 B（×2 精灵坐标系）
+  setLayerB(wc); // 层 B（×2 精灵坐标系）
   for (let k = 0; k < depthList.length; k++) {
     const it = depthList[k];
     try {
@@ -1927,15 +1949,17 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
       } else if (it.ti !== undefined) {
         const ti = it.ti;
         const tx = ti % W, ty = (ti / W) | 0;
-        drawArtTree(wc, tx, ty, forestCtx, engine.nature.season); // THB 全精灵树（林相 + 抖动）
+        // v1.17.2：MINI 档近树走零变换 blit（层 B 坐标），FULL/FINE 保持全精灵 art 变换路径
+        if (tier < LOD_TIER.FULL) drawArtTreeLayerB(wc, tx, ty, forestCtx, engine.nature.season);
+        else drawArtTree(wc, tx, ty, forestCtx, engine.nature.season); // THB 全精灵树（林相 + 抖动）
       }
     } catch (err) {
       // 深度 pass 隔离：单个建筑/树绘制异常只损失该项，不击穿整帧（与单位隔离同口径）；变换复位防漂移
-      wc.setTransform(4, 0, 0, 4, 0, 0);
+      setLayerB(wc);
       if (drawErrSeen.size < 64) console.error('[WB-DEPTH]', err);
     }
   }
-  wc.setTransform(4, 0, 0, 4, 0, 0); // 排序 pass 结束回层 B
+  setLayerB(wc); // 排序 pass 结束回层 B
   // v1.16.2 万单位色点快路：船/商队/抓取单位仍走完整精灵（数量稀少），其余按颜色分组一次 fillStyle 批量打点
   // （旧版逐单位 drawUnitSprite：10k 单位 ≈ 8 次 SoA 访问器 + 隔离表/艺术单元判定 + 逐单位 fillStyle ≈ 47ms/帧）
   if (dotFast) drawUnitsDotFast(engine, wc, visU);
@@ -2081,20 +2105,13 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
   wc.restore(); // —— 动态层 B 结束 ——
 
   // ---- 2. blit to the screen ----
-  const dpr = ctx.canvas.width / cw;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = DEEP_BG;
   ctx.fillRect(0, 0, cw, ch);
   ctx.imageSmoothingEnabled = false;
 
-  const shakeAmp = engine.shake;
-  const sx = shakeAmp > 0.3 ? Math.sin(frameCount * 2.1) * shakeAmp : 0;
-  const sy = shakeAmp > 0.3 ? Math.cos(frameCount * 2.7) * shakeAmp : 0;
-
-  const scale = zoom / 8; // 质感工程 v3：超采样画布（2048²）—— 每格屏幕尺寸不变（zoom CSS px），取景零变化
-  const ox = cw / 2 - cam.x * zoom + sx;
-  const oy = ch / 2 - cam.y * zoom + sy;
-  // —— P1 性能：worldCanvas/staticCanvas blit 视口裁剪 ——
+  const scale = zoom / 8; // 静态地形层（8 设备像素/格 超采样烘焙）→ 屏幕的 blit 缩放
+  // —— P1 性能：staticCanvas blit 视口裁剪（世界动态层已改为视口画布 1:1 写屏，见下）——
   // 旧版每帧全幅 drawImage 两次（2048×1280 ≈ 2.6M 像素 ×2）；改为 9 参形式，
   // 源矩形 = 当前视口 ∩ 画布。默认 zoom 4.5 视口仅占画布 ~15% → 光栅量降 ~85%。
   // k = 8/zoom：画布设备像素 / CSS px（画布 8 设备像素每 tile，zoom CSS px 每 tile）
@@ -2120,11 +2137,10 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
     ctx.setTransform(dpr * zoom / 2, 0, 0, dpr * zoom / 2, dpr * ox, dpr * oy);
     ctx.drawImage(groundCanvas!, 0, 0);
   }
-  // 世界层（建筑/单位/特效：超采样主合成，同样视口裁剪）
-  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
-  if (blitClipped) {
-    ctx.drawImage(engine.worldCanvas, blitX0, blitY0, blitX1 - blitX0, blitY1 - blitY0, blitX0, blitY0, blitX1 - blitX0, blitY1 - blitY0);
-  }
+  // 世界层（建筑/单位/特效）：v1.17.2 视口画布 1:1 写屏（像素即屏幕像素，零缩放采样）
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(engine.worldCanvas, 0, 0, cw, ch);
   // 天幕粒子层（云/雨/雪/闪电：世界层之上、昼夜色调之下；空幕跳过省一次全屏 blit）
   if (skyUsed) {
     ctx.setTransform(dpr * zoom / 2, 0, 0, dpr * zoom / 2, dpr * ox, dpr * oy);
@@ -2183,8 +2199,8 @@ export function render(engine: GameEngine, ctx: CanvasRenderingContext2D, cw: nu
 
   // 世界坐标 → 屏幕坐标（Task 42-a：原 wts 闭包每次调用返回新对象 —— 陨石尾迹/伤害数字/触发器高频
   // 路径改为帧内常量基（wox/woy 已含镜头与震屏偏移）直接线性映射，零闭包零对象分配）
-  const wox = cw / 2 + sx - cam.x * zoom;
-  const woy = ch / 2 + sy - cam.y * zoom;
+  const wox = cw / 2 + shX - cam.x * zoom;
+  const woy = ch / 2 + shY - cam.y * zoom;
 
   // ---- 3. screen-space effects ----
   for (const e of engine.effects) {
@@ -2784,7 +2800,7 @@ function drawUnitsDotFast(engine: GameEngine, wc: CanvasRenderingContext2D, visU
     if (!arr) { arr = []; groups.set(color, arr); }
     arr.push(px - (w >> 1), py - h, w, h);
   }
-  wc.setTransform(4, 0, 0, 4, 0, 0);
+  setLayerB(wc);
   for (const [color, arr] of groups) {
     wc.fillStyle = color;
     for (let i = 0; i < arr.length; i += 4) wc.fillRect(arr[i], arr[i + 1], arr[i + 2], arr[i + 3]);
@@ -4582,10 +4598,10 @@ function drawWorldEffect(engine: GameEngine, e: Effect, wc: CanvasRenderingConte
     case 'boulder': {
       // —— 时代深化（v0.76）：投石机弹道——从营械飞向敌建（灰岩巨石 + 抛物线弧顶 + 落点爆尘）——
       const t = Math.min(1, e.age / e.ttl);
-      const sx = e.x0 ?? e.x, sy = e.y0 ?? e.y;
-      const bx = sx + (e.x - sx) * t;
-      const by = sy + (e.y - sy) * t;
-      const arc = Math.sin(t * Math.PI) * (3 + Math.hypot(e.x - sx, e.y - sy) * 0.35); // 抛物线弧顶
+      const shX = e.x0 ?? e.x, shY = e.y0 ?? e.y;
+      const bx = shX + (e.x - shX) * t;
+      const by = shY + (e.y - shY) * t;
+      const arc = Math.sin(t * Math.PI) * (3 + Math.hypot(e.x - shX, e.y - shY) * 0.35); // 抛物线弧顶
       const px2 = Math.round(bx * 2);
       const py2 = Math.round((by - arc) * 2);
       // 巨石（3×3 灰岩 + 暗面）
@@ -4615,9 +4631,9 @@ function drawWorldEffect(engine: GameEngine, e: Effect, wc: CanvasRenderingConte
       const t = Math.min(1, e.age / e.ttl);
       // 往返：前半程出港（渔场→远海）、后半程归港（远海→渔场）
       const half = t < 0.5 ? t * 2 : (1 - t) * 2;
-      const sx = e.x0 ?? e.x, sy = e.y0 ?? e.y;
-      const bx = sx + (e.x - sx) * half;
-      const by = sy + (e.y - sy) * half;
+      const shX = e.x0 ?? e.x, shY = e.y0 ?? e.y;
+      const bx = shX + (e.x - shX) * half;
+      const by = shY + (e.y - shY) * half;
       const px2 = Math.round(bx * 2);
       const bob = ((engine.frameCount >> 3) & 1);
       const py2 = Math.round(by * 2) - bob;

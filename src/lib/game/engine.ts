@@ -930,9 +930,10 @@ export class GameEngine {
     // 零改动升到 8px/格设备分辨率（艺术像素屏幕尺寸不变，锯齿减半）。
     // 该变换永不重置：flushProps 的 clearRect 同在用户空间下工作，覆盖范围不变。
     this.propsCtx.setTransform(2, 0, 0, 2, 0, 0);
+    // v1.17.2：世界动态层改为「仅视口大小」的画布（render 按屏幕设备像素重分配；不再全图 4096×2560 / 42MB）
     this.worldCanvas = document.createElement('canvas');
-    this.worldCanvas.width = W * 8;
-    this.worldCanvas.height = H * 8;
+    this.worldCanvas.width = 1;
+    this.worldCanvas.height = 1;
     this.worldCtx = ctxOf(this.worldCanvas, '世界');
     // 政治版图叠层：低频重绘的数据可视化层，保持 4px/格即可（合成时按用户空间 1:1 铺满）
     this.overlayCanvas = document.createElement('canvas');
@@ -1156,6 +1157,7 @@ export class GameEngine {
     this.tradeNext.clear();
     this.marketIdx.clear();
     this.rebuildWaterTiers();
+    { let g0 = 0; for (let i = 0; i < W * H; i++) { const t = this.terrain[i]; if (t === T.GRASS || t === T.FOREST) g0++; } this.grassTiles = g0; } // v1.17.2 植被底座初值
     for (let i = 0; i < W * H; i++) this.dirty.add(i);
     this.flushDirty(true); // 开局全量烘焙（加载期一次完成）
     for (let i = 0; i < W * H; i++) this.propsDirty.add(i);
@@ -1179,6 +1181,10 @@ export class GameEngine {
     const prev = this.terrain[i];
     if (prev === t) return;
     this.terrain[i] = t;
+    // v1.17.2：植被承载底座增量记账（草原+森林）—— ecoTick 不再每 120 tick 全图重数 163840 格
+    const wasGrass = prev === T.GRASS || prev === T.FOREST;
+    const isGrass = t === T.GRASS || t === T.FOREST;
+    if (wasGrass !== isGrass) this.grassTiles += isGrass ? 1 : -1;
     // Task 48-A2：氛围候选表增量维护（本格 + 4 邻贴岸状态）
     this.ambTouch(i);
     // 深时引擎同步：海拔场向新类别目标值靠拢（造山=抬升 / 裂谷沉降=下探；火烧扣地力）
@@ -4394,7 +4400,7 @@ export class GameEngine {
     // —— 自然引擎：地质演变（每 600 tick：造山/侵蚀/沉积/火山喷发/裂谷）——
     if (this.tickCount % 600 === 31) this.nature.geologyTick();
     // —— 深时引擎：洋流环流（每 120 tick：风应力+科氏 Jacobi 流函数 → 西向强化暖流）——
-    if (this.tickCount % 120 === 15) this.worldsim.oceanTick();
+    if (this.tickCount % 30 === 15) this.worldsim.oceanTick(); // v1.17.2：风应力分 4 带逐拍计算，其余洋流步骤每 120 tick 结算一次
     // —— 天使光环（引擎级通道：和平野生单位被 rust 批内核接管不经 updateUnit，
     //    治愈是纯 TS 增益无需 rust 镜像；每 3 tick 扫描，天使稀少开销可忽略）——
     if (this.tickCount % 3 === 0) this.angelAuraTick();
@@ -4435,13 +4441,13 @@ export class GameEngine {
     // —— 深时引擎：动态温度场（每 120 tick：纬度+海拔+大陆度+灰烬+洋流异常耦合）——
     if (this.tickCount % 15 === 12) this.worldsim.tempTick(); // v1.16.2：分带增量（每 15 tick 结算 1/8 行带，整轮 ≤120 tick）
     // —— 深时引擎：冰川系统（每 240 tick：积累/消融/进退——火山冬反馈环）——
-    if (this.tickCount % 240 === 33) this.worldsim.glacierTick();
+    if (this.tickCount % 60 === 33) this.worldsim.glacierTick(); // v1.17.2：分 4 带（每 60 tick 一带，全图仍 240 tick 一轮）
     // —— 深时引擎：水力侵蚀与沉积（每 600 tick 与地质错峰：流向累加刻谷 + 泥沙成原）——
     if (this.tickCount % 600 === 41) this.worldsim.hydroTick();
     // —— 深时引擎：海平面与海岸线进退（每 600 tick：全球均温驱动，有主领土绕行）——
     if (this.tickCount % 600 === 47) this.worldsim.coastTick();
     // —— 深时引擎：群系漂移（每 600 tick：气候期望 vs 现状持续错配才迁移）——
-    if (this.tickCount % 600 === 53) this.worldsim.biomeTick();
+    if (this.tickCount % 150 === 53) this.worldsim.biomeTick(); // v1.17.2：分 4 带（每 150 tick 一带，全图仍 600 tick 一轮）
     // —— v40：Agent 法则结算（每 120 tick：神谕书写的活机制触发器×动作）——
     if (this.tickCount % 120 === 57) { this.agentLaws.tick(); } // v1.7.0 SoA：法则改单位即写 arena（漏斗退役）
     this.shake *= 0.88;
@@ -18092,17 +18098,21 @@ export class GameEngine {
     return n;
   }
 
+  /** 分带轮转游标（全图行扫描切成 n 带，调用方以 1/n 周期高频调用 → 单次尖峰降为 1/n） */
+  private bandCursor = new Map<string, number>();
+  /** 返回本次应处理的行带 [y0, y1)，并把游标推进到下一带 */
+  nextBand(key: string, bands: number): [number, number] {
+    const b = (this.bandCursor.get(key) ?? 0) % bands;
+    this.bandCursor.set(key, b + 1);
+    return [Math.floor((b * H) / bands), Math.floor(((b + 1) * H) / bands)];
+  }
+
   // ---------------- 生态竞争系统（植被/食草/食肉承载链） ----------------
 
   /** 生态评估（每 120 tick）：承载力竞争 + 过牧啃食 + 捕食失衡，Lotka-Volterra 式振荡 */
   ecoTick() {
-    // 1) 植被重算（草原+森林 = 食草承载力底座）
-    let grass = 0;
-    for (let i = 0; i < W * H; i++) {
-      const t = this.terrain[i];
-      if (t === T.GRASS || t === T.FOREST) grass++;
-    }
-    this.grassTiles = grass;
+    // 1) 植被底座（草原+森林）：v1.17.2 改为 setTerrain 增量记账（旧版每轮全图重数 163840 格 ≈ 2-4ms 尖峰）
+    const grass = Math.max(0, this.grassTiles | 0);
     // 2) 种群清点（同步重算猎物密度场 —— 饥饿捕食者的宏观导航底图）
     let herb = 0;
     let pred = 0;
@@ -22178,6 +22188,7 @@ export class GameEngine {
 
     // 恢复 typed array（直接替换引用，避免逐格写入的 dirty 开销——稍后全量重绘）
     this.terrain = terrain;
+    { let g0 = 0; for (let i = 0; i < W * H; i++) { const t = terrain[i]; if (t === T.GRASS || t === T.FOREST) g0++; } this.grassTiles = g0; } // v1.17.2 读档重算植被底座
     this.variant = variant;
     this.owner = owner;
     this.building = building;

@@ -234,9 +234,17 @@ export function GameCanvas() {
 
     const resize = () => {
       rectCache = null; // 75：尺寸变化 = 边界缓存失效
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
+      // v1.17.2 自适应分辨率（低配机/高分屏不再被像素量拖垮）：
+      //   · 低内存(≤4GB)/少核(≤4)设备 dpr 上限 2 → 1.5
+      //   · 屏幕设备像素总量上限 600 万（4K/retina 大屏 dpr 2 可达 1400 万+，每帧光栅量 2.3×）
+      //   像素画风本身最近邻采样，dpr 1.25-1.5 在视觉上几乎无感
+      const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
+      const cores = navigator.hardwareConcurrency ?? 8;
+      let cap = mem <= 4 || cores <= 4 ? 1.5 : 2;
+      let dpr = Math.min(cap, window.devicePixelRatio || 1);
+      while (dpr > 1 && w * h * dpr * dpr > 6_000_000) dpr = Math.max(1, dpr - 0.25);
       sizeRef.current = { w, h };
       canvas.width = Math.max(1, Math.round(w * dpr));
       canvas.height = Math.max(1, Math.round(h * dpr));
